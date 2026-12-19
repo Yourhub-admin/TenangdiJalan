@@ -74,12 +74,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(root)
-        setupEdgeToEdge()
-        content.requestApplyInsets()
-        updateSwatchHighlights()
-     
-
+        loadPreferences()
         val root = FrameLayout(this)
         root.addView(
             AmbientBgView(this),
@@ -149,12 +144,14 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
-
         setContentView(root)
+        setupEdgeToEdge()
+        content.requestApplyInsets()
         updateSwatchHighlights()
         updatePreview()
         refreshStatusUI()
     }
+
 
     override fun onResume() {
         super.onResume()
