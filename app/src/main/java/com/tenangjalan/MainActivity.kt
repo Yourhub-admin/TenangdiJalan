@@ -2,206 +2,935 @@ package com.tenangjalan
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.widget.Button
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Space
 import android.widget.TextView
-import android.widget.Toast
+import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
-
-    private lateinit var toggleBtn: Button
 
     companion object {
         const val PREFS_NAME = "tenangjalan_prefs"
         const val KEY_COLOR = "dot_color"
         const val KEY_INTENSITY = "dot_intensity"
         const val ACTION_UPDATE_STYLE = "com.tenangjalan.UPDATE_STYLE"
-        var isRunning = false
+        private const val REQ_NOTIF_PERMISSION = 101
+
+        @Volatile
+        var isRunning: Boolean = false
     }
+
+    private val swatchOptions = listOf(
+        "Putih" to Color.WHITE,
+        "Biru" to Color.parseColor("#2F80ED"),
+        "Emas" to Color.parseColor("#F2C94C"),
+        "Hijau" to Color.parseColor("#34C759"),
+        "Gelap" to Color.parseColor("#111318")
+    )
+
+    private var selectedColor = Color.WHITE
+    private var dotOpacity = 90
+    private var dotSize = 100
+    private var dotSensitivity = 100
+
+    private lateinit var statusDot: View
+    private lateinit var statusTitle: TextView
+    private lateinit var statusHint: TextView
+    private lateinit var toggleButton: TextView
+    private lateinit var previewView: DotPreviewView
+    private lateinit var colorLabel: TextView
+    private lateinit var opacitySeekBar: SeekBar
+    private lateinit var sizeSeekBar: SeekBar
+    private lateinit var sensitivitySeekBar: SeekBar
+
+    private val swatchRings = mutableListOf<Pair<Int, View>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setupEdgeToEdge()
+        loadPreferences()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
-        }
-
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        var selectedColor = prefs.getInt(KEY_COLOR, Color.WHITE)
-        var selectedIntensity = prefs.getInt(KEY_INTENSITY, 100)
-
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(64, 96, 64, 64)
-        }
-
-        val title = TextView(this).apply {
-            text = "TenangJalan"
-            textSize = 26f
-            gravity = Gravity.CENTER
-        }
-
-        val subtitle = TextView(this).apply {
-            text = "Ambient Snow Motion Cues"
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setPadding(0, 8, 0, 48)
-        }
-
-        // --- Pilihan Warna Titik ---
-        val colorLabel = TextView(this).apply {
-            text = "Pilih Warna Titik"
-            textSize = 15f
-            setPadding(0, 0, 0, 20)
-        }
-
-        val colorRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 48)
-        }
-
-        val colors = listOf(
-            Color.WHITE,
-            Color.parseColor("#2F80ED"), // Biru terang
-            Color.parseColor("#F2C94C"), // Kuning emas
-            Color.parseColor("#22C55E"), // Hijau
-            Color.parseColor("#111827")  // Hitam/gelap
+        val root = FrameLayout(this)
+        root.addView(
+            AmbientBgView(this),
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         )
 
-        val swatches = mutableListOf<View>()
-
-        fun updateSwatchBorders() {
-            swatches.forEachIndexed { idx, view ->
-                val bg = view.background as GradientDrawable
-                val isSelected = colors[idx] == selectedColor
-                bg.setStroke(
-                    if (isSelected) 8 else 3,
-                    if (isSelected) Color.parseColor("#1C3D73") else Color.LTGRAY
-                )
-            }
+        val scrollView = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
         }
 
-        colors.forEach { color ->
-            val swatch = View(this).apply {
-                layoutParams = LinearLayout.LayoutParams(96, 96).apply {
-                    setMargins(16, 0, 16, 0)
-                }
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(color)
-                    setStroke(3, Color.LTGRAY)
-                }
-                setOnClickListener {
-                    selectedColor = color
-                    prefs.edit().putInt(KEY_COLOR, selectedColor).apply()
-                    updateSwatchBorders()
-                    if (isRunning) sendStyleUpdate()
-                }
-            }
-            swatches.add(swatch)
-            colorRow.addView(swatch)
-        }
-        updateSwatchBorders()
-
-        // --- Pengaturan Sensitivitas / Ukuran ---
-        val sizeLabel = TextView(this).apply {
-            text = "Ukuran & Sensitivitas: $selectedIntensity%"
-            textSize = 15f
-            setPadding(0, 0, 0, 12)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(24f), dp(20f), dp(24f))
         }
 
-        val sizeSeekBar = SeekBar(this).apply {
-            max = 150
-            progress = selectedIntensity
-            layoutParams = LinearLayout.LayoutParams(
+        applySafePadding(content)
+
+        // --- Header ---
+        content.addView(buildHeader())
+        content.addView(spacer(22f))
+
+        // --- Status & Main Toggle Card ---
+        content.addView(buildStatusCard())
+        content.addView(spacer(16f))
+
+        // --- Settings Card (Preview + Swatch + 3 Sliders) ---
+        content.addView(buildSettingsCard())
+
+        // --- Spacer agar footer selalu nempel rapi di bawah ---
+        content.addView(
+            Space(this),
+            LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                setMargins(0, 0, 0, 56)
-            }
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    val value = progress.coerceAtLeast(40)
-                    selectedIntensity = value
-                    sizeLabel.text = "Ukuran & Sensitivitas: $value%"
-                    prefs.edit().putInt(KEY_INTENSITY, value).apply()
-                    if (isRunning) sendStyleUpdate()
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-            })
+                0,
+                1f
+            )
+        )
+        content.addView(spacer(24f))
+
+        // --- Footer (hanya tampil di dalam aplikasi TenangdiJalan) ---
+        val footer = TextView(this).apply {
+            text = "Created by Maru"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.argb(115, 255, 255, 255))
+            letterSpacing = 0.04f
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
+        content.addView(footer, matchWrap())
 
-        // --- Tombol ON / OFF ---
-        toggleBtn = Button(this).apply {
-            text = if (isRunning) "MATIKAN CUES" else "AKTIFKAN CUES"
-            setOnClickListener {
-                if (!Settings.canDrawOverlays(this@MainActivity)) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Aktifkan izin 'Tampilkan di atas aplikasi lain' dulu",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    val intent = Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                    startActivity(intent)
-                    return@setOnClickListener
-                }
+        scrollView.addView(
+            content,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        root.addView(
+            scrollView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
 
-                val serviceIntent = Intent(this@MainActivity, MotionOverlayService::class.java)
-                if (!isRunning) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        startForegroundService(serviceIntent)
-                    } else {
-                        startService(serviceIntent)
-                    }
-                    isRunning = true
-                    toggleBtn.text = "MATIKAN CUES"
-                } else {
-                    stopService(serviceIntent)
-                    isRunning = false
-                    toggleBtn.text = "AKTIFKAN CUES"
-                }
-            }
-        }
-
-        layout.addView(title)
-        layout.addView(subtitle)
-        layout.addView(colorLabel)
-        layout.addView(colorRow)
-        layout.addView(sizeLabel)
-        layout.addView(sizeSeekBar)
-        layout.addView(toggleBtn)
-        setContentView(layout)
+        setContentView(root)
+        updateSwatchHighlights()
+        updatePreview()
+        refreshStatusUI()
     }
 
     override fun onResume() {
         super.onResume()
-        toggleBtn.text = if (isRunning) "MATIKAN CUES" else "AKTIFKAN CUES"
+        refreshStatusUI()
     }
 
-    private fun sendStyleUpdate() {
-        val intent = Intent(ACTION_UPDATE_STYLE).apply {
-            setPackage(packageName)
+    private fun setupEdgeToEdge() {
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.setSystemBarsAppearance(
+                0,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
         }
+    }
+
+    private fun applySafePadding(target: View) {
+        target.setOnApplyWindowInsetsListener { view, insets ->
+            val top: Int
+            val bottom: Int
+            val left: Int
+            val right: Int
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+                top = maxOf(bars.top + dp(14f), dp(24f))
+                bottom = maxOf(bars.bottom + dp(18f), dp(24f))
+                left = maxOf(bars.left + dp(20f), dp(20f))
+                right = maxOf(bars.right + dp(20f), dp(20f))
+            } else {
+                @Suppress("DEPRECATION")
+                top = maxOf(insets.systemWindowInsetTop + dp(14f), dp(24f))
+                @Suppress("DEPRECATION")
+                bottom = maxOf(insets.systemWindowInsetBottom + dp(18f), dp(24f))
+                @Suppress("DEPRECATION")
+                left = maxOf(insets.systemWindowInsetLeft + dp(20f), dp(20f))
+                @Suppress("DEPRECATION")
+                right = maxOf(insets.systemWindowInsetRight + dp(20f), dp(20f))
+            }
+            view.setPadding(left, top, right, bottom)
+            insets
+        }
+    }
+
+    private fun buildHeader(): LinearLayout {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val logo = TDotLogoView(this)
+        header.addView(logo, LinearLayout.LayoutParams(dp(44f), dp(44f)))
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14f), 0, 0, 0)
+        }
+
+        val title = TextView(this).apply {
+            text = "TenangdiJalan"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            letterSpacing = -0.02f
+        }
+        val subtitle = TextView(this).apply {
+            text = "Motion cues adaptif untuk perjalanan"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.argb(150, 226, 234, 246))
+        }
+        textCol.addView(title)
+        textCol.addView(subtitle)
+
+        header.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        return header
+    }
+
+    private fun buildStatusCard(): LinearLayout {
+        val card = glassCard(paddingDp = 18f)
+
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        statusDot = View(this)
+        statusRow.addView(statusDot, LinearLayout.LayoutParams(dp(10f), dp(10f)))
+
+        val statusCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10f), 0, 0, 0)
+        }
+
+        statusTitle = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        statusHint = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.argb(155, 220, 228, 242))
+        }
+        statusCol.addView(statusTitle)
+        statusCol.addView(statusHint)
+        statusRow.addView(statusCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        card.addView(statusRow, matchWrap())
+        card.addView(spacer(16f))
+
+        toggleButton = TextView(this).apply {
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            letterSpacing = 0.01f
+            setPadding(dp(20f), dp(14f), dp(20f), dp(14f))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { handleToggleClick() }
+        }
+        card.addView(toggleButton, matchWrap())
+
+        return card
+    }
+
+    private fun buildSettingsCard(): LinearLayout {
+        val card = glassCard(paddingDp = 18f)
+
+        // Header baris pengaturan + Reset
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val sectionTitle = TextView(this).apply {
+            text = "TAMPILAN & GERAK"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.argb(135, 220, 230, 245))
+            letterSpacing = 0.09f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val resetBtn = TextView(this).apply {
+            text = "Reset"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.parseColor("#64A8FF"))
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(8f), dp(4f), 0, dp(4f))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { resetPreferences() }
+        }
+        topRow.addView(sectionTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        topRow.addView(resetBtn)
+        card.addView(topRow, matchWrap())
+        card.addView(spacer(10f))
+
+        // Live preview 3 zona (Gelap | Berwarna | Terang)
+        previewView = DotPreviewView(this)
+        card.addView(
+            previewView,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(56f))
+        )
+        card.addView(spacer(16f))
+
+        // Baris warna
+        val colorHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val colorTitle = TextView(this).apply {
+            text = "Warna titik"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        colorLabel = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.argb(175, 225, 234, 248))
+        }
+        colorHeader.addView(colorTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        colorHeader.addView(colorLabel)
+        card.addView(colorHeader, matchWrap())
+        card.addView(spacer(10f))
+
+        val swatchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        swatchRings.clear()
+        for ((index, pair) in swatchOptions.withIndex()) {
+            val colorValue = pair.second
+            val ring = FrameLayout(this).apply {
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    selectedColor = colorValue
+                    saveColorAndNotify()
+                }
+            }
+            val innerDot = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(colorValue)
+                    setStroke(dp(1f), Color.argb(65, 255, 255, 255))
+                }
+            }
+            val innerLp = FrameLayout.LayoutParams(dp(26f), dp(26f), Gravity.CENTER)
+            ring.addView(innerDot, innerLp)
+            swatchRings.add(colorValue to ring)
+
+            val ringLp = LinearLayout.LayoutParams(dp(38f), dp(38f)).apply {
+                if (index < swatchOptions.lastIndex) rightMargin = dp(10f)
+            }
+            swatchRow.addView(ring, ringLp)
+        }
+        card.addView(swatchRow, matchWrap())
+        card.addView(divider())
+
+        // Slider 1: Transparansi (50% - 100%, 100% = solid penuh)
+        opacitySeekBar = addSliderRow(
+            parent = card,
+            title = "Transparansi",
+            minValue = 50,
+            maxValue = 100,
+            initialValue = dotOpacity,
+            formatValue = { v -> if (v == 100) "100% Solid" else "$v%" },
+            onValueChanged = { v ->
+                dotOpacity = v
+                saveIntAndNotify(MotionOverlayService.KEY_OPACITY, v, refreshPreview = true)
+            }
+        )
+        card.addView(divider())
+
+        // Slider 2: Ukuran titik (40% - 180%)
+        sizeSeekBar = addSliderRow(
+            parent = card,
+            title = "Ukuran titik",
+            minValue = 40,
+            maxValue = 180,
+            initialValue = dotSize,
+            formatValue = { v -> "$v%" },
+            onValueChanged = { v ->
+                dotSize = v
+                saveIntAndNotify(MotionOverlayService.KEY_SIZE, v, refreshPreview = true)
+            }
+        )
+        card.addView(divider())
+
+        // Slider 3: Sensitivitas gerak (40% - 180%)
+        sensitivitySeekBar = addSliderRow(
+            parent = card,
+            title = "Sensitivitas gerak",
+            minValue = 40,
+            maxValue = 180,
+            initialValue = dotSensitivity,
+            formatValue = { v -> "$v%" },
+            onValueChanged = { v ->
+                dotSensitivity = v
+                saveIntAndNotify(MotionOverlayService.KEY_SENSITIVITY, v, refreshPreview = false)
+            }
+        )
+
+        return card
+    }
+
+    private fun addSliderRow(
+        parent: LinearLayout,
+        title: String,
+        minValue: Int,
+        maxValue: Int,
+        initialValue: Int,
+        formatValue: (Int) -> String,
+        onValueChanged: (Int) -> Unit
+    ): SeekBar {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleView = TextView(this).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val valueView = TextView(this).apply {
+            text = formatValue(initialValue)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.argb(190, 225, 234, 248))
+            fontFeatureSettings = "tnum"
+        }
+        header.addView(titleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(valueView)
+        parent.addView(header, matchWrap())
+        parent.addView(spacer(4f))
+
+        val seekBar = SeekBar(this).apply {
+            max = maxValue - minValue
+            progress = (initialValue - minValue).coerceIn(0, max)
+            splitTrack = false
+            background = null
+            setPadding(dp(10f), 0, dp(10f), 0)
+            thumb = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setSize(dp(20f), dp(20f))
+                setColor(Color.WHITE)
+                setStroke(dp(1f), Color.argb(40, 0, 0, 0))
+            }
+            thumbOffset = dp(10f)
+            progressDrawable = buildTrackDrawable()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val value = minValue + progress
+                    valueView.text = formatValue(value)
+                    if (fromUser) onValueChanged(value)
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        parent.addView(
+            seekBar,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34f))
+        )
+        return seekBar
+    }
+
+    private fun buildTrackDrawable(): LayerDrawable {
+        val bgTrack = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpF(2f)
+            setColor(Color.argb(52, 255, 255, 255))
+        }
+        val activeTrack = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpF(2f)
+            setColor(Color.parseColor("#2F80ED"))
+        }
+        return LayerDrawable(
+            arrayOf(
+                bgTrack,
+                ClipDrawable(activeTrack, Gravity.START, ClipDrawable.HORIZONTAL)
+            )
+        ).apply {
+            setId(0, android.R.id.background)
+            setId(1, android.R.id.progress)
+            setLayerHeight(0, dp(4f))
+            setLayerGravity(0, Gravity.CENTER_VERTICAL)
+            setLayerHeight(1, dp(4f))
+            setLayerGravity(1, Gravity.CENTER_VERTICAL)
+        }
+    }
+
+    private fun handleToggleClick() {
+        if (isRunning) {
+            stopService(Intent(this, MotionOverlayService::class.java))
+            isRunning = false
+            refreshStatusUI()
+            toggleButton.postDelayed({ if (!isFinishing) refreshStatusUI() }, 250)
+            return
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            showOverlayPermissionDialog()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF_PERMISSION)
+            return
+        }
+        startOverlayService()
+    }
+
+    private fun showOverlayPermissionDialog() {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Izin overlay diperlukan")
+            .setMessage("Izinkan TenangdiJalan tampil di atas aplikasi lain supaya titik gerak bisa muncul saat membuka aplikasi apa pun.")
+            .setPositiveButton("Buka Pengaturan") { _, _ ->
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                        startActivity(intent)
+            }
+            .setNegativeButton("Nanti", null)
+            .show()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_NOTIF_PERMISSION && Settings.canDrawOverlays(this)) {
+            startOverlayService()
+        }
+    }
+
+    private fun startOverlayService() {
+        startForegroundService(Intent(this, MotionOverlayService::class.java))
+        isRunning = true
+        refreshStatusUI()
+        toggleButton.postDelayed({ if (!isFinishing) refreshStatusUI() }, 300)
+    }
+
+    private fun refreshStatusUI() {
+        val hasOverlay = Settings.canDrawOverlays(this)
+        val dotColor: Int
+        if (isRunning) {
+            dotColor = Color.parseColor("#30D158")
+            statusTitle.text = "Aktif"
+            statusHint.text = "Titik gerak berjalan di pinggir layar"
+            toggleButton.text = "Hentikan Overlay"
+            toggleButton.setTextColor(Color.parseColor("#FF6961"))
+            toggleButton.background = pillBg(
+                fillColor = Color.argb(46, 255, 69, 58),
+                strokeColor = Color.argb(100, 255, 105, 97)
+            )
+        } else if (!hasOverlay) {
+            dotColor = Color.parseColor("#F2C94C")
+            statusTitle.text = "Perlu izin overlay"
+            statusHint.text = "Ketuk tombol di bawah untuk mengaktifkan"
+            toggleButton.text = "Izinkan & Aktifkan"
+            toggleButton.setTextColor(Color.WHITE)
+            toggleButton.background = pillBg(
+                fillColor = Color.parseColor("#2F80ED"),
+                strokeColor = Color.argb(85, 255, 255, 255)
+            )
+        } else {
+            dotColor = Color.argb(120, 255, 255, 255)
+            statusTitle.text = "Siap digunakan"
+            statusHint.text = "Ketuk saat mulai perjalanan"
+            toggleButton.text = "Aktifkan Overlay"
+            toggleButton.setTextColor(Color.WHITE)
+            toggleButton.background = pillBg(
+                fillColor = Color.parseColor("#2F80ED"),
+                strokeColor = Color.argb(85, 255, 255, 255)
+            )
+        }
+
+        statusDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(dotColor)
+        }
+    }
+
+    private fun loadPreferences() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val legacy = prefs.getInt(KEY_INTENSITY, 100)
+        selectedColor = prefs.getInt(KEY_COLOR, Color.WHITE)
+        dotOpacity = prefs.getInt(MotionOverlayService.KEY_OPACITY, 90).coerceIn(50, 100)
+        dotSize = prefs.getInt(MotionOverlayService.KEY_SIZE, legacy).coerceIn(40, 180)
+        dotSensitivity = prefs.getInt(MotionOverlayService.KEY_SENSITIVITY, legacy).coerceIn(40, 180)
+    }
+
+    private fun saveColorAndNotify() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_COLOR, selectedColor)
+            .apply()
+        updateSwatchHighlights()
+        updatePreview()
+        notifyStyleUpdated()
+    }
+
+    private fun saveIntAndNotify(key: String, value: Int, refreshPreview: Boolean) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(key, value)
+            .apply()
+        if (refreshPreview) updatePreview()
+        notifyStyleUpdated()
+    }
+
+    private fun resetPreferences() {
+        selectedColor = Color.WHITE
+        dotOpacity = 90
+        dotSize = 100
+        dotSensitivity = 100
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_COLOR, selectedColor)
+            .putInt(KEY_INTENSITY, 100)
+            .putInt(MotionOverlayService.KEY_OPACITY, dotOpacity)
+            .putInt(MotionOverlayService.KEY_SIZE, dotSize)
+            .putInt(MotionOverlayService.KEY_SENSITIVITY, dotSensitivity)
+            .apply()
+        opacitySeekBar.progress = dotOpacity - 50
+        sizeSeekBar.progress = dotSize - 40
+        sensitivitySeekBar.progress = dotSensitivity - 40
+        updateSwatchHighlights()
+        updatePreview()
+        notifyStyleUpdated()
+    }
+
+    private fun notifyStyleUpdated() {
+        val intent = Intent(ACTION_UPDATE_STYLE).apply { setPackage(packageName) }
         sendBroadcast(intent)
+    }
+
+    private fun updateSwatchHighlights() {
+        val name = swatchOptions.firstOrNull { it.second == selectedColor }?.first ?: "Kustom"
+        colorLabel.text = name
+        for ((colorValue, ring) in swatchRings) {
+            ring.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                if (colorValue == selectedColor) {
+                    setStroke(dp(2f), Color.WHITE)
+                } else {
+                    setStroke(dp(1f), Color.argb(30, 255, 255, 255))
+                }
+            }
+        }
+    }
+
+    private fun updatePreview() {
+        previewView.setStyle(selectedColor, dotOpacity, dotSize / 100f)
+    }
+
+    private fun glassCard(paddingDp: Float): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = dp(paddingDp)
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.argb(28, 255, 255, 255),
+                    Color.argb(14, 210, 224, 255)
+                )
+            ).apply {
+                cornerRadius = dpF(24f)
+                setStroke(dp(1f), Color.argb(46, 255, 255, 255))
+            }
+        }
+    }
+
+    private fun pillBg(fillColor: Int, strokeColor: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpF(999f)
+            setColor(fillColor)
+            setStroke(dp(1f), strokeColor)
+        }
+    }
+
+    private fun divider(): View {
+        return View(this).apply {
+            setBackgroundColor(Color.argb(24, 255, 255, 255))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1f)
+            ).apply {
+                topMargin = dp(12f)
+                bottomMargin = dp(12f)
+            }
+        }
+    }
+
+    private fun spacer(heightDp: Float): View {
+        return View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(heightDp)
+            )
+        }
+    }
+
+    private fun matchWrap(): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    private fun dp(value: Float): Int = (value * resources.displayMetrics.density).roundToInt()
+    private fun dpF(value: Float): Float = value * resources.displayMetrics.density
+
+    private class AmbientBgView(context: Context) : View(context) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var topGlow: RadialGradient? = null
+        private var bottomGlow: RadialGradient? = null
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w <= 0 || h <= 0) return
+            topGlow = RadialGradient(
+                w * 0.18f,
+                h * 0.08f,
+                w * 0.85f,
+                Color.argb(58, 47, 128, 237),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+            bottomGlow = RadialGradient(
+                w * 0.90f,
+                h * 0.88f,
+                w * 0.78f,
+                Color.argb(38, 120, 155, 220),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            bgPaint.color = Color.parseColor("#0B0E14")
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+            topGlow?.let {
+                glowPaint.shader = it
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), glowPaint)
+            }
+            bottomGlow?.let {
+                glowPaint.shader = it
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), glowPaint)
+            }
+        }
+    }
+
+    private class TDotLogoView(context: Context) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val rect = RectF()
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1f * density
+            color = Color.argb(46, 255, 255, 255)
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.WHITE
+        }
+        private var glowShader: RadialGradient? = null
+
+        private val logoDots = arrayOf(
+            floatArrayOf(0.18f, 0.25f, 0.042f),
+            floatArrayOf(0.34f, 0.25f, 0.055f),
+            floatArrayOf(0.50f, 0.25f, 0.063f),
+            floatArrayOf(0.66f, 0.25f, 0.055f),
+            floatArrayOf(0.82f, 0.25f, 0.042f),
+            floatArrayOf(0.30f, 0.40f, 0.040f),
+            floatArrayOf(0.50f, 0.40f, 0.049f),
+            floatArrayOf(0.70f, 0.40f, 0.040f),
+            floatArrayOf(0.41f, 0.55f, 0.040f),
+            floatArrayOf(0.59f, 0.55f, 0.040f),
+            floatArrayOf(0.50f, 0.69f, 0.039f),
+            floatArrayOf(0.50f, 0.81f, 0.026f)
+        )
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w <= 0 || h <= 0) return
+            glowShader = RadialGradient(
+                w * 0.5f,
+                h * 0.40f,
+                w * 0.55f,
+                Color.argb(66, 47, 128, 237),
+                Color.TRANSPARENT,
+                Shader.TileMode.CLAMP
+            )
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val halfStroke = strokePaint.strokeWidth / 2f
+            val corner = 12f * density
+            rect.set(halfStroke, halfStroke, w - halfStroke, h - halfStroke)
+
+            bgPaint.shader = null
+            bgPaint.color = Color.parseColor("#0B0E14")
+            canvas.drawRoundRect(rect, corner, corner, bgPaint)
+
+            glowShader?.let {
+                bgPaint.shader = it
+                canvas.drawRoundRect(rect, corner, corner, bgPaint)
+            }
+            bgPaint.shader = null
+            canvas.drawRoundRect(rect, corner, corner, strokePaint)
+
+            val s = minOf(w, h)
+            for (d in logoDots) {
+                canvas.drawCircle(d[0] * w, d[1] * h, d[2] * s, dotPaint)
+            }
+        }
+    }
+
+    private class DotPreviewView(context: Context) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val clipPath = Path()
+        private val rect = RectF()
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1f * density
+            color = Color.argb(46, 255, 255, 255)
+        }
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val shadowInner = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val shadowOuter = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
+        private var dotColor = Color.WHITE
+        private var opacityPercent = 90
+        private var sizeScale = 1f
+
+        private val sampleXs = floatArrayOf(0.10f, 0.23f, 0.43f, 0.57f, 0.77f, 0.90f)
+        private val sampleBaseDp = floatArrayOf(2.8f, 3.6f, 3.2f, 2.7f, 3.6f, 2.8f)
+
+        fun setStyle(color: Int, opacity: Int, size: Float) {
+            dotColor = color
+            opacityPercent = opacity.coerceIn(50, 100)
+            sizeScale = size.coerceIn(0.4f, 1.8f)
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+
+            val corner = 16f * density
+            rect.set(0f, 0f, w, h)
+            clipPath.reset()
+            clipPath.addRoundRect(rect, corner, corner, Path.Direction.CW)
+
+            canvas.save()
+            canvas.clipPath(clipPath)
+
+            // 3 zona contoh: app gelap, app warna-warni, app terang
+            bgPaint.color = Color.parseColor("#10141E")
+            canvas.drawRect(0f, 0f, w / 3f, h, bgPaint)
+            bgPaint.color = Color.parseColor("#2F69B0")
+            canvas.drawRect(w / 3f, 0f, w * 2f / 3f, h, bgPaint)
+            bgPaint.color = Color.parseColor("#E6ECF4")
+            canvas.drawRect(w * 2f / 3f, 0f, w, h, bgPaint)
+
+            val userAlpha = (opacityPercent / 100f * 255f).roundToInt().coerceIn(128, 255)
+            val isDarkDot = Color.luminance(dotColor) < 0.35f
+            val shadowRgb = if (isDarkDot) 255 else 0
+            val r = Color.red(dotColor)
+            val g = Color.green(dotColor)
+            val b = Color.blue(dotColor)
+
+            shadowOuter.color = Color.argb((userAlpha * 0.24f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+            shadowInner.color = Color.argb((userAlpha * 0.48f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+            paint.color = Color.argb(userAlpha, r, g, b)
+
+            val cy = h * 0.5f
+            val shiftY = 0.6f * sizeScale * density
+            val innerPad = 1.0f * sizeScale * density
+            val outerPad = 2.2f * sizeScale * density
+            val maxRadius = h * 0.28f
+
+            for (i in sampleXs.indices) {
+                val radius = (sampleBaseDp[i] * sizeScale * density).coerceAtMost(maxRadius)
+                val x = sampleXs[i] * w
+                canvas.drawCircle(x, cy + shiftY, radius + outerPad, shadowOuter)
+                canvas.drawCircle(x, cy + shiftY, radius + innerPad, shadowInner)
+                canvas.drawCircle(x, cy, radius, paint)
+            }
+            canvas.restore()
+
+            val half = borderPaint.strokeWidth / 2f
+            rect.set(half, half, w - half, h - half)
+            canvas.drawRoundRect(rect, corner, corner, borderPaint)
+        }
     }
 }
