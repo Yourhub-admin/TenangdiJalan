@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -17,44 +18,55 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
+import android.view.Display
+import android.view.Surface
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
-import kotlin.math.PI
-import kotlin.math.sin
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
-import kotlin.random.Random
 
 class MotionOverlayService : Service(), SensorEventListener {
 
+    companion object {
+        // Kunci preferensi siap pakai untuk Langkah 2 (MainActivity)
+        const val KEY_OPACITY = "dot_opacity"
+        const val KEY_SIZE = "dot_size"
+        const val KEY_SENSITIVITY = "dot_sensitivity"
+    }
+
     private lateinit var windowManager: WindowManager
-    private lateinit var overlayView: SnowDotsView
+    private lateinit var overlayView: PatternDotsView
     private lateinit var sensorManager: SensorManager
     private var accelSensor: Sensor? = null
     private var usingFallbackAccel = false
 
     private var gravX = 0f
     private var gravY = 0f
-    private var smoothX = 0f
-    private var smoothY = 0f
+
+    private var velX = 0f
+    private var velY = 0f
+    private var flowX = 0f
+    private var flowY = 0f
     private var motionEnergy = 0f
 
     private var lastTimestampMs = 0L
-    private var idleSeconds = 0f
-    private var idleFade = 1f
-    private var wasVisible = true
-
-    private val deadzone = 0.45f
+    private var isSettled = false
+    private val deadzone = 0.40f
 
     private var receiverRegistered = false
     private val styleReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (::overlayView.isInitialized) {
                 overlayView.reloadPreferences()
-                wakeForPreview()
+                isSettled = false
+                overlayView.updateMotion(flowX, flowY, motionEnergy)
             }
         }
     }
@@ -64,7 +76,7 @@ class MotionOverlayService : Service(), SensorEventListener {
         startAsForeground()
 
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        overlayView = SnowDotsView(this)
+        overlayView = PatternDotsView(this)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -75,6 +87,10 @@ class MotionOverlayService : Service(), SensorEventListener {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            params.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
 
         windowManager.addView(overlayView, params)
 
@@ -107,11 +123,22 @@ class MotionOverlayService : Service(), SensorEventListener {
         return START_NOT_STICKY
     }
 
-    private fun wakeForPreview() {
-        idleSeconds = 0f
-        idleFade = 1f
-        wasVisible = true
-        overlayView.updateMotion(0.016f, smoothX, smoothY, motionEnergy.coerceAtLeast(0.35f), idleFade)
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::overlayView.isInitialized) {
+            isSettled = false
+            overlayView.requestApplyInsets()
+            overlayView.invalidate()
+        }
+    }
+
+    private fun getCurrentRotation(): Int {
+        return if (::overlayView.isInitialized && overlayView.display != null) {
+            overlayView.display.rotation
+        } else {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            dm.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        }
     }
 
     private fun startAsForeground() {
@@ -126,7 +153,7 @@ class MotionOverlayService : Service(), SensorEventListener {
 
         val notification = Notification.Builder(this, channelId)
             .setContentTitle("TenangJalan aktif")
-            .setContentText("Snow motion cues berjalan di layar")
+            .setContentText("Motion cues adaptif berjalan di layar")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
 
@@ -146,59 +173,80 @@ class MotionOverlayService : Service(), SensorEventListener {
         }
         lastTimestampMs = now
 
-        val ax: Float
-        val ay: Float
-
+        val rawAx: Float
+        val rawAy: Float
         if (usingFallbackAccel) {
             gravX = 0.8f * gravX + 0.2f * event.values[0]
             gravY = 0.8f * gravY + 0.2f * event.values[1]
-            ax = event.values[0] - gravX
-            ay = event.values[1] - gravY
+            rawAx = event.values[0] - gravX
+            rawAy = event.values[1] - gravY
         } else {
-            ax = event.values[0]
-            ay = event.values[1]
+            rawAx = event.values[0]
+            rawAy = event.values[1]
         }
 
-        val rawMagnitude = sqrt(ax * ax + ay * ay)
-        val effectiveMag = if (rawMagnitude > deadzone) rawMagnitude - deadzone else 0f
-
-        if (effectiveMag > 0f) {
-            idleSeconds = 0f
-            idleFade = (idleFade + dt * 4.5f).coerceAtMost(1f)
-        } else {
-            idleSeconds += dt
-            if (idleSeconds > 1.6f) {
-                idleFade = (idleFade - dt * 0.65f).coerceAtLeast(0f)
+        // Remap sumbu sensor ke orientasi layar aktif (Portrait / Landscape)
+        val ax: Float
+        val ay: Float
+        when (getCurrentRotation()) {
+            Surface.ROTATION_90 -> {
+                ax = -rawAy
+                ay = rawAx
+            }
+            Surface.ROTATION_180 -> {
+                ax = -rawAx
+                ay = -rawAy
+            }
+            Surface.ROTATION_270 -> {
+                ax = rawAy
+                ay = -rawAx
+            }
+            else -> {
+                ax = rawAx
+                ay = rawAy
             }
         }
 
-        val targetX = if (effectiveMag > 0f) -ax * 20f else 0f
-        val targetY = if (effectiveMag > 0f) ay * 20f else 0f
-        val posLerp = (dt * 7.5f).coerceAtMost(1f)
-        smoothX += posLerp * (targetX - smoothX)
-        smoothY += posLerp * (targetY - smoothY)
+        val rawMag = sqrt(ax * ax + ay * ay)
+        val effMag = if (rawMag > deadzone) rawMag - deadzone else 0f
+        val sensScale = overlayView.getSensitivityScale()
 
-        val targetEnergy = (effectiveMag / 3.2f).coerceIn(0f, 1f)
-        val energySpeed = if (targetEnergy > motionEnergy) 10f else 3.2f
-        val energyLerp = (dt * energySpeed).coerceAtMost(1f)
-        motionEnergy += energyLerp * (targetEnergy - motionEnergy)
+        if (effMag > 0f) {
+            val factor = effMag / rawMag
+            val pushX = -ax * factor
+            val pushY = ay * factor
+            velX += pushX * 1.35f * dt * sensScale
+            velY += pushY * 1.35f * dt * sensScale
+            isSettled = false
+        }
 
-        if (idleFade <= 0.001f) {
-            if (wasVisible) {
-                wasVisible = false
-                overlayView.updateMotion(dt, 0f, 0f, 0f, 0f)
+        val drag = exp(-3.4f * dt)
+        velX = (velX * drag).coerceIn(-1.8f, 1.8f)
+        velY = (velY * drag).coerceIn(-1.8f, 1.8f)
+
+        val targetEnergy = (effMag / 3.0f).coerceIn(0f, 1f)
+        val energySpeed = if (targetEnergy > motionEnergy) 10f else 3.0f
+        motionEnergy += (dt * energySpeed).coerceAtMost(1f) * (targetEnergy - motionEnergy)
+
+        if (abs(velX) < 0.002f && abs(velY) < 0.002f && motionEnergy < 0.005f) {
+            velX = 0f
+            velY = 0f
+            motionEnergy = 0f
+            if (!isSettled) {
+                isSettled = true
+                overlayView.updateMotion(flowX, flowY, 0f)
             }
             return
         }
 
-        wasVisible = true
-        overlayView.updateMotion(
-            dt,
-            smoothX.coerceIn(-64f, 64f),
-            smoothY.coerceIn(-80f, 80f),
-            motionEnergy,
-            idleFade
-        )
+        flowX = wrap01(flowX + velX * dt)
+        flowY = wrap01(flowY + velY * dt)
+        overlayView.updateMotion(flowX, flowY, motionEnergy)
+    }
+
+    private fun wrap01(value: Float): Float {
+        val m = value % 1f
+        return if (m < 0f) m + 1f else m
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -221,20 +269,7 @@ class MotionOverlayService : Service(), SensorEventListener {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private data class SnowDot(
-        var xRatio: Float = 0f,
-        var yRatio: Float = 0f,
-        var baseSizeDp: Float = 2.5f,
-        var depth: Float = 1f,
-        var life: Float = 0f,
-        var lifeSpeed: Float = 0.25f,
-        var driftVx: Float = 0f,
-        var driftVy: Float = 0.01f,
-        var phase: Float = 0f
-    )
-
-    private class SnowDotsView(context: Context) : View(context) {
-        private val rng = Random(SystemClock.uptimeMillis())
+    private class PatternDotsView(context: Context) : View(context) {
         private val density = resources.displayMetrics.density
 
         private var safeLeft = dp(10f)
@@ -242,16 +277,32 @@ class MotionOverlayService : Service(), SensorEventListener {
         private var safeRight = dp(10f)
         private var safeBottom = dp(28f)
 
-        private var offsetX = 0f
-        private var offsetY = 0f
+        // Parameter grid adaptif (dihitung ulang hanya saat ukuran layar/inset berubah)
+        private var isLandscape = false
+        private var sideCols = 2
+        private var sideRowsPerCol = 3
+        private var topBottomPairs = 1
+        private var usableW = 0f
+        private var usableH = 0f
+        private var sideBandW = 0f
+        private var topBandH = 0f
+        private var sidePadY = 0f
+        private var sideSpanY = 0f
+        private var wingLeftStart = 0.22f
+        private var wingLeftEnd = 0.42f
+        private var wingRightStart = 0.58f
+        private var wingRightEnd = 0.78f
+
+        private var flowX = 0f
+        private var flowY = 0f
         private var energy = 0f
-        private var idleFade = 1f
 
         private var dotColor = Color.WHITE
         private var isDarkDot = false
-        private var intensityScale = 1f
+        private var sizeScale = 1f
+        private var sensitivityScale = 1f
+        private var opacityPercent = 90
 
-        private val dots = mutableListOf<SnowDot>()
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val shadowInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val shadowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -264,9 +315,9 @@ class MotionOverlayService : Service(), SensorEventListener {
                         WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
                     )
                     safeLeft = maxOf(sys.left.toFloat() + padExtra, dp(10f))
-                    safeTop = maxOf(sys.top.toFloat() + padExtra, dp(38f))
+                    safeTop = maxOf(sys.top.toFloat() + padExtra, dp(16f))
                     safeRight = maxOf(sys.right.toFloat() + padExtra, dp(10f))
-                    safeBottom = maxOf(sys.bottom.toFloat() + padExtra, dp(28f))
+                    safeBottom = maxOf(sys.bottom.toFloat() + padExtra, dp(16f))
                 } else {
                     @Suppress("DEPRECATION")
                     val topBase = insets.systemWindowInsetTop
@@ -276,21 +327,14 @@ class MotionOverlayService : Service(), SensorEventListener {
                     val leftBase = insets.systemWindowInsetLeft
                     @Suppress("DEPRECATION")
                     val rightBase = insets.systemWindowInsetRight
-                    val cutoutTop = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        insets.displayCutout?.safeInsetTop ?: 0
-                    } else 0
-                    safeLeft = maxOf(leftBase.toFloat() + padExtra, dp(10f))
-                    safeTop = maxOf(maxOf(topBase, cutoutTop).toFloat() + padExtra, dp(38f))
-                    safeRight = maxOf(rightBase.toFloat() + padExtra, dp(10f))
-                    safeBottom = maxOf(bottomBase.toFloat() + padExtra, dp(28f))
+                    val cutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) insets.displayCutout else null
+                    safeLeft = maxOf(maxOf(leftBase, cutout?.safeInsetLeft ?: 0).toFloat() + padExtra, dp(10f))
+                    safeTop = maxOf(maxOf(topBase, cutout?.safeInsetTop ?: 0).toFloat() + padExtra, dp(16f))
+                    safeRight = maxOf(maxOf(rightBase, cutout?.safeInsetRight ?: 0).toFloat() + padExtra, dp(10f))
+                    safeBottom = maxOf(maxOf(bottomBase, cutout?.safeInsetBottom ?: 0).toFloat() + padExtra, dp(16f))
                 }
+                updateGridMetrics(width, height)
                 insets
-            }
-
-            repeat(22) {
-                val dot = SnowDot()
-                respawnDot(dot, randomLife = true)
-                dots.add(dot)
             }
             reloadPreferences()
         }
@@ -300,111 +344,173 @@ class MotionOverlayService : Service(), SensorEventListener {
             requestApplyInsets()
         }
 
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            updateGridMetrics(w, h)
+        }
+
+        private fun updateGridMetrics(w: Int, h: Int) {
+            if (w <= 0 || h <= 0) return
+            usableW = (w - safeLeft - safeRight).coerceAtLeast(100f)
+            usableH = (h - safeTop - safeBottom).coerceAtLeast(100f)
+
+            val usableWDp = usableW / density
+            val usableHDp = usableH / density
+            isLandscape = w > h
+
+            if (isLandscape) {
+                if (usableHDp < 325f) {
+                    sideCols = 1
+                    sideRowsPerCol = 2
+                } else {
+                    sideCols = 2
+                    sideRowsPerCol = (usableHDp / 200f).roundToInt().coerceIn(2, 4)
+                }
+                topBottomPairs = (usableWDp / 520f).roundToInt().coerceIn(1, 2)
+                sideBandW = minOf(usableW * 0.16f, dp(115f))
+                topBandH = minOf(usableH * 0.15f, dp(58f))
+                sidePadY = usableH * 0.16f
+                sideSpanY = usableH * 0.68f
+                // Geser jangkar atas–bawah ke sudut biar tengah subtitle/seekbar bersih
+                wingLeftStart = 0.16f
+                wingLeftEnd = 0.30f
+                wingRightStart = 0.70f
+                wingRightEnd = 0.84f
+            } else {
+                sideCols = 2
+                sideRowsPerCol = (usableHDp / 245f).roundToInt().coerceIn(2, 5)
+                topBottomPairs = (usableWDp / 380f).roundToInt().coerceIn(1, 2)
+                sideBandW = minOf(usableW * 0.21f, dp(125f))
+                topBandH = minOf(usableH * 0.11f, dp(88f))
+                sidePadY = usableH * 0.12f
+                sideSpanY = usableH * 0.76f
+                // Jaga jarak aman dari kolom pinggir & kamera punch-hole di tengah atas
+                wingLeftStart = 0.22f
+                wingLeftEnd = 0.42f
+                wingRightStart = 0.58f
+                wingRightEnd = 0.78f
+            }
+        }
+
         private fun dp(value: Float): Float = value * density
 
-        private fun respawnDot(dot: SnowDot, randomLife: Boolean) {
-            val zone = rng.nextInt(4)
-            when (zone) {
-                0 -> { // Kiri
-                    dot.xRatio = rng.nextFloat() * 0.13f + 0.01f
-                    dot.yRatio = rng.nextFloat() * 0.86f + 0.07f
-                }
-                1 -> { // Kanan
-                    dot.xRatio = rng.nextFloat() * 0.13f + 0.86f
-                    dot.yRatio = rng.nextFloat() * 0.86f + 0.07f
-                }
-                2 -> { // Atas aman
-                    dot.xRatio = rng.nextFloat() * 0.70f + 0.15f
-                    dot.yRatio = rng.nextFloat() * 0.08f + 0.01f
-                }
-                else -> { // Bawah aman
-                    dot.xRatio = rng.nextFloat() * 0.70f + 0.15f
-                    dot.yRatio = rng.nextFloat() * 0.08f + 0.90f
-                }
-            }
-            dot.baseSizeDp = rng.nextFloat() * 1.6f + 1.8f
-            dot.depth = rng.nextFloat() * 0.85f + 0.50f
-            dot.life = if (randomLife) rng.nextFloat() else 0f
-            dot.lifeSpeed = rng.nextFloat() * 0.16f + 0.18f // Siklus muncul-hilang ~3-5 detik
-            dot.driftVx = (rng.nextFloat() - 0.5f) * 0.014f
-            dot.driftVy = rng.nextFloat() * 0.011f + 0.005f
-            dot.phase = rng.nextFloat() * (PI.toFloat() * 2f)
+        private fun wrap01(value: Float): Float {
+            val m = value % 1f
+            return if (m < 0f) m + 1f else m
         }
+
+        private fun smoothBand(t: Float, enterEnd: Float, exitStart: Float): Float {
+            return when {
+                t <= 0f || t >= 1f -> 0f
+                t < enterEnd -> {
+                    val x = t / enterEnd
+                    x * x * (3f - 2f * x)
+                }
+                t > exitStart -> {
+                    val x = (1f - t) / (1f - exitStart)
+                    x * x * (3f - 2f * x)
+                }
+                else -> 1f
+            }
+        }
+
+        fun getSensitivityScale(): Float = sensitivityScale
 
         fun reloadPreferences() {
             val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+            val legacy = prefs.getInt(MainActivity.KEY_INTENSITY, 100)
             dotColor = prefs.getInt(MainActivity.KEY_COLOR, Color.WHITE)
-            val intensity = prefs.getInt(MainActivity.KEY_INTENSITY, 100)
-            intensityScale = intensity / 100f
+            sizeScale = prefs.getInt(KEY_SIZE, legacy).coerceIn(40, 180) / 100f
+            sensitivityScale = prefs.getInt(KEY_SENSITIVITY, legacy).coerceIn(40, 180) / 100f
+            opacityPercent = prefs.getInt(KEY_OPACITY, 90).coerceIn(50, 100)
             isDarkDot = Color.luminance(dotColor) < 0.35f
             invalidate()
         }
 
-        fun updateMotion(
-            dt: Float,
-            dx: Float,
-            dy: Float,
-            motionEnergy: Float,
-            fade: Float
-        ) {
-            offsetX = dx
-            offsetY = dy
+        fun updateMotion(fx: Float, fy: Float, motionEnergy: Float) {
+            flowX = fx
+            flowY = fy
             energy = motionEnergy
-            idleFade = fade
-
-            if (idleFade > 0.001f) {
-                for (dot in dots) {
-                    dot.life += dt * dot.lifeSpeed * (0.45f + energy * 1.15f)
-                    if (dot.life >= 1f) {
-                        respawnDot(dot, randomLife = false)
-                    } else {
-                        val driftScale = dt * (0.35f + energy * 1.35f)
-                        dot.xRatio += dot.driftVx * driftScale
-                        dot.yRatio += dot.driftVy * driftScale
-                    }
-                }
-            }
             invalidate()
+        }
+
+        private fun drawCueDot(
+            canvas: Canvas,
+            x: Float,
+            y: Float,
+            baseDp: Float,
+            edgeScale: Float,
+            userAlpha: Int,
+            r: Int,
+            g: Int,
+            b: Int,
+            shadowRgb: Int,
+            shadowShiftY: Float,
+            innerPad: Float,
+            outerPad: Float
+        ) {
+            if (edgeScale <= 0.02f) return
+            val radius = dp((baseDp + energy * 3.0f) * sizeScale * edgeScale)
+            if (radius < dp(0.4f)) return
+
+            val dotAlpha = (userAlpha * edgeScale).roundToInt().coerceIn(0, 255)
+            if (dotAlpha < 4) return
+
+            shadowOuterPaint.color = Color.argb((dotAlpha * 0.24f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+            shadowInnerPaint.color = Color.argb((dotAlpha * 0.48f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+            paint.color = Color.argb(dotAlpha, r, g, b)
+
+            canvas.drawCircle(x, y + shadowShiftY, radius + outerPad, shadowOuterPaint)
+            canvas.drawCircle(x, y + shadowShiftY, radius + innerPad, shadowInnerPaint)
+            canvas.drawCircle(x, y, radius, paint)
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (idleFade <= 0.001f) return
+            if (usableW <= 0f || usableH <= 0f) return
 
-            val usableW = (width - safeLeft - safeRight).coerceAtLeast(100f)
-            val usableH = (height - safeTop - safeBottom).coerceAtLeast(100f)
-
-            val baseAlpha = (110 + energy * 120).coerceIn(70f, 230f) * idleFade
+            // 50% -> alpha 128, 100% -> alpha 255 (solid penuh tanpa transparan)
+            val userAlpha = (opacityPercent / 100f * 255f).roundToInt().coerceIn(128, 255)
             val shadowRgb = if (isDarkDot) 255 else 0
             val r = Color.red(dotColor)
             val g = Color.green(dotColor)
             val b = Color.blue(dotColor)
 
-            val shadowShiftY = dp(0.6f) * intensityScale
-            val innerPad = dp(0.9f) * intensityScale
-            val outerPad = dp(2.1f) * intensityScale
-            val swayPx = dp(3.5f)
-            val offsetXScaled = dp(offsetX * 0.36f)
-            val offsetYScaled = dp(offsetY * 0.36f)
+            val shadowShiftY = dp(0.6f) * sizeScale
+            val innerPad = dp(1.0f) * sizeScale
+            val outerPad = dp(2.3f) * sizeScale
 
-            for (dot in dots) {
-                val lifeAlpha = sin(dot.life * PI.toFloat()).coerceIn(0f, 1f)
-                val dotAlpha = (baseAlpha * lifeAlpha).toInt().coerceIn(0, 235)
-                if (dotAlpha < 3) continue
+            // --- Zona Kiri & Kanan (poros utama, berpola simetris) ---
+            for (i in 0 until sideRowsPerCol) {
+                if (sideCols == 1) {
+                    val v = wrap01((i + 0.5f) / sideRowsPerCol + flowY * 0.55f)
+                    val vFade = smoothBand(v, 0.08f, 0.92f)
+                    val y = safeTop + sidePadY + v * sideSpanY
 
-                val sway = sin(dot.life * PI.toFloat() * 2f + dot.phase) * swayPx
-                val x = safeLeft + dot.xRatio * usableW + sway + offsetXScaled * dot.depth * intensityScale
-                val y = safeTop + dot.yRatio * usableH + offsetYScaled * dot.depth * intensityScale
-                val radius = dp(dot.baseSizeDp + energy * 4.2f * dot.depth) * intensityScale
+                    val uL = wrap01(0.40f + flowX)
+                    val xL = safeLeft + uL * sideBandW
+                    drawCueDot(canvas, xL, y, 3.3f, smoothBand(uL, 0.16f, 0.68f) * vFade,
+                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
 
-                shadowOuterPaint.color = Color.argb((dotAlpha * 0.20f).toInt(), shadowRgb, shadowRgb, shadowRgb)
-                shadowInnerPaint.color = Color.argb((dotAlpha * 0.36f).toInt(), shadowRgb, shadowRgb, shadowRgb)
-                paint.color = Color.argb(dotAlpha, r, g, b)
+                    val uR = wrap01(0.40f - flowX)
+                    val xR = (width - safeRight) - uR * sideBandW
+                    drawCueDot(canvas, xR, y, 3.3f, smoothBand(uR, 0.16f, 0.68f) * vFade,
+                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
+                } else {
+                    // Kolom luar
+                    val vOuter = wrap01((i + 0.25f) / sideRowsPerCol + flowY * 0.55f)
+                    val vOuterFade = smoothBand(vOuter, 0.08f, 0.92f)
+                    val yOuter = safeTop + sidePadY + vOuter * sideSpanY
 
-                canvas.drawCircle(x, y + shadowShiftY, radius + outerPad, shadowOuterPaint)
-                canvas.drawCircle(x, y + shadowShiftY, radius + innerPad, shadowInnerPaint)
-                canvas.drawCircle(x, y, radius, paint)
-            }
-        }
-    }
-}
+                    val uLO = wrap01(0.24f + flowX)
+                    val xLO = safeLeft + uLO * sideBandW
+                    drawCueDot(canvas, xLO, yOuter, 3.4f, smoothBand(uLO, 0.16f, 0.68f) * vOuterFade,
+                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
+
+                    val uRO = wrap01(0.24f - flowX)
+                    val xRO = (width - safeRight) - uRO * sideBandW
+                    drawCueDot(canvas, xRO, yOuter, 3.4f, smoothBand(uRO, 0.16f, 0.68f) * vOuterFade,
+                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
+
+                    // Kolom dalam (zigzag selang-seling, lebih cepat mengecil saat ke tengah)
+                    val vInner = wrap01((i + 0.75f
