@@ -74,8 +74,11 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setContentView(root)
         setupEdgeToEdge()
-        loadPreferences()
+        content.requestApplyInsets()
+        updateSwatchHighlights()
+     
 
         val root = FrameLayout(this)
         root.addView(
@@ -158,27 +161,35 @@ class MainActivity : Activity() {
         refreshStatusUI()
     }
 
-    private fun setupEdgeToEdge() {
-        @Suppress("DEPRECATION")
-        window.statusBarColor = Color.TRANSPARENT
-        @Suppress("DEPRECATION")
-        window.navigationBarColor = Color.TRANSPARENT
+     private fun setupEdgeToEdge() {
+     try {
+         @Suppress("DEPRECATION")
+         window.statusBarColor = Color.TRANSPARENT
+         @Suppress("DEPRECATION")
+         window.navigationBarColor = Color.TRANSPARENT
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false)
-            window.insetsController?.setSystemBarsAppearance(
-                0,
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility =
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-        }
-    }
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+             window.setDecorFitsSystemWindows(false)
+             window.decorView.post {
+                 try {
+                     window.insetsController?.setSystemBarsAppearance(
+                         0,
+                         WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                             WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                     )
+                 } catch (_: Throwable) {
+                 }
+             }
+         } else {
+             @Suppress("DEPRECATION")
+             window.decorView.systemUiVisibility =
+                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                     View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                     View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+         }
+     } catch (_: Throwable) {
+     }
+ }
 
     private fun applySafePadding(target: View) {
         target.setOnApplyWindowInsetsListener { view, insets ->
