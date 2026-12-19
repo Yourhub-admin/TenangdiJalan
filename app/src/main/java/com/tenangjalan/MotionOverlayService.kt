@@ -512,5 +512,53 @@ class MotionOverlayService : Service(), SensorEventListener {
                     drawCueDot(canvas, xRO, yOuter, 3.4f, smoothBand(uRO, 0.16f, 0.68f) * vOuterFade,
                         userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
 
-                    // Kolom dalam (zigzag selang-seling, lebih cepat mengecil saat ke tengah)
-                    val vInner = wrap01((i + 0.75f
+                                        // Kolom dalam (zigzag selang-seling, lebih cepat mengecil saat ke tengah)
+                    val vInner = wrap01((i + 0.75f) / sideRowsPerCol + flowY * 0.55f)
+                    val vInnerFade = smoothBand(vInner, 0.08f, 0.92f)
+                    val yInner = safeTop + sidePadY + vInner * sideSpanY
+
+                    val uLI = wrap01(0.60f + flowX)
+                    val xLI = safeLeft + uLI * sideBandW
+                    drawCueDot(canvas, xLI, yInner, 2.6f, smoothBand(uLI, 0.16f, 0.68f) * vInnerFade,
+                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
+
+                    val uRI = wrap01(0.60f - flowX)
+                    val xRI = (width - safeRight) - uRI * sideBandW
+                    drawCueDot(canvas, xRI, yInner, 2.6f, smoothBand(uRI, 0.16f, 0.68f) * vInnerFade,
+                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
+                }
+            }
+
+            // --- Zona Atas & Bawah (dikurung di sayap kiri & kanan agar tengah tetap bersih) ---
+            val leftWingSpan = (wingLeftEnd - wingLeftStart) * usableW
+            val rightWingSpan = (wingRightEnd - wingRightStart) * usableW
+
+            for (p in 0 until topBottomPairs) {
+                val baseLocal = (p + 0.5f) / topBottomPairs
+                val localU = wrap01(baseLocal + flowX * 0.45f)
+                val uFade = smoothBand(localU, 0.16f, 0.84f)
+
+                val xLeft = safeLeft + wingLeftStart * usableW + localU * leftWingSpan
+                val xRight = safeLeft + wingRightStart * usableW + localU * rightWingSpan
+
+                val vT = wrap01(0.34f + flowY)
+                val vTFade = smoothBand(vT, 0.16f, 0.68f)
+                val yT = safeTop + vT * topBandH
+
+                val vB = wrap01(0.34f - flowY)
+                val vBFade = smoothBand(vB, 0.16f, 0.68f)
+                val yB = (height - safeBottom) - vB * topBandH
+
+                drawCueDot(canvas, xLeft, yT, 2.8f, vTFade * uFade,
+                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
+                drawCueDot(canvas, xRight, yT, 2.8f, vTFade * uFade,
+                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
+
+                drawCueDot(canvas, xLeft, yB, 2.8f, vBFade * uFade,
+                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
+                drawCueDot(canvas, xRight, yB, 2.8f, vBFade * uFade,
+                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
+            }
+        }
+    }
+}
