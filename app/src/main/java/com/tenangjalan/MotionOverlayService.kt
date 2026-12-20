@@ -36,6 +36,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Display
+import android.view.Gravity
 import android.view.Surface
 import android.view.View
 import android.view.WindowInsets
@@ -44,10 +45,159 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
+
+internal class ExtrudeState {
+    var smoothVx: Float = 0f
+    var smoothVy: Float = 0f
+    var velocityInitialized: Boolean = false
+    var energy: Float = 0f
+    var lastDirX: Float = 0f
+    var lastDirY: Float = 0f
+
+    fun reset() {
+        smoothVx = 0f
+        smoothVy = 0f
+        velocityInitialized = false
+        energy = 0f
+        lastDirX = 0f
+        lastDirY = 0f
+    }
+}
+
+internal object ExtrudeRenderer {
+    fun update(
+        state: ExtrudeState,
+        vxPx: Float,
+        vyPx: Float,
+        dtSec: Float,
+        density: Float,
+        enabled: Boolean,
+        mode: String
+    ) {
+        val dt = dtSec.coerceIn(0.001f, 0.05f)
+        val safeDensity = density.coerceAtLeast(0.08f)
+        val speed = hypot(vxPx, vyPx)
+
+        if (!state.velocityInitialized) {
+            state.smoothVx = vxPx
+            state.smoothVy = vyPx
+            state.velocityInitialized = true
+        }
+
+        // Hitung delta SEBELUM update baseline agar lonjakan 1 frame tetap terbaca utuh
+        val dvx = vxPx - state.smoothVx
+        val dvy = vyPx - state.smoothVy
+        val impulseMag = hypot(dvx, dvy)
+
+        // Memori baseline ~250 ms: lurus konstan = nol ekor; gas/rem/belok tajam = nyala
+        val baselineAlpha = 1f - exp(-dt * 4.0f)
+        state.smoothVx += dvx * baselineAlpha
+        state.smoothVy += dvy * baselineAlpha
+
+        // Guard anti flip 180 derajat saat rem mendadak sampai berhenti total
+        if (speed > 15f * safeDensity) {
+            val inv = 1f / speed
+            state.lastDirX = vxPx * inv
+            state.lastDirY = vyPx * inv
+        } else if (state.lastDirX == 0f && state.lastDirY == 0f && impulseMag > 1f) {
+            val inv = 1f / impulseMag
+            state.lastDirX = dvx * inv
+            state.lastDirY = dvy * inv
+        }
+
+        val rawEnergy = if (mode == MotionOverlayService.EXTRUDE_MODE_SPEED) {
+            val thresholdPx = 95f * safeDensity
+            val maxSpeedPx = 390f * safeDensity
+            ((speed - thresholdPx) / (maxSpeedPx - thresholdPx)).coerceIn(0f, 1f)
+        } else {
+            val impulseThresholdPx = 45f * safeDensity
+            val impulseMaxPx = 220f * safeDensity
+            ((impulseMag - impulseThresholdPx) / (impulseMaxPx - impulseThresholdPx)).coerceIn(0f, 1f)
+        }
+
+        val targetEnergy = if (enabled) rawEnergy * rawEnergy else 0f
+
+        // Attack sigap, release jauh lebih agresif supaya ekor cepat lenyap dari dot asli
+        val attackRate = if (mode == MotionOverlayService.EXTRUDE_MODE_IMPULSE) 18f else 12f
+        val releaseRate = if (mode == MotionOverlayService.EXTRUDE_MODE_IMPULSE) 32f else 28f
+        val rate = if (targetEnergy > state.energy) attackRate else releaseRate
+
+        val smooth = 1f - exp(-dt * rate)
+        state.energy += (targetEnergy - state.energy) * smooth
+        if (state.energy < 0.015f) state.energy = 0f
+    }
+
+    fun draw(
+        canvas: Canvas,
+        paint: Paint,
+        state: ExtrudeState,
+        dotX: Float,
+        dotY: Float,
+        dotRadiusPx: Float,
+        dotColorRgb: Int,
+        dotAlphaInt: Int,
+        dotLifeAlpha: Float,
+        density: Float,
+        enabled: Boolean,
+        intensityPercent: Int
+    ) {
+        if (!enabled || state.energy <= 0.015f || dotAlphaInt < 4) return
+        if (state.lastDirX == 0f && state.lastDirY == 0f) return
+
+        val safeDensity = density.coerceAtLeast(0.08f)
+        val intensity = intensityPercent.coerceIn(
+            MotionOverlayService.MIN_EXTRUDE_INTENSITY,
+            MotionOverlayService.MAX_EXTRUDE_INTENSITY
+        ) / 100f
+
+        val maxTailPx = (26f * safeDensity) * (0.40f + 0.60f * intensity)
+        val tailLenPx = state.energy * maxTailPx
+        if (tailLenPx <= 1.2f * safeDensity) return
+
+        // Kurva kubik: saat dot mulai memudar, ekor mati jauh lebih dulu
+        val life = dotLifeAlpha.coerceIn(0f, 1f)
+        val fasterFade = life * life * life
+
+        // Alpha dikunci jauh di bawah dot asli (slider 100% -> maks 0.36x dot, hard-cap 0.38x)
+        val dotAlphaNorm = (dotAlphaInt / 255f).coerceIn(0f, 1f)
+        val maxBaseRatio = 0.12f + 0.24f * intensity
+        val nearAlphaF = (dotAlphaNorm * maxBaseRatio * state.energy * fasterFade)
+            .coerceIn(0f, dotAlphaNorm * 0.38f)
+        val nearAlphaInt = (nearAlphaF * 255f).roundToInt().coerceIn(0, 255)
+        if (nearAlphaInt <= 2) return
+
+        val farAlphaInt = (nearAlphaF * 0.35f * 255f).roundToInt().coerceIn(0, 255)
+
+        // Start dari tepi belakang dot supaya dot semi-transparan nggak ketumpuk double-alpha
+        val startOffset = dotRadiusPx * 1.05f
+        val startX = dotX - state.lastDirX * startOffset
+        val startY = dotY - state.lastDirY * startOffset
+        val midX = startX - state.lastDirX * (tailLenPx * 0.45f)
+        val midY = startY - state.lastDirY * (tailLenPx * 0.45f)
+        val endX = startX - state.lastDirX * tailLenPx
+        val endY = startY - state.lastDirY * tailLenPx
+
+        // Ketebalan garis tipis (~30%-42% diameter dot)
+        val baseStroke = (dotRadiusPx * 2f) * (0.30f + 0.12f * intensity)
+
+        // Set color DULU baru alpha (paint.color menimpa nilai alpha)
+        paint.color = dotColorRgb
+        paint.strokeWidth = baseStroke
+        paint.alpha = nearAlphaInt
+        canvas.drawLine(startX, startY, midX, midY, paint)
+
+        if (farAlphaInt > 1) {
+            paint.strokeWidth = baseStroke * 0.55f
+            paint.alpha = farAlphaInt
+            canvas.drawLine(midX, midY, endX, endY, paint)
+        }
+    }
+}
 
 internal object RaindropLayout {
     const val TILE_W_DP = 420f
@@ -68,6 +218,13 @@ internal object RaindropLayout {
         return if (clamped <= 1.5f) clamped else 1.5f + (clamped - 1.5f) * 0.42f
     }
 
+    // Skala jumlah cluster mode Rintik supaya pilihan Lebar nggak terlihat sepi/kosong
+    fun spreadDensityMultiplier(spreadMode: String): Float = when (spreadMode) {
+        MotionOverlayService.SIDE_COUNT_ONE -> 1.0f
+        MotionOverlayService.SIDE_COUNT_AUTO -> 2.2f
+        else -> 1.55f
+    }
+
     fun computeBandsPx(
         usableW: Float,
         usableH: Float,
@@ -78,23 +235,56 @@ internal object RaindropLayout {
     ): Pair<Float, Float> {
         val eff = effectiveScale(sizeScale)
         val extraDp = (eff - 1.5f).coerceAtLeast(0f) * 3.5f
-        val (sideDp, horizDp) = if (isLandscape) {
+
+        val sideFrac: Float
+        val horizFrac: Float
+        val minSideDp: Float
+        val minHorizDp: Float
+        val maxSideFrac: Float
+        val maxHorizFrac: Float
+
+        if (isLandscape) {
             when (spreadMode) {
-                MotionOverlayService.SIDE_COUNT_ONE -> 36f to 32f
-                MotionOverlayService.SIDE_COUNT_AUTO -> 62f to 52f
-                else -> 48f to 42f
+                MotionOverlayService.SIDE_COUNT_ONE -> {
+                    sideFrac = 0.075f; horizFrac = 0.10f
+                    minSideDp = 34f; minHorizDp = 30f
+                }
+                MotionOverlayService.SIDE_COUNT_AUTO -> {
+                    sideFrac = 0.265f; horizFrac = 0.275f
+                    minSideDp = 110f; minHorizDp = 76f
+                }
+                else -> {
+                    sideFrac = 0.155f; horizFrac = 0.185f
+                    minSideDp = 68f; minHorizDp = 50f
+                }
             }
+            maxSideFrac = 0.31f
+            maxHorizFrac = 0.33f
         } else {
             when (spreadMode) {
-                MotionOverlayService.SIDE_COUNT_ONE -> 34f to 38f
-                MotionOverlayService.SIDE_COUNT_AUTO -> 60f to 62f
-                else -> 46f to 48f
+                MotionOverlayService.SIDE_COUNT_ONE -> {
+                    sideFrac = 0.085f; horizFrac = 0.072f
+                    minSideDp = 30f; minHorizDp = 42f
+                }
+                MotionOverlayService.SIDE_COUNT_AUTO -> {
+                    sideFrac = 0.305f; horizFrac = 0.185f
+                    minSideDp = 96f; minHorizDp = 108f
+                }
+                else -> {
+                    sideFrac = 0.185f; horizFrac = 0.120f
+                    minSideDp = 60f; minHorizDp = 74f
+                }
             }
+            maxSideFrac = 0.35f
+            maxHorizFrac = 0.23f
         }
-        val maxSideFrac = if (isLandscape) 0.18f else 0.22f
-        val maxHorizFrac = if (isLandscape) 0.24f else 0.14f
-        val sidePx = ((sideDp + extraDp) * pxPerDp).coerceAtMost(usableW * maxSideFrac)
-        val horizPx = ((horizDp + extraDp * 0.7f) * pxPerDp).coerceAtMost(usableH * maxHorizFrac)
+
+        val sidePx = (usableW * sideFrac + extraDp * pxPerDp)
+            .coerceAtLeast(minSideDp * pxPerDp)
+            .coerceAtMost(usableW * maxSideFrac)
+        val horizPx = (usableH * horizFrac + extraDp * 0.7f * pxPerDp)
+            .coerceAtLeast(minHorizDp * pxPerDp)
+            .coerceAtMost(usableH * maxHorizFrac)
         return sidePx to horizPx
     }
 
@@ -190,7 +380,8 @@ internal class RintikEngine(seed: Long) {
         var totalLifeSec: Float = 4.2f,
         var restSec: Float = 0.45f,
         var resting: Boolean = false,
-        var members: List<RintikMember> = emptyList()
+        var members: List<RintikMember> = emptyList(),
+        val extrude: ExtrudeState = ExtrudeState()
     )
 
     private data class BandRect(
@@ -217,12 +408,14 @@ internal class RintikEngine(seed: Long) {
     private var sBottom = 0f
     private var areaMode = MotionOverlayService.AREA_NO_TOP
     private var densityMode = MotionOverlayService.DENSITY_NORMAL
+    private var spreadMode = MotionOverlayService.SIDE_COUNT_TWO
     private var pxPerDp = 1f
     private var sizeScale = 1f
 
     private var configured = false
     private var lastArea = ""
     private var lastDensity = ""
+    private var lastSpread = ""
     private var lastW = 0f
     private var lastH = 0f
 
@@ -231,6 +424,12 @@ internal class RintikEngine(seed: Long) {
 
     fun updateSizeScale(scale: Float) {
         sizeScale = scale
+    }
+
+    fun resetExtrudes() {
+        for (i in clusters.indices) {
+            clusters[i].extrude.reset()
+        }
     }
 
     fun configure(
@@ -246,6 +445,7 @@ internal class RintikEngine(seed: Long) {
         sterileBottom: Float,
         areaMode: String,
         densityMode: String,
+        spreadMode: String,
         sizeScale: Float,
         pxPerDp: Float
     ) {
@@ -256,6 +456,7 @@ internal class RintikEngine(seed: Long) {
         val needReseed = !configured ||
             lastArea != areaMode ||
             lastDensity != densityMode ||
+            lastSpread != spreadMode ||
             abs(w - lastW) > 18f * pxPerDp ||
             abs(h - lastH) > 18f * pxPerDp
 
@@ -271,12 +472,14 @@ internal class RintikEngine(seed: Long) {
         this.sRight = sterileRight
         this.areaMode = areaMode
         this.densityMode = densityMode
+        this.spreadMode = spreadMode
         this.sizeScale = sizeScale
         this.pxPerDp = pxPerDp
 
         if (needReseed) {
             lastArea = areaMode
             lastDensity = densityMode
+            lastSpread = spreadMode
             lastW = w
             lastH = h
             configured = true
@@ -295,7 +498,8 @@ internal class RintikEngine(seed: Long) {
             MotionOverlayService.AREA_NO_TOP -> 0.82f
             else -> 1.0f
         }
-        return (base * areaFactor).roundToInt().coerceAtLeast(4)
+        val spreadFactor = RaindropLayout.spreadDensityMultiplier(spreadMode)
+        return (base * areaFactor * spreadFactor).roundToInt().coerceIn(4, 40)
     }
 
     private fun reseed() {
@@ -323,8 +527,12 @@ internal class RintikEngine(seed: Long) {
         dtSec: Float,
         dxPx: Float,
         dyPx: Float,
+        vxPx: Float,
+        vyPx: Float,
         timeScale: Float,
-        targetCalmDim: Float
+        targetCalmDim: Float,
+        extrudeEnabled: Boolean,
+        extrudeMode: String
     ) {
         if (!configured || clusters.isEmpty()) return
         val dt = dtSec.coerceIn(0.001f, 0.1f)
@@ -361,8 +569,19 @@ internal class RintikEngine(seed: Long) {
             if (c.ageSec >= c.totalLifeSec) {
                 c.resting = true
                 c.ageSec = 0f
+                c.extrude.reset()
                 continue
             }
+
+            ExtrudeRenderer.update(
+                state = c.extrude,
+                vxPx = vxPx,
+                vyPx = vyPx,
+                dtSec = dt,
+                density = pxPerDp,
+                enabled = extrudeEnabled,
+                mode = extrudeMode
+            )
 
             if (dxPx != 0f || dyPx != 0f) {
                 c.xPx += dxPx
@@ -449,7 +668,7 @@ internal class RintikEngine(seed: Long) {
         val bands = buildSpawnBands()
         val totalArea = bands.sumOf { it.area.toDouble() }.toFloat().coerceAtLeast(1f)
         val eff = RaindropLayout.effectiveScale(sizeScale)
-        val minPrevDistPx = (68f * pxPerDp)
+        val minPrevDistPx = 68f * pxPerDp
 
         var bestX = (bands[0].left + bands[0].right) * 0.5f
         var bestY = (bands[0].top + bands[0].bottom) * 0.5f
@@ -485,7 +704,6 @@ internal class RintikEngine(seed: Long) {
                     score -= (minPrevDistPx - prevDist) * 1.4f
                 }
             }
-            // Sedikit jitter agar tidak terlalu deterministik ke sudut
             score -= (eff - 1f).coerceAtLeast(0f) * 2f * pxPerDp
             if (score > bestScore) {
                 bestScore = score
@@ -503,9 +721,11 @@ internal class RintikEngine(seed: Long) {
         target.restSec = 0.25f + rng.nextFloat() * 0.65f
         target.resting = false
         target.members = members
+        // Reset state extrude setiap cluster baru spawn agar tidak muncul ekor palsu pop-in
+        target.extrude.reset()
     }
 
-    // 1-3 dot staggered dengan ukuran menurun & jarak sudut >= 95° agar anti-tumpuk
+    // 1-3 dot staggered dengan ukuran menurun & jarak sudut >= 95 derajat agar anti-tumpuk
     private fun makeMembers(): List<RintikMember> {
         val roll = rng.nextFloat()
         val count = when {
@@ -649,6 +869,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         const val KEY_DENSITY = "dot_density"
         const val KEY_SIDE_COUNT = "side_dot_count"
         const val KEY_SHAPE = "dot_shape"
+        const val KEY_EXTRUDE_ENABLED = "extrude_enabled"
+        const val KEY_EXTRUDE_MODE = "extrude_mode"
+        const val KEY_EXTRUDE_INTENSITY = "extrude_intensity"
         const val KEY_SMART_PAUSE = "smart_pause_enabled"
         const val KEY_AUTO_START = "auto_start_vehicle"
         const val KEY_SERVICE_ENABLED = "service_enabled"
@@ -682,6 +905,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         const val SHAPE_DIAMOND = "diamond"
         const val SHAPE_STAR = "star"
 
+        const val EXTRUDE_MODE_IMPULSE = "impulse"
+        const val EXTRUDE_MODE_SPEED = "speed"
+
         const val ACTION_TOGGLE_PAUSE = "com.tenangjalan.ACTION_TOGGLE_PAUSE"
         const val ACTION_STOP_SERVICE = "com.tenangjalan.ACTION_STOP_SERVICE"
 
@@ -701,6 +927,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         const val MAX_OPACITY = 100
         const val MIN_DOT_SIZE = 40
         const val MAX_DOT_SIZE = 500
+        const val MIN_EXTRUDE_INTENSITY = 10
+        const val MAX_EXTRUDE_INTENSITY = 100
 
         @Volatile
         var isPaused: Boolean = false
@@ -788,6 +1016,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                     dtSec = dt,
                     dxPx = dx,
                     dyPx = dy,
+                    vxPx = velXPx,
+                    vyPx = velYPx,
                     energy = motionEnergy,
                     angle = shapeAngle,
                     timeScale = if (isMoving) 0.88f else 1.0f,
@@ -815,6 +1045,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                     overlayView.updateMotion(
                         worldOffsetX,
                         worldOffsetY,
+                        velXPx,
+                        velYPx,
+                        0.016f,
                         motionEnergy,
                         shapeAngle,
                         dynamicPhase
@@ -845,7 +1078,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        overlayView = RaindropOverlayView(this)
+        overlayView = RaindropOverlayView(this).apply {
+            fitsSystemWindows = false
+        }
         loadTuningPreferences()
 
         val params = WindowManager.LayoutParams(
@@ -854,12 +1089,21 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            params.layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
 
         windowManager.addView(overlayView, params)
@@ -991,6 +1235,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         latestYaw = 0f
         smoothedYaw = 0f
         motionEnergy = 0f
+        if (::overlayView.isInitialized) {
+            overlayView.resetExtrude()
+        }
     }
 
     private fun updateRintikTicker() {
@@ -1373,19 +1620,20 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         if (effAx == 0f && effAy == 0f && effYaw == 0f &&
             abs(velXPx) < 1.5f * density && abs(velYPx) < 1.5f * density &&
-            motionEnergy < 0.006f
+            motionEnergy < 0.006f &&
+            !overlayView.hasActiveExtrude()
         ) {
             velXPx = 0f
             velYPx = 0f
             motionEnergy = 0f
             if (!isSettled) {
                 isSettled = true
-                overlayView.updateMotion(worldOffsetX, worldOffsetY, 0f, shapeAngle, dynamicPhase)
+                overlayView.updateMotion(worldOffsetX, worldOffsetY, 0f, 0f, dt, 0f, shapeAngle, dynamicPhase)
             }
             return
         }
 
-        overlayView.updateMotion(worldOffsetX, worldOffsetY, motionEnergy, shapeAngle, dynamicPhase)
+        overlayView.updateMotion(worldOffsetX, worldOffsetY, velXPx, velYPx, dt, motionEnergy, shapeAngle, dynamicPhase)
     }
 
     private fun wrapMod(value: Float, mod: Float): Float {
@@ -1431,20 +1679,20 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private class RaindropOverlayView(context: Context) : View(context) {
         private val density = resources.displayMetrics.density
 
-        private var safeLeft = dp(8f)
-        private var safeTop = dp(38f)
-        private var safeRight = dp(8f)
-        private var safeBottom = dp(20f)
+        // Tinggi area bar notifikasi & cutout untuk dimming halus (tidak memotong area gambar)
+        private var statusBarTopPx = dp(38f)
+        private var cutoutLeftPx = 0f
+        private var cutoutRightPx = 0f
 
         private var frameLeft = 0f
-        private var frameTop = dp(38f)
+        private var frameTop = 0f
         private var frameRight = 0f
         private var frameBottom = 0f
         private var usableW = 0f
         private var usableH = 0f
-        private var sideBandW = dp(46f)
-        private var horizBandH = dp(48f)
-        private var innerGrowBandPx = dp(12f)
+        private var sideBandW = dp(60f)
+        private var horizBandH = dp(74f)
+        private var innerGrowBandPx = dp(16f)
         private var sterileCornerRadius = dp(28f)
 
         private var tileW = RaindropLayout.TILE_W_DP * density
@@ -1452,6 +1700,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private var lastDensityBuilt = ""
         private var drops: List<RaindropLayout.DropPoint> = emptyList()
         private val rintikEngine = RintikEngine(20261220L)
+        private val globalExtrude = ExtrudeState()
         private val evalOut = FloatArray(2)
         private val offsetOut = FloatArray(2)
 
@@ -1475,38 +1724,35 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private var densityMode = DENSITY_NORMAL
         private var spreadMode = SIDE_COUNT_TWO
         private var shapeMode = SHAPE_CIRCLE
+        private var extrudeEnabled = false
+        private var extrudeMode = EXTRUDE_MODE_IMPULSE
+        private var extrudeIntensity = 60
 
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val shadowInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val shadowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val extrudePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
         private val shapePath = Path()
         private val shapeRect = RectF()
 
         init {
             setOnApplyWindowInsetsListener { _, insets ->
-                val padExtra = dp(6f)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val sys = insets.getInsetsIgnoringVisibility(
-                        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
-                    )
-                    safeLeft = maxOf(sys.left.toFloat() + padExtra, dp(6f))
-                    safeTop = maxOf(sys.top.toFloat() + padExtra, dp(16f))
-                    safeRight = maxOf(sys.right.toFloat() + padExtra, dp(6f))
-                    safeBottom = maxOf(sys.bottom.toFloat(), dp(8f))
+                    val statusBars = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
+                    val cutout = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout())
+                    statusBarTopPx = maxOf(statusBars.top, cutout.top).toFloat()
+                    cutoutLeftPx = cutout.left.toFloat()
+                    cutoutRightPx = cutout.right.toFloat()
                 } else {
                     @Suppress("DEPRECATION")
                     val topBase = insets.systemWindowInsetTop
-                    @Suppress("DEPRECATION")
-                    val bottomBase = insets.systemWindowInsetBottom
-                    @Suppress("DEPRECATION")
-                    val leftBase = insets.systemWindowInsetLeft
-                    @Suppress("DEPRECATION")
-                    val rightBase = insets.systemWindowInsetRight
                     val cutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) insets.displayCutout else null
-                    safeLeft = maxOf(maxOf(leftBase, cutout?.safeInsetLeft ?: 0).toFloat() + padExtra, dp(6f))
-                    safeTop = maxOf(maxOf(topBase, cutout?.safeInsetTop ?: 0).toFloat() + padExtra, dp(16f))
-                    safeRight = maxOf(maxOf(rightBase, cutout?.safeInsetRight ?: 0).toFloat() + padExtra, dp(6f))
-                    safeBottom = maxOf(maxOf(bottomBase, cutout?.safeInsetBottom ?: 0).toFloat(), dp(8f))
+                    statusBarTopPx = maxOf(topBase, cutout?.safeInsetTop ?: 0).toFloat()
+                    cutoutLeftPx = (cutout?.safeInsetLeft ?: 0).toFloat()
+                    cutoutRightPx = (cutout?.safeInsetRight ?: 0).toFloat()
                 }
                 updateMetrics(width, height)
                 insets
@@ -1528,13 +1774,14 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             if (w <= 0 || h <= 0) return
             val isLandscape = w > h
 
-            frameLeft = if (isLandscape) safeLeft else 0f
-            frameRight = if (isLandscape) (w - safeRight) else w.toFloat()
-            frameTop = safeTop
+            // Full-bleed termasuk area bar notifikasi & punch-hole camera
+            frameLeft = 0f
+            frameRight = w.toFloat()
+            frameTop = 0f
             frameBottom = h.toFloat()
 
-            usableW = (frameRight - frameLeft).coerceAtLeast(dp(120f))
-            usableH = (frameBottom - frameTop).coerceAtLeast(dp(160f))
+            usableW = w.toFloat().coerceAtLeast(dp(120f))
+            usableH = h.toFloat().coerceAtLeast(dp(160f))
 
             tileW = RaindropLayout.TILE_W_DP * density
             tileH = RaindropLayout.TILE_H_DP * density
@@ -1563,7 +1810,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             )
             sterilePath.reset()
             sterilePath.addRoundRect(sterileRect, sterileCornerRadius, sterileCornerRadius, Path.Direction.CW)
-            innerGrowBandPx = minOf(sideBandW, horizBandH) * 0.28f
+            innerGrowBandPx = minOf(sideBandW, horizBandH) *
+                if (spreadMode == SIDE_COUNT_AUTO) 0.34f else 0.28f
 
             if (lastDensityBuilt != densityMode) {
                 drops = RaindropLayout.generateTile(densityMode)
@@ -1582,6 +1830,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 sterileBottom = sterileRect.bottom,
                 areaMode = areaMode,
                 densityMode = densityMode,
+                spreadMode = spreadMode,
                 sizeScale = sizeScale,
                 pxPerDp = density
             )
@@ -1608,10 +1857,24 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             return sqrt(outX * outX + outY * outY) + minOf(maxOf(dx, dy), 0f) - cr
         }
 
+        private fun statusBarDimFactor(drawX: Float, drawY: Float): Float {
+            val inBar = (statusBarTopPx > 0f && drawY < statusBarTopPx) ||
+                (cutoutLeftPx > 0f && drawX < cutoutLeftPx) ||
+                (cutoutRightPx > 0f && drawX > width - cutoutRightPx)
+            return if (inBar) 0.72f else 1.0f
+        }
+
         fun getSensitivityScale(): Float = sensitivityScale
         fun getTileW(): Float = tileW.coerceAtLeast(1f)
         fun getTileH(): Float = tileH.coerceAtLeast(1f)
         fun getFadeAlpha(): Float = fadeAlpha
+        fun hasActiveExtrude(): Boolean = extrudeEnabled && globalExtrude.energy > 0.015f
+
+        fun resetExtrude() {
+            globalExtrude.reset()
+            rintikEngine.resetExtrudes()
+            invalidate()
+        }
 
         fun setFadeAlpha(alpha: Float) {
             fadeAlpha = alpha.coerceIn(0f, 1f)
@@ -1630,18 +1893,44 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             densityMode = prefs.getString(KEY_DENSITY, DENSITY_NORMAL) ?: DENSITY_NORMAL
             spreadMode = prefs.getString(KEY_SIDE_COUNT, SIDE_COUNT_TWO) ?: SIDE_COUNT_TWO
             shapeMode = prefs.getString(KEY_SHAPE, SHAPE_CIRCLE) ?: SHAPE_CIRCLE
+            extrudeEnabled = prefs.getBoolean(KEY_EXTRUDE_ENABLED, false)
+            extrudeMode = prefs.getString(KEY_EXTRUDE_MODE, EXTRUDE_MODE_IMPULSE) ?: EXTRUDE_MODE_IMPULSE
+            extrudeIntensity = prefs.getInt(KEY_EXTRUDE_INTENSITY, 60)
+                .coerceIn(MIN_EXTRUDE_INTENSITY, MAX_EXTRUDE_INTENSITY)
+            if (!extrudeEnabled) {
+                globalExtrude.reset()
+                rintikEngine.resetExtrudes()
+            }
             isDarkDot = Color.luminance(dotColor) < 0.35f
             rintikEngine.updateSizeScale(sizeScale)
             updateMetrics(width, height)
             invalidate()
         }
 
-        fun updateMotion(offsetX: Float, offsetY: Float, motionEnergy: Float, angle: Float, phase: Float) {
+        fun updateMotion(
+            offsetX: Float,
+            offsetY: Float,
+            vxPx: Float,
+            vyPx: Float,
+            dtSec: Float,
+            motionEnergy: Float,
+            angle: Float,
+            phase: Float
+        ) {
             worldOffsetX = offsetX
             worldOffsetY = offsetY
             energy = motionEnergy
             shapeAngle = angle
             dynamicPhase = phase
+            ExtrudeRenderer.update(
+                state = globalExtrude,
+                vxPx = vxPx,
+                vyPx = vyPx,
+                dtSec = dtSec,
+                density = density,
+                enabled = extrudeEnabled,
+                mode = extrudeMode
+            )
             invalidate()
         }
 
@@ -1649,6 +1938,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             dtSec: Float,
             dxPx: Float,
             dyPx: Float,
+            vxPx: Float,
+            vyPx: Float,
             energy: Float,
             angle: Float,
             timeScale: Float,
@@ -1656,7 +1947,17 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         ) {
             this.energy = energy
             this.shapeAngle = angle
-            rintikEngine.step(dtSec, dxPx, dyPx, timeScale, targetCalmDim)
+            rintikEngine.step(
+                dtSec = dtSec,
+                dxPx = dxPx,
+                dyPx = dyPx,
+                vxPx = vxPx,
+                vyPx = vyPx,
+                timeScale = timeScale,
+                targetCalmDim = targetCalmDim,
+                extrudeEnabled = extrudeEnabled,
+                extrudeMode = extrudeMode
+            )
             invalidate()
         }
 
@@ -1819,11 +2120,33 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                         val radius = radiusBeforeEdge * sterileScale
                         if (radius < dp(0.4f)) continue
 
-                        val edgeAlpha = if (sterileScale < 0.35f) (sterileScale / 0.35f) else 1f
-                        val dotAlpha = (userAlpha * m.alphaWeight * lifeAlpha * calmDim * edgeAlpha)
+                        val edgeAlpha = if (spreadMode == SIDE_COUNT_AUTO) {
+                            smoothScale
+                        } else if (sterileScale < 0.35f) {
+                            sterileScale / 0.35f
+                        } else {
+                            1f
+                        }
+                        val barDim = statusBarDimFactor(drawX, drawY)
+                        val dotAlpha = (userAlpha * m.alphaWeight * lifeAlpha * calmDim * edgeAlpha * barDim)
                             .roundToInt()
                             .coerceIn(0, 255)
                         if (dotAlpha < 4) continue
+
+                        ExtrudeRenderer.draw(
+                            canvas = canvas,
+                            paint = extrudePaint,
+                            state = c.extrude,
+                            dotX = drawX,
+                            dotY = drawY,
+                            dotRadiusPx = radius,
+                            dotColorRgb = dotColor,
+                            dotAlphaInt = dotAlpha,
+                            dotLifeAlpha = lifeAlpha,
+                            density = density,
+                            enabled = extrudeEnabled,
+                            intensityPercent = extrudeIntensity
+                        )
 
                         val shScale = (sterileScale * lifeScale).coerceIn(0.2f, 1f)
                         val rot = shapeAngle + (m.seed % 360) * 0.25f
@@ -1893,9 +2216,33 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                         val radius = fullRadius * sterileScale
                         if (radius < dp(0.4f)) continue
 
-                        val edgeAlpha = if (sterileScale < 0.35f) (sterileScale / 0.35f) else 1f
-                        val dotAlpha = (userAlpha * p.alphaFactor * edgeAlpha).roundToInt().coerceIn(0, 255)
+                        val edgeAlpha = if (spreadMode == SIDE_COUNT_AUTO) {
+                            smoothScale
+                        } else if (sterileScale < 0.35f) {
+                            sterileScale / 0.35f
+                        } else {
+                            1f
+                        }
+                        val barDim = statusBarDimFactor(drawX, drawY)
+                        val dotAlpha = (userAlpha * p.alphaFactor * edgeAlpha * barDim)
+                            .roundToInt()
+                            .coerceIn(0, 255)
                         if (dotAlpha < 4) continue
+
+                        ExtrudeRenderer.draw(
+                            canvas = canvas,
+                            paint = extrudePaint,
+                            state = globalExtrude,
+                            dotX = drawX,
+                            dotY = drawY,
+                            dotRadiusPx = radius,
+                            dotColorRgb = dotColor,
+                            dotAlphaInt = dotAlpha,
+                            dotLifeAlpha = 1f,
+                            density = density,
+                            enabled = extrudeEnabled,
+                            intensityPercent = extrudeIntensity
+                        )
 
                         val shScale = sterileScale.coerceIn(0.2f, 1f)
                         val rot = shapeAngle + (p.seed % 360) * 0.25f + if (isDynamic) p.seed * 6f else 0f
