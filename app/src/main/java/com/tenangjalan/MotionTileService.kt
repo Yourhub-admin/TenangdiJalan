@@ -16,7 +16,7 @@ class MotionTileService : TileService() {
 
     companion object {
         private const val ALERT_CHANNEL_ID = "tenangjalan_alert"
-        private const val ALERT_NOTIF_ID = 2
+        private const val ALERT_NOTIF_ID = 3
 
         fun requestSync(context: Context) {
             try {
@@ -44,21 +44,56 @@ class MotionTileService : TileService() {
     }
 
     private fun toggleOverlay() {
+        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+
         if (MainActivity.isRunning) {
-            stopService(Intent(this, MotionOverlayService::class.java))
-            MainActivity.isRunning = false
+            if (MotionOverlayService.isPaused) {
+                // Jika sedang dijeda dari notifikasi, tap tile langsung melanjutkan
+                val resumeIntent = Intent(this, MotionOverlayService::class.java).apply {
+                    action = MotionOverlayService.ACTION_TOGGLE_PAUSE
+                }
+                try {
+                    startForegroundService(resumeIntent)
+                } catch (_: Throwable) {
+                    openMainApp()
+                }
+            } else {
+                // Matikan bersih agar START_STICKY tidak me-restart layanan
+                prefs.edit()
+                    .putBoolean(MotionOverlayService.KEY_SERVICE_ENABLED, false)
+                    .putBoolean(MotionOverlayService.KEY_PAUSED, false)
+                    .apply()
+                val stopIntent = Intent(this, MotionOverlayService::class.java).apply {
+                    action = MotionOverlayService.ACTION_STOP_SERVICE
+                }
+                try {
+                    startService(stopIntent)
+                } catch (_: Throwable) {
+                    stopService(Intent(this, MotionOverlayService::class.java))
+                }
+                MainActivity.isRunning = false
+                MotionOverlayService.isPaused = false
+            }
             updateTile()
             return
         }
+
         if (!Settings.canDrawOverlays(this)) {
             showPermissionNotification()
             openMainApp()
             updateTile()
             return
         }
+
+        prefs.edit()
+            .putBoolean(MotionOverlayService.KEY_SERVICE_ENABLED, true)
+            .putBoolean(MotionOverlayService.KEY_PAUSED, false)
+            .apply()
+
         try {
             startForegroundService(Intent(this, MotionOverlayService::class.java))
             MainActivity.isRunning = true
+            MotionOverlayService.isPaused = false
         } catch (_: Throwable) {
             openMainApp()
         }
@@ -68,15 +103,24 @@ class MotionTileService : TileService() {
     private fun updateTile() {
         val tile = qsTile ?: return
         val hasOverlay = Settings.canDrawOverlays(this)
-        if (MainActivity.isRunning) {
-            tile.state = Tile.STATE_ACTIVE
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                tile.subtitle = "Aktif"
+        when {
+            MainActivity.isRunning && MotionOverlayService.isPaused -> {
+                tile.state = Tile.STATE_INACTIVE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    tile.subtitle = "Dijeda"
+                }
             }
-        } else {
-            tile.state = Tile.STATE_INACTIVE
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                tile.subtitle = if (hasOverlay) "Mati" else "Perlu izin"
+            MainActivity.isRunning -> {
+                tile.state = Tile.STATE_ACTIVE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    tile.subtitle = "Aktif"
+                }
+            }
+            else -> {
+                tile.state = Tile.STATE_INACTIVE
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    tile.subtitle = if (hasOverlay) "Mati" else "Perlu izin"
+                }
             }
         }
         tile.updateTile()
