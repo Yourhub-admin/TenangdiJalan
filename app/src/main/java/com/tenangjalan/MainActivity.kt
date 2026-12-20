@@ -1,6 +1,9 @@
 package com.tenangjalan
 
 import android.Manifest
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
@@ -13,6 +16,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.Region
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
@@ -31,6 +35,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -38,9 +43,13 @@ import android.widget.SeekBar
 import android.widget.Space
 import android.widget.Switch
 import android.widget.TextView
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 class MainActivity : Activity(), LocationListener {
 
@@ -491,10 +500,14 @@ class MainActivity : Activity(), LocationListener {
         card.addView(topRow, matchWrap())
         card.addView(spacer(10f))
 
-        previewView = DotPreviewView(this)
+        previewView = DotPreviewView(this).apply {
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { triggerTurnPreview() }
+        }
         card.addView(
             previewView,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(76f))
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(176f))
         )
         card.addView(spacer(16f))
 
@@ -584,6 +597,7 @@ class MainActivity : Activity(), LocationListener {
                 .putString(MotionOverlayService.KEY_PATTERN, selectedPattern)
                 .apply()
             updatePatternHighlights()
+            updatePreview()
             notifyStyleUpdated()
         }
         card.addView(divider())
@@ -602,6 +616,7 @@ class MainActivity : Activity(), LocationListener {
                 .putString(MotionOverlayService.KEY_AREA_MODE, selectedAreaMode)
                 .apply()
             updateAreaHighlights()
+            updatePreview()
             notifyStyleUpdated()
         }
         card.addView(divider())
@@ -620,6 +635,7 @@ class MainActivity : Activity(), LocationListener {
                 .putString(MotionOverlayService.KEY_DENSITY, selectedDensity)
                 .apply()
             updateDensityHighlights()
+            updatePreview()
             notifyStyleUpdated()
         }
         card.addView(divider())
@@ -638,6 +654,7 @@ class MainActivity : Activity(), LocationListener {
                 .putString(MotionOverlayService.KEY_SIDE_COUNT, selectedSideCount)
                 .apply()
             updateSideCountHighlights()
+            updatePreview()
             notifyStyleUpdated()
         }
         card.addView(divider())
@@ -1462,7 +1479,16 @@ class MainActivity : Activity(), LocationListener {
     }
 
     private fun updatePreview() {
-        previewView.setStyle(selectedColor, dotOpacity, dotSize / 100f, selectedShape)
+        previewView.setStyle(
+            color = selectedColor,
+            opacity = dotOpacity,
+            size = dotSize / 100f,
+            shape = selectedShape,
+            areaMode = selectedAreaMode,
+            densityMode = selectedDensity,
+            sideCountMode = selectedSideCount,
+            patternMode = selectedPattern
+        )
     }
 
     private fun glassCard(paddingDp: Float): LinearLayout {
@@ -1635,38 +1661,313 @@ class MainActivity : Activity(), LocationListener {
 
     private class DotPreviewView(context: Context) : View(context) {
         private val density = resources.displayMetrics.density
-        private val clipPath = Path()
+        private val scaledDensity = resources.displayMetrics.scaledDensity
+
+        // Paint & geometry pools
+        private val cardRect = RectF()
+        private val bezelRect = RectF()
+        private val screenRect = RectF()
+        private val screenClipPath = Path()
+        private val islandRect = RectF()
+        private val sterileRect = RectF()
+        private val sterilePath = Path()
+        private val pillRect = RectF()
+        private val pillClipPath = Path()
         private val shapePath = Path()
         private val shapeRect = RectF()
-        private val rect = RectF()
-        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val ctaRect = RectF()
+
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 1f * density
-            color = Color.argb(46, 255, 255, 255)
         }
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val shadowInner = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val shadowOuter = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val sterileBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 0.9f * density
+            color = Color.argb(85, 255, 255, 255)
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val shadowInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val shadowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        }
+        private val descPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        }
 
+        // Metrik mini phone & lattice titik (mirror InfiniteSheetDotsView)
+        private var frameLeft = 0f
+        private var frameTop = 0f
+        private var frameRight = 0f
+        private var frameBottom = 0f
+        private var usableW = 0f
+        private var usableH = 0f
+        private var sideBandW = 0f
+        private var horizBandH = 0f
+        private var innerGrowBandPx = 0f
+        private var sterileCornerRadius = 0f
+        private var colSpacingX = 1f
+        private var rowSpacingY = 1f
+        private var originX = 0f
+        private var originY = 0f
+        private var useStagger = true
+        private var periodCols = 2
+        private var periodRows = 2
+        private var tileW = 1f
+        private var tileH = 1f
+
+        // State tampilan
         private var dotColor = Color.WHITE
         private var opacityPercent = 80
         private var sizeScale = 1.1f
         private var shapeMode = MotionOverlayService.SHAPE_CIRCLE
+        private var areaMode = MotionOverlayService.AREA_FULL
+        private var densityMode = MotionOverlayService.DENSITY_NORMAL
+        private var sideCountMode = MotionOverlayService.SIDE_COUNT_AUTO
+        private var patternMode = MotionOverlayService.PATTERN_REGULAR
 
-        private val sampleXs = floatArrayOf(0.10f, 0.23f, 0.43f, 0.57f, 0.77f, 0.90f)
-        private val sampleYs = floatArrayOf(0.39f, 0.62f, 0.37f, 0.64f, 0.41f, 0.60f)
-        private val sampleBaseDp = floatArrayOf(2.7f, 3.3f, 3.1f, 2.6f, 3.4f, 2.8f)
+        // State demo simulasi belok
+        private var demoAnimator: ValueAnimator? = null
+        private var isDemoRunning = false
+        private var worldOffsetX = 0f
+        private var shapeAngle = 0f
+        private var dynamicPhase = 0f
+        private var prevShiftTiles = 0f
 
-        fun setStyle(color: Int, opacity: Int, size: Float, shape: String) {
-            dotColor = color
-            opacityPercent = opacity.coerceIn(35, 100)
-            sizeScale = size.coerceIn(
+        private val swatchBgColors = intArrayOf(
+            Color.parseColor("#10141E"),
+            Color.parseColor("#2F69B0"),
+            Color.parseColor("#E6ECF4")
+        )
+
+        private fun dp(v: Float): Float = v * density
+        private fun sp(v: Float): Float = v * scaledDensity
+
+        fun setStyle(
+            color: Int,
+            opacity: Int,
+            size: Float,
+            shape: String,
+            areaMode: String,
+            densityMode: String,
+            sideCountMode: String,
+            patternMode: String
+        ) {
+            this.dotColor = color
+            this.opacityPercent = opacity.coerceIn(35, 100)
+            this.sizeScale = size.coerceIn(
                 MotionOverlayService.MIN_DOT_SIZE / 100f,
                 MotionOverlayService.MAX_DOT_SIZE / 100f
             )
-            shapeMode = shape
+            this.shapeMode = shape
+            this.areaMode = areaMode
+            this.densityMode = densityMode
+            this.sideCountMode = sideCountMode
+            this.patternMode = patternMode
+            if (!isDemoRunning) {
+                worldOffsetX = 0f
+                shapeAngle = 0f
+                dynamicPhase = if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) 0.9f else 0f
+            }
+            updateMiniMetrics(width, height)
             invalidate()
+        }
+
+        fun triggerTurnPreview() {
+            demoAnimator?.cancel()
+            isDemoRunning = true
+            prevShiftTiles = 0f
+            worldOffsetX = 0f
+            shapeAngle = 0f
+            demoAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 2800L
+                interpolator = LinearInterpolator()
+                addUpdateListener { anim ->
+                    val t = anim.animatedValue as Float
+                    // Simulasi: belok kiri panjang (2 tile) -> jeda lurus -> belok kanan balik ke 0
+                    val shiftTiles = when {
+                        t < 0.44f -> {
+                            val u = t / 0.44f
+                            -2.0f * (u * u * (3f - 2f * u))
+                        }
+                        t < 0.56f -> -2.0f
+                        else -> {
+                            val u = (t - 0.56f) / 0.44f
+                            -2.0f + 2.0f * (u * u * (3f - 2f * u))
+                        }
+                    }
+                    val deltaTiles = shiftTiles - prevShiftTiles
+                    prevShiftTiles = shiftTiles
+                    worldOffsetX = wrapMod(shiftTiles * tileW, tileW)
+                    shapeAngle = (shapeAngle + deltaTiles * 140f) % 360f
+                    if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) {
+                        dynamicPhase = 0.9f + t * 10f
+                    }
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        isDemoRunning = false
+                        worldOffsetX = 0f
+                        shapeAngle = 0f
+                        dynamicPhase = if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) 0.9f else 0f
+                        invalidate()
+                    }
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        isDemoRunning = false
+                    }
+                })
+                start()
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            super.onDetachedFromWindow()
+            demoAnimator?.cancel()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            updateMiniMetrics(w, h)
+        }
+
+        private fun updateMiniMetrics(w: Int, h: Int) {
+            if (w <= 0 || h <= 0) return
+
+            val padV = dp(11f)
+            val padL = dp(14f)
+            val phoneH = (h - padV * 2f).coerceAtLeast(dp(80f))
+            val phoneW = minOf(w * 0.34f, phoneH * 0.63f).coerceAtLeast(dp(64f))
+            bezelRect.set(padL, padV, padL + phoneW, padV + phoneH)
+
+            val bezelSide = dp(2.5f)
+            val bezelTop = dp(9.5f)
+            val bezelBottom = dp(2.5f)
+            frameLeft = bezelRect.left + bezelSide
+            frameRight = bezelRect.right - bezelSide
+            frameTop = bezelRect.top + bezelTop
+            frameBottom = bezelRect.bottom - bezelBottom
+            screenRect.set(frameLeft, frameTop, frameRight, frameBottom)
+
+            val islandW = phoneW * 0.28f
+            val islandH = dp(4.2f)
+            val islandCx = bezelRect.centerX()
+            val islandTop = bezelRect.top + (bezelTop - islandH) * 0.5f + dp(0.4f)
+            islandRect.set(islandCx - islandW * 0.5f, islandTop, islandCx + islandW * 0.5f, islandTop + islandH)
+
+            usableW = (frameRight - frameLeft).coerceAtLeast(dp(40f))
+            usableH = (frameBottom - frameTop).coerceAtLeast(dp(60f))
+
+            val extraSize = (sizeScale - 2.2f).coerceAtLeast(0f)
+            val autoBonus = if (sideCountMode == MotionOverlayService.SIDE_COUNT_AUTO) dp(1.2f) else 0f
+            sideBandW = (usableW * 0.21f + autoBonus + extraSize * dp(1.2f)).coerceAtMost(usableW * 0.29f)
+            horizBandH = (usableH * 0.145f + autoBonus + extraSize * dp(0.9f)).coerceAtMost(usableH * 0.22f)
+            sterileCornerRadius = dp(9.5f)
+
+            val offscreenPad = dp(120f)
+            val sLeft = frameLeft + sideBandW
+            val sRight = frameRight - sideBandW
+            val sTop = when (areaMode) {
+                MotionOverlayService.AREA_SIDES,
+                MotionOverlayService.AREA_NO_TOP -> frameTop - offscreenPad
+                else -> frameTop + horizBandH
+            }
+            val sBottom = when (areaMode) {
+                MotionOverlayService.AREA_SIDES -> frameBottom + offscreenPad
+                else -> frameBottom - horizBandH
+            }
+            sterileRect.set(sLeft, sTop, sRight, sBottom)
+            sterileCornerRadius = minOf(
+                sterileCornerRadius,
+                minOf(sterileRect.width(), sterileRect.height()) * 0.4f
+            )
+            sterilePath.reset()
+            sterilePath.addRoundRect(
+                sterileRect,
+                sterileCornerRadius,
+                sterileCornerRadius,
+                Path.Direction.CW
+            )
+            innerGrowBandPx = minOf(sideBandW, horizBandH) * 0.22f
+
+            when (sideCountMode) {
+                MotionOverlayService.SIDE_COUNT_ONE -> {
+                    useStagger = false
+                    periodCols = 4
+                    periodRows = 4
+                    val centerSpan = (usableW - sideBandW).coerceAtLeast(dp(20f))
+                    val numCols = maxOf(2, (centerSpan / sideBandW).roundToInt())
+                    colSpacingX = centerSpan / numCols
+                    originX = frameLeft + sideBandW * 0.5f
+                }
+                MotionOverlayService.SIDE_COUNT_TWO -> {
+                    useStagger = false
+                    periodCols = 4
+                    periodRows = 4
+                    val outerOff = sideBandW * 0.25f
+                    val outerSpan = (usableW - 2f * outerOff).coerceAtLeast(dp(20f))
+                    val numCols = maxOf(4, (outerSpan / (sideBandW * 0.48f)).roundToInt())
+                    colSpacingX = outerSpan / numCols
+                    originX = frameLeft + outerOff
+                }
+                else -> {
+                    useStagger = true
+                    periodCols = 2
+                    periodRows = 2
+                    val outerOff = sideBandW * 0.24f
+                    val outerSpan = (usableW - 2f * outerOff).coerceAtLeast(dp(20f))
+                    val numCols = maxOf(3, (outerSpan / (sideBandW * 0.85f)).roundToInt())
+                    colSpacingX = outerSpan / numCols
+                    originX = frameLeft + outerOff
+                }
+            }
+
+            val desiredRow = when (densityMode) {
+                MotionOverlayService.DENSITY_LOW -> dp(19.5f)
+                MotionOverlayService.DENSITY_HIGH -> dp(9.5f)
+                else -> dp(13.5f)
+            }
+            val topOriginOff = if (useStagger) horizBandH * 0.28f else horizBandH * 0.36f
+            val vSpan = (usableH - 2f * topOriginOff).coerceAtLeast(dp(30f))
+            val rawRows = maxOf(4f, vSpan / desiredRow)
+            val numRows = if (useStagger) {
+                maxOf(4, (rawRows / 2f).roundToInt() * 2)
+            } else {
+                maxOf(4, rawRows.roundToInt())
+            }
+            rowSpacingY = vSpan / numRows
+            originY = frameTop + topOriginOff
+
+            tileW = colSpacingX * periodCols
+            tileH = rowSpacingY * periodRows
+        }
+
+        private fun wrapMod(value: Float, mod: Float): Float {
+            if (mod <= 0f) return 0f
+            val m = value % mod
+            return if (m < 0f) m + mod else m
+        }
+
+        private fun distanceToSterile(px: Float, py: Float): Float {
+            val cx = sterileRect.centerX()
+            val cy = sterileRect.centerY()
+            val hx = sterileRect.width() * 0.5f
+            val hy = sterileRect.height() * 0.5f
+            val cr = sterileCornerRadius
+
+            val dx = abs(px - cx) - (hx - cr)
+            val dy = abs(py - cy) - (hy - cr)
+            val outsideX = maxOf(dx, 0f)
+            val outsideY = maxOf(dy, 0f)
+            val outsideDist = sqrt(outsideX * outsideX + outsideY * outsideY)
+            val insideDist = minOf(maxOf(dx, dy), 0f)
+            return outsideDist + insideDist - cr
         }
 
         private fun buildShapePath(radius: Float) {
@@ -1708,74 +2009,339 @@ class MainActivity : Activity(), LocationListener {
             }
         }
 
+        private fun drawSingleShape(
+            canvas: Canvas,
+            x: Float,
+            y: Float,
+            radius: Float,
+            rot: Float,
+            shiftY: Float,
+            innerPad: Float,
+            outerPad: Float
+        ) {
+            if (shapeMode == MotionOverlayService.SHAPE_CIRCLE) {
+                canvas.drawCircle(x, y + shiftY, radius + outerPad, shadowOuterPaint)
+                canvas.drawCircle(x, y + shiftY, radius + innerPad, shadowInnerPaint)
+                canvas.drawCircle(x, y, radius, dotPaint)
+                return
+            }
+            canvas.save()
+            canvas.translate(x, y)
+            canvas.rotate(rot)
+
+            canvas.save()
+            canvas.translate(0f, shiftY)
+            buildShapePath(radius + outerPad)
+            canvas.drawPath(shapePath, shadowOuterPaint)
+            buildShapePath(radius + innerPad)
+            canvas.drawPath(shapePath, shadowInnerPaint)
+            canvas.restore()
+
+            buildShapePath(radius)
+            canvas.drawPath(shapePath, dotPaint)
+            canvas.restore()
+        }
+
         override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 
-            val corner = 16f * density
-            rect.set(0f, 0f, w, h)
-            clipPath.reset()
-            clipPath.addRoundRect(rect, corner, corner, Path.Direction.CW)
+            // Kartu preview luar
+            val cardCorner = dp(18f)
+            cardRect.set(0f, 0f, w, h)
+            bgPaint.color = Color.argb(115, 10, 14, 22)
+            canvas.drawRoundRect(cardRect, cardCorner, cardCorner, bgPaint)
+
+            // Bezel mini HP
+            val bezelCorner = dp(14f)
+            bgPaint.color = Color.parseColor("#0A0D13")
+            canvas.drawRoundRect(bezelRect, bezelCorner, bezelCorner, bgPaint)
+
+            // Notch / cutout atas mini HP (visual referensi mode Tanpa Atas)
+            bgPaint.color = Color.argb(215, 34, 42, 58)
+            canvas.drawRoundRect(islandRect, islandRect.height() * 0.5f, islandRect.height() * 0.5f, bgPaint)
+
+            // Layar mini HP dibagi 3 pita kontras (gelap / biru / terang)
+            val screenCorner = dp(11f)
+            screenClipPath.reset()
+            screenClipPath.addRoundRect(
+                bezelRect.left + dp(2.5f),
+                bezelRect.top + dp(2.5f),
+                bezelRect.right - dp(2.5f),
+                bezelRect.bottom - dp(2.5f),
+                screenCorner,
+                screenCorner,
+                Path.Direction.CW
+            )
 
             canvas.save()
-            canvas.clipPath(clipPath)
+            canvas.clipPath(screenClipPath)
 
-            bgPaint.color = Color.parseColor("#10141E")
-            canvas.drawRect(0f, 0f, w / 3f, h, bgPaint)
-            bgPaint.color = Color.parseColor("#2F69B0")
-            canvas.drawRect(w / 3f, 0f, w * 2f / 3f, h, bgPaint)
-            bgPaint.color = Color.parseColor("#E6ECF4")
-            canvas.drawRect(w * 2f / 3f, 0f, w, h, bgPaint)
+            // Strip atas di belakang status bar (nuansa gelap)
+            bgPaint.color = swatchBgColors[0]
+            canvas.drawRect(bezelRect.left, bezelRect.top, bezelRect.right, frameTop, bgPaint)
 
+            val bandH = usableH / 3f
+            for (i in 0 until 3) {
+                bgPaint.color = swatchBgColors[i]
+                val bTop = frameTop + i * bandH
+                val bBottom = if (i == 2) bezelRect.bottom else bTop + bandH
+                canvas.drawRect(bezelRect.left, bTop, bezelRect.right, bBottom, bgPaint)
+            }
+
+            // Parameter warna & ukuran titik
             val userAlpha = (opacityPercent / 100f * 255f).roundToInt().coerceIn(89, 255)
             val isDarkDot = Color.luminance(dotColor) < 0.35f
             val shadowRgb = if (isDarkDot) 255 else 0
-            val r = Color.red(dotColor)
-            val g = Color.green(dotColor)
-            val b = Color.blue(dotColor)
-
-            shadowOuter.color = Color.argb((userAlpha * 0.24f).toInt(), shadowRgb, shadowRgb, shadowRgb)
-            shadowInner.color = Color.argb((userAlpha * 0.48f).toInt(), shadowRgb, shadowRgb, shadowRgb)
-            paint.color = Color.argb(userAlpha, r, g, b)
+            val rCol = Color.red(dotColor)
+            val gCol = Color.green(dotColor)
+            val bCol = Color.blue(dotColor)
 
             val padScale = sizeScale.coerceAtMost(2.5f)
-            val shiftY = 0.6f * padScale * density
-            val innerPad = 1.0f * padScale * density
-            val outerPad = 2.2f * padScale * density
-            val maxRadius = h * 0.31f
+            val baseMiniRadius = dp(2.05f) * sqrt(sizeScale.coerceIn(0.4f, 5.0f))
+            val shapeReach = if (shapeMode == MotionOverlayService.SHAPE_CIRCLE) 1.0f else 1.24f
+            val isDynamic = patternMode == MotionOverlayService.PATTERN_DYNAMIC
+            val bleedMargin = dp(10f) * sizeScale.coerceAtMost(2.5f)
 
-            for (i in sampleXs.indices) {
-                val radius = (sampleBaseDp[i] * sizeScale * density).coerceAtMost(maxRadius)
-                val x = sampleXs[i] * w
-                val y = sampleYs[i] * h
-                if (shapeMode == MotionOverlayService.SHAPE_CIRCLE) {
-                    canvas.drawCircle(x, y + shiftY, radius + outerPad, shadowOuter)
-                    canvas.drawCircle(x, y + shiftY, radius + innerPad, shadowInner)
-                    canvas.drawCircle(x, y, radius, paint)
-                } else {
-                    canvas.save()
-                    canvas.translate(x, y)
-                    canvas.rotate((i - 2.5f) * 10f)
+            val innerLeft = sterileRect.left + sterileCornerRadius
+            val innerRight = sterileRect.right - sterileCornerRadius
+            val innerTop = sterileRect.top + sterileCornerRadius
+            val innerBottom = sterileRect.bottom - sterileCornerRadius
+            val hasInnerReject = innerLeft < innerRight && innerTop < innerBottom
 
-                    canvas.save()
-                    canvas.translate(0f, shiftY)
-                    buildShapePath(radius + outerPad)
-                    canvas.drawPath(shapePath, shadowOuter)
-                    buildShapePath(radius + innerPad)
-                    canvas.drawPath(shapePath, shadowInner)
-                    canvas.restore()
+            val baseOriginX = originX + worldOffsetX
+            val cStart = floor((frameLeft - bleedMargin - baseOriginX) / colSpacingX).toInt() - 1
+            val cEnd = ceil((frameRight + bleedMargin - baseOriginX) / colSpacingX).toInt() + 1
+            val rStart = floor((frameTop - bleedMargin - originY) / rowSpacingY).toInt() - 1
+            val rEnd = ceil((frameBottom + bleedMargin - originY) / rowSpacingY).toInt() + 1
+            val organicAmp = minOf(horizBandH * 0.18f, rowSpacingY * 0.3f)
+            val midBlendW = dp(10f)
 
-                    buildShapePath(radius)
-                    canvas.drawPath(shapePath, paint)
-                    canvas.restore()
+            // Clip luar layar aman (bawah notch) & pagar keras Layar Steril
+            canvas.save()
+            canvas.clipRect(frameLeft, frameTop, frameRight, frameBottom)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                canvas.clipOutPath(sterilePath)
+            } else {
+                @Suppress("DEPRECATION")
+                canvas.clipPath(sterilePath, Region.Op.DIFFERENCE)
+            }
+
+            for (r in rStart..rEnd) {
+                val rowClass = ((r % periodRows) + periodRows) % periodRows
+                val rowShiftX = if (useStagger && (rowClass and 1) == 1) colSpacingX * 0.5f else 0f
+                val baseY = originY + r * rowSpacingY
+
+                for (c in cStart..cEnd) {
+                    val colClass = ((c % periodCols) + periodCols) % periodCols
+                    val seed = rowClass * 31 + colClass * 17 + 5
+
+                    var drawX = baseOriginX + c * colSpacingX + rowShiftX
+                    var drawY = baseY
+
+                    if (!useStagger && areaMode != MotionOverlayService.AREA_SIDES) {
+                        val minMidDist = minOf(
+                            drawX - (frameLeft + sideBandW),
+                            (frameRight - sideBandW) - drawX
+                        )
+                        if (minMidDist > 0f) {
+                            val tMid = (minMidDist / midBlendW).coerceIn(0f, 1f)
+                            val inMidX = tMid * tMid * (3f - 2f * tMid)
+                            drawY += inMidX * organicAmp * sin(colClass * 1.9f + rowClass * 2.3f)
+                        }
+                    }
+
+                    if (isDynamic) {
+                        drawX += dp(1.2f) * sin(dynamicPhase * 0.9f + seed * 1.13f)
+                        drawY += dp(1.2f) * cos(dynamicPhase * 0.85f + seed * 1.47f)
+                    }
+
+                    if (hasInnerReject &&
+                        drawX > innerLeft && drawX < innerRight &&
+                        drawY > innerTop && drawY < innerBottom
+                    ) {
+                        continue
+                    }
+
+                    val sdf = distanceToSterile(drawX, drawY)
+                    if (sdf <= 0f) continue
+
+                    val sizeJitter = if (useStagger) 1f else (0.92f + 0.12f * sin(seed * 1.7f))
+                    val dynScale = if (isDynamic) (0.86f + 0.24f * sin(dynamicPhase + seed * 1.37f)) else 1f
+                    val fullRadius = baseMiniRadius * sizeJitter * dynScale
+
+                    val growDist = maxOf(innerGrowBandPx, fullRadius * shapeReach * 1.25f)
+                    val tNorm = (sdf / growDist).coerceIn(0f, 1f)
+                    val smoothScale = tNorm * tNorm * (3f - 2f * tNorm)
+                    val roundFitScale = (sdf / (fullRadius * shapeReach)).coerceIn(0f, 1f)
+                    val sterileScale = minOf(smoothScale, roundFitScale)
+                    if (sterileScale <= 0.04f) continue
+
+                    val radius = fullRadius * sterileScale
+                    val alphaFactor = if (sterileScale < 0.35f) (sterileScale / 0.35f) else 1f
+                    val dotAlpha = (userAlpha * alphaFactor).roundToInt().coerceIn(0, 255)
+                    if (dotAlpha < 4) continue
+
+                    val shScale = sterileScale.coerceIn(0.2f, 1f)
+                    shadowOuterPaint.color = Color.argb((dotAlpha * 0.24f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+                    shadowInnerPaint.color = Color.argb((dotAlpha * 0.48f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+                    dotPaint.color = Color.argb(dotAlpha, rCol, gCol, bCol)
+
+                    val rot = shapeAngle + if (isDynamic) seed * 18f else 0f
+                    drawSingleShape(
+                        canvas = canvas,
+                        x = drawX,
+                        y = drawY,
+                        radius = radius,
+                        rot = rot,
+                        shiftY = dp(0.35f) * padScale * shScale,
+                        innerPad = dp(0.55f) * padScale * shScale,
+                        outerPad = dp(1.1f) * padScale * shScale
+                    )
                 }
             }
             canvas.restore()
 
+            // Garis batas halus Layar Steril + label tengah
+            canvas.save()
+            canvas.clipRect(frameLeft, frameTop, frameRight, frameBottom)
+            canvas.drawPath(sterilePath, sterileBorderPaint)
+            canvas.restore()
+
+            labelPaint.color = Color.argb(150, 255, 255, 255)
+            labelPaint.textSize = sp(7.2f)
+            labelPaint.letterSpacing = 0.14f
+            labelPaint.textAlign = Paint.Align.CENTER
+            val midY = frameTop + usableH * 0.5f - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
+            canvas.drawText("STERIL", bezelRect.centerX(), midY, labelPaint)
+
+            // Cutout pill dirender di atas strip status bar
+            bgPaint.color = Color.argb(230, 8, 11, 16)
+            canvas.drawRoundRect(islandRect, islandRect.height() * 0.5f, islandRect.height() * 0.5f, bgPaint)
+
+            canvas.restore()
+
+            // Border luar bezel mini HP
+            borderPaint.color = Color.argb(85, 255, 255, 255)
+            canvas.drawRoundRect(bezelRect, bezelCorner, bezelCorner, borderPaint)
+
+            // --- Panel info & 3 sampel kontras di kanan mini HP ---
+            val infoLeft = bezelRect.right + dp(16f)
+            val infoRight = w - dp(14f)
+            val infoW = infoRight - infoLeft
+            if (infoW > dp(60f)) {
+                val (areaName, line1, line2) = when (areaMode) {
+                    MotionOverlayService.AREA_SIDES -> Triple(
+                        "Pinggir",
+                        "Kiri & kanan penuh",
+                        "atas–bawah tengah kosong"
+                    )
+                    MotionOverlayService.AREA_NO_TOP -> Triple(
+                        "Tanpa Atas",
+                        "Kiri, kanan & bawah",
+                        "tengah atas dikosongkan"
+                    )
+                    else -> Triple(
+                        "Full Sisi",
+                        "Bingkai penuh 4 sisi",
+                        "mengelilingi layar steril"
+                    )
+                }
+
+                var cursorY = bezelRect.top + dp(12f)
+                labelPaint.textAlign = Paint.Align.LEFT
+                labelPaint.letterSpacing = 0.09f
+                labelPaint.textSize = sp(9.5f)
+                labelPaint.color = Color.argb(135, 210, 224, 245)
+                canvas.drawText("PREVIEW AREA", infoLeft, cursorY, labelPaint)
+
+                cursorY += dp(20f)
+                titlePaint.textAlign = Paint.Align.LEFT
+                titlePaint.textSize = sp(15f)
+                titlePaint.color = Color.WHITE
+                canvas.drawText(areaName, infoLeft, cursorY, titlePaint)
+
+                cursorY += dp(16f)
+                descPaint.textAlign = Paint.Align.LEFT
+                descPaint.textSize = sp(10.5f)
+                descPaint.color = Color.argb(165, 220, 230, 245)
+                canvas.drawText(line1, infoLeft, cursorY, descPaint)
+                cursorY += dp(13.5f)
+                canvas.drawText(line2, infoLeft, cursorY, descPaint)
+
+                // 3 pill sampel kontras (Gelap / Biru / Terang)
+                val pillGap = dp(6f)
+                val pillW = (infoW - pillGap * 2f) / 3f
+                val pillH = dp(34f)
+                val pillTop = cursorY + dp(14f)
+                val pillCorner = dp(9f)
+                val pillRadius = (dp(2.6f) * sizeScale).coerceIn(dp(1.8f), pillH * 0.29f)
+
+                shadowOuterPaint.color = Color.argb((userAlpha * 0.24f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+                shadowInnerPaint.color = Color.argb((userAlpha * 0.48f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+                dotPaint.color = Color.argb(userAlpha, rCol, gCol, bCol)
+
+                for (i in 0 until 3) {
+                    val pLeft = infoLeft + i * (pillW + pillGap)
+                    pillRect.set(pLeft, pillTop, pLeft + pillW, pillTop + pillH)
+                    pillClipPath.reset()
+                    pillClipPath.addRoundRect(pillRect, pillCorner, pillCorner, Path.Direction.CW)
+
+                    canvas.save()
+                    canvas.clipPath(pillClipPath)
+                    bgPaint.color = swatchBgColors[i]
+                    canvas.drawRect(pillRect, bgPaint)
+                    drawSingleShape(
+                        canvas = canvas,
+                        x = pillRect.centerX(),
+                        y = pillRect.centerY(),
+                        radius = pillRadius,
+                        rot = shapeAngle,
+                        shiftY = dp(0.55f) * padScale,
+                        innerPad = dp(0.9f) * padScale,
+                        outerPad = dp(1.9f) * padScale
+                    )
+                    canvas.restore()
+
+                    borderPaint.color = Color.argb(46, 255, 255, 255)
+                    canvas.drawRoundRect(pillRect, pillCorner, pillCorner, borderPaint)
+                }
+
+                // Tombol indikator interaktif di bawah
+                val ctaH = dp(24f)
+                val ctaBottom = bezelRect.bottom - dp(2f)
+                val ctaTop = ctaBottom - ctaH
+                ctaRect.set(infoLeft, ctaTop, infoRight, ctaBottom)
+
+                bgPaint.color = if (isDemoRunning) {
+                    Color.parseColor("#2F80ED")
+                } else {
+                    Color.argb(30, 47, 128, 237)
+                }
+                borderPaint.color = if (isDemoRunning) {
+                    Color.argb(120, 255, 255, 255)
+                } else {
+                    Color.argb(95, 100, 168, 255)
+                }
+                canvas.drawRoundRect(ctaRect, ctaH * 0.5f, ctaH * 0.5f, bgPaint)
+                canvas.drawRoundRect(ctaRect, ctaH * 0.5f, ctaH * 0.5f, borderPaint)
+
+                labelPaint.textAlign = Paint.Align.CENTER
+                labelPaint.letterSpacing = 0.01f
+                labelPaint.textSize = sp(10f)
+                labelPaint.color = if (isDemoRunning) Color.WHITE else Color.parseColor("#8BC0FF")
+                val ctaText = if (isDemoRunning) "Simulasi belok aktif…" else "Ketuk untuk tes belok"
+                val ctaTextY = ctaRect.centerY() - (labelPaint.descent() + labelPaint.ascent()) * 0.5f
+                canvas.drawText(ctaText, ctaRect.centerX(), ctaTextY, labelPaint)
+            }
+
+            // Border luar kartu preview
             val half = borderPaint.strokeWidth / 2f
-            rect.set(half, half, w - half, h - half)
-            canvas.drawRoundRect(rect, corner, corner, borderPaint)
+            cardRect.set(half, half, w - half, h - half)
+            borderPaint.color = Color.argb(46, 255, 255, 255)
+            canvas.drawRoundRect(cardRect, cardCorner, cardCorner, borderPaint)
         }
     }
 }
