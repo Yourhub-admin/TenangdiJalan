@@ -83,10 +83,11 @@ class MainActivity : Activity(), LocationListener {
     )
 
     private val sideCountOptions = listOf(
-        MotionOverlayService.SIDE_COUNT_ONE to "1 Titik",
-        MotionOverlayService.SIDE_COUNT_TWO to "2 Titik",
+        MotionOverlayService.SIDE_COUNT_ONE to "1 Baris",
+        MotionOverlayService.SIDE_COUNT_TWO to "2 Baris",
         MotionOverlayService.SIDE_COUNT_AUTO to "Otomatis"
     )
+
 
     private val shapeOptions = listOf(
         MotionOverlayService.SHAPE_CIRCLE to "Bulat",
