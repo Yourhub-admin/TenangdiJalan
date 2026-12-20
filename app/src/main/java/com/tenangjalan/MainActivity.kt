@@ -1,9 +1,6 @@
 package com.tenangjalan
 
 import android.Manifest
-import android.animation.Animator
-import android.animation.AnimatorListenerAdapter
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
@@ -12,6 +9,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
@@ -29,14 +28,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
-import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -45,11 +42,218 @@ import android.widget.Space
 import android.widget.Switch
 import android.widget.TextView
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
+
+internal class SmoothExtrudeState {
+    var smoothVx: Float = 0f
+    var smoothVy: Float = 0f
+    var velocityInitialized: Boolean = false
+    var energy: Float = 0f
+    var lastDirX: Float = 0f
+    var lastDirY: Float = 0f
+
+    fun reset() {
+        smoothVx = 0f
+        smoothVy = 0f
+        velocityInitialized = false
+        energy = 0f
+        lastDirX = 0f
+        lastDirY = 0f
+    }
+}
+
+// Engine extrude baru (reusable nanti untuk MotionOverlayService.kt tanpa ubah nama lama dulu)
+internal object SmoothExtrudeRenderer {
+    private var cachedColorRgb = Int.MIN_VALUE
+    private var cachedGradient: LinearGradient? = null
+    private val localMatrix = Matrix()
+    private val tailPath = Path()
+
+    private fun ensureGradient(dotColorRgb: Int): LinearGradient {
+        val existing = cachedGradient
+        if (existing != null && cachedColorRgb == dotColorRgb) return existing
+        val r = Color.red(dotColorRgb)
+        val g = Color.green(dotColorRgb)
+        val b = Color.blue(dotColorRgb)
+        val grad = LinearGradient(
+            0f, 0f, -1f, 0f,
+            intArrayOf(
+                Color.argb(255, r, g, b),
+                Color.argb(165, r, g, b),
+                Color.argb(52, r, g, b),
+                Color.argb(0, r, g, b)
+            ),
+            floatArrayOf(0f, 0.34f, 0.70f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        cachedColorRgb = dotColorRgb
+        cachedGradient = grad
+        return grad
+    }
+
+    fun update(
+        state: SmoothExtrudeState,
+        vxPx: Float,
+        vyPx: Float,
+        dtSec: Float,
+        density: Float,
+        enabled: Boolean,
+        mode: String
+    ) {
+        val dt = dtSec.coerceIn(0.001f, 0.05f)
+        val safeDensity = density.coerceAtLeast(0.08f)
+        val speed = hypot(vxPx, vyPx)
+
+        if (!state.velocityInitialized) {
+            state.smoothVx = vxPx
+            state.smoothVy = vyPx
+            state.velocityInitialized = true
+        }
+
+        val dvx = vxPx - state.smoothVx
+        val dvy = vyPx - state.smoothVy
+        val impulseMag = hypot(dvx, dvy)
+
+        // Memori baseline ~360 ms agar akselerasi/rem lembut tetap terbaca
+        val baselineAlpha = 1f - exp(-dt * 2.8f)
+        state.smoothVx += dvx * baselineAlpha
+        state.smoothVy += dvy * baselineAlpha
+
+        // Haluskan arah gerak biar belokan terasa cair, bukan patah-patah
+        if (speed > 6f * safeDensity) {
+            val inv = 1f / speed
+            val nx = vxPx * inv
+            val ny = vyPx * inv
+            if (state.lastDirX == 0f && state.lastDirY == 0f) {
+                state.lastDirX = nx
+                state.lastDirY = ny
+            } else {
+                val dot = state.lastDirX * nx + state.lastDirY * ny
+                if (dot < -0.15f) {
+                    // Balik arah tajam: langsung align agar ekor tidak nongol di depan dot
+                    state.lastDirX = nx
+                    state.lastDirY = ny
+                    state.energy *= 0.45f
+                } else {
+                    val dirSmooth = 1f - exp(-dt * 24f)
+                    val bx = state.lastDirX + (nx - state.lastDirX) * dirSmooth
+                    val by = state.lastDirY + (ny - state.lastDirY) * dirSmooth
+                    val bLen = hypot(bx, by)
+                    if (bLen > 0.001f) {
+                        state.lastDirX = bx / bLen
+                        state.lastDirY = by / bLen
+                    }
+                }
+            }
+        } else if (state.lastDirX == 0f && state.lastDirY == 0f && impulseMag > 1f) {
+            val inv = 1f / impulseMag
+            state.lastDirX = dvx * inv
+            state.lastDirY = dvy * inv
+        }
+
+        val rawEnergy = if (mode == MotionOverlayService.EXTRUDE_MODE_SPEED) {
+            val thresholdPx = 12f * safeDensity
+            val maxSpeedPx = 190f * safeDensity
+            ((speed - thresholdPx) / (maxSpeedPx - thresholdPx)).coerceIn(0f, 1f)
+        } else {
+            val impulseThresholdPx = 10f * safeDensity
+            val impulseMaxPx = 115f * safeDensity
+            ((impulseMag - impulseThresholdPx) / (impulseMaxPx - impulseThresholdPx)).coerceIn(0f, 1f)
+        }
+
+        // Kurva ease-out (0.72) supaya gerak agak lambat tetap kelihatan jelas tanpa harus ngebut
+        val targetEnergy = if (enabled && rawEnergy > 0f) rawEnergy.pow(0.72f) else 0f
+
+        // Attack sigap, release halus (~180-250 ms) supaya tidak berkedip kayak bayangan 30fps
+        val attackRate = if (mode == MotionOverlayService.EXTRUDE_MODE_IMPULSE) 14f else 11f
+        val releaseRate = if (mode == MotionOverlayService.EXTRUDE_MODE_IMPULSE) 8.5f else 7.5f
+        val rate = if (targetEnergy > state.energy) attackRate else releaseRate
+
+        val smooth = 1f - exp(-dt * rate)
+        state.energy += (targetEnergy - state.energy) * smooth
+        if (state.energy < 0.008f) state.energy = 0f
+    }
+
+    fun draw(
+        canvas: Canvas,
+        paint: Paint,
+        state: SmoothExtrudeState,
+        dotX: Float,
+        dotY: Float,
+        dotRadiusPx: Float,
+        dotColorRgb: Int,
+        dotAlphaInt: Int,
+        dotLifeAlpha: Float,
+        density: Float,
+        enabled: Boolean,
+        intensityPercent: Int
+    ) {
+        if (!enabled || state.energy <= 0.008f || dotAlphaInt < 3) return
+        if (state.lastDirX == 0f && state.lastDirY == 0f) return
+
+        val safeDensity = density.coerceAtLeast(0.08f)
+        val intensity = intensityPercent.coerceIn(
+            MotionOverlayService.MIN_EXTRUDE_INTENSITY,
+            MotionOverlayService.MAX_EXTRUDE_INTENSITY
+        ) / 100f
+
+        // Panjang lebih lega (slider 100% -> maks 44dp), tetap proporsional saat slider diturunkan
+        val maxTailPx = (44f * safeDensity) * (0.35f + 0.65f * intensity)
+        val tailLenPx = (state.energy * maxTailPx).coerceAtLeast(0f)
+        if (tailLenPx <= 0.6f * safeDensity) return
+
+        // Kurva kuadrat: saat dot Rintik mulai memudar, ekor tetap lembut mereda sebelum habis
+        val life = dotLifeAlpha.coerceIn(0f, 1f)
+        val fasterFade = life * life
+
+        // Alpha dinaikkan biar benar-benar terbaca (slider 100% -> maks 0.78x dot asli, cap 0.80x)
+        val dotAlphaNorm = (dotAlphaInt / 255f).coerceIn(0f, 1f)
+        val maxBaseRatio = 0.24f + 0.54f * intensity
+        val nearAlphaF = (dotAlphaNorm * maxBaseRatio * state.energy.pow(0.85f) * fasterFade)
+            .coerceIn(0f, dotAlphaNorm * 0.80f)
+        val nearAlphaInt = (nearAlphaF * 255f).roundToInt().coerceIn(0, 255)
+        if (nearAlphaInt <= 1) return
+
+        // Tucked tepat di dalam tepi belakang dot (tanpa sudut nyembul & tanpa celah putus)
+        val startX = -dotRadiusPx * 0.50f
+        val tipX = startX - tailLenPx
+        val halfW = dotRadiusPx * (0.68f + 0.16f * intensity)
+        val midX = startX - tailLenPx * 0.42f
+        val midHalfW = halfW * 0.48f
+
+        val gradient = ensureGradient(dotColorRgb)
+        localMatrix.reset()
+        localMatrix.setScale(tailLenPx, 1f)
+        localMatrix.postTranslate(startX, 0f)
+        gradient.setLocalMatrix(localMatrix)
+
+        tailPath.reset()
+        tailPath.moveTo(startX, -halfW)
+        tailPath.quadTo(midX, -midHalfW, tipX, 0f)
+        tailPath.quadTo(midX, midHalfW, startX, halfW)
+        tailPath.close()
+
+        val angleDeg = Math.toDegrees(atan2(state.lastDirY.toDouble(), state.lastDirX.toDouble())).toFloat()
+
+        paint.style = Paint.Style.FILL
+        paint.shader = gradient
+        paint.alpha = nearAlphaInt
+
+        canvas.save()
+        canvas.translate(dotX, dotY)
+        canvas.rotate(angleDeg)
+        canvas.drawPath(tailPath, paint)
+        canvas.restore()
+    }
+}
 
 class MainActivity : Activity(), LocationListener {
 
@@ -651,7 +855,7 @@ class MainActivity : Activity(), LocationListener {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
         extrudeCol.addView(TextView(this).apply {
-            text = "Jejak tipis & lebih transparan saat gerak kuat"
+            text = "Jejak halus meruncing — tetap terlihat saat gerak pelan"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.argb(150, 220, 228, 242))
         })
@@ -1486,6 +1690,8 @@ class MainActivity : Activity(), LocationListener {
     }
 
     private class DotPreviewView(context: Context) : View(context) {
+        private val DEMO_DURATION_SEC = 3.6f
+
         private val density = resources.displayMetrics.density
         private val scaledDensity = resources.displayMetrics.scaledDensity
 
@@ -1509,10 +1715,7 @@ class MainActivity : Activity(), LocationListener {
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val shadowInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val shadowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val extrudePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-        }
+        private val extrudePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
         private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) }
         private val descPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif", Typeface.NORMAL) }
@@ -1527,7 +1730,7 @@ class MainActivity : Activity(), LocationListener {
         private var lastDensityBuilt = ""
         private var drops: List<RaindropLayout.DropPoint> = emptyList()
         private val rintikEngine = RintikEngine(20261220L)
-        private val previewExtrude = ExtrudeState()
+        private val previewExtrude = SmoothExtrudeState()
         private val evalOut = FloatArray(2)
         private val offsetOut = FloatArray(2)
 
@@ -1543,45 +1746,110 @@ class MainActivity : Activity(), LocationListener {
         private var extrudeMode = MotionOverlayService.EXTRUDE_MODE_IMPULSE
         private var extrudeIntensity = 60
 
-        private var demoAnimator: ValueAnimator? = null
         private var isDemoRunning = false
+        private var demoStartNs = 0L
         private var worldOffsetX = 0f
-        private var pendingDemoDx = 0f
         private var smoothedPreviewVx = 0f
-        private var lastDemoUpdateMs = 0L
         private var shapeAngle = 0f
         private var dynamicPhase = 0f
         private var prevShiftTiles = 0f
 
         private var isHostActive = true
-        private var rintikTickActive = false
-        private var lastRintikMs = 0L
+        private var frameTickActive = false
+        private var lastFrameNs = 0L
 
-        private val rintikTicker = object : Runnable {
+        // Satu loop VSync (60/90/120Hz) agar gerak, velocity, dan extrude selalu 1:1 tanpa stutter 30fps
+        private val frameTicker = object : Runnable {
             override fun run() {
-                if (!rintikTickActive) return
-                val now = SystemClock.uptimeMillis()
-                val dt = if (lastRintikMs == 0L) 0.033f else ((now - lastRintikMs) / 1000f).coerceIn(0.004f, 0.1f)
-                lastRintikMs = now
+                if (!frameTickActive) return
+                val nowNs = System.nanoTime()
+                val dt = if (lastFrameNs == 0L) {
+                    1f / 60f
+                } else {
+                    ((nowNs - lastFrameNs) / 1_000_000_000.0).toFloat().coerceIn(0.002f, 0.05f)
+                }
+                lastFrameNs = nowNs
 
-                val dx = pendingDemoDx
-                pendingDemoDx = 0f
+                var dx = 0f
+                if (isDemoRunning) {
+                    val elapsedSec = ((nowNs - demoStartNs) / 1_000_000_000.0).toFloat()
+                    val t = (elapsedSec / DEMO_DURATION_SEC).coerceIn(0f, 1f)
+                    val shiftTiles = when {
+                        t < 0.42f -> {
+                            // Fase 1: geser pelan ke kiri (cek extrude tetap kelihatan di gerak lambat)
+                            val u = t / 0.42f
+                            -0.22f * (u * u * (3f - 2f * u))
+                        }
+                        t < 0.72f -> {
+                            // Fase 2: sapuan belok sedang-cepat ke kanan
+                            val u = (t - 0.42f) / 0.30f
+                            -0.22f + 0.60f * (u * u * (3f - 2f * u))
+                        }
+                        else -> {
+                            // Fase 3: kembali halus ke posisi awal
+                            val u = (t - 0.72f) / 0.28f
+                            0.38f - 0.38f * (u * u * (3f - 2f * u))
+                        }
+                    }
+                    val delta = shiftTiles - prevShiftTiles
+                    prevShiftTiles = shiftTiles
+                    dx = delta * tileW
+                    worldOffsetX = wrapMod(shiftTiles * tileW, tileW)
+                    shapeAngle = (shapeAngle + delta * 95f) % 360f
+                    if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) {
+                        dynamicPhase = 0.9f + t * 10f
+                    }
+                    if (t >= 1f) {
+                        isDemoRunning = false
+                        worldOffsetX = 0f
+                        shapeAngle = 0f
+                        if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) dynamicPhase = 0.9f
+                    }
+                }
+
                 val rawVx = if (isDemoRunning && dt > 0.001f) dx / dt else 0f
-                smoothedPreviewVx = smoothedPreviewVx * 0.4f + rawVx * 0.6f
+                val vxSmooth = 1f - exp(-dt * 28f)
+                smoothedPreviewVx += (rawVx - smoothedPreviewVx) * vxSmooth
 
-                rintikEngine.step(
-                    dtSec = dt,
-                    dxPx = dx,
-                    dyPx = 0f,
+                SmoothExtrudeRenderer.update(
+                    state = previewExtrude,
                     vxPx = smoothedPreviewVx,
                     vyPx = 0f,
-                    timeScale = if (isDemoRunning) 0.88f else 1.0f,
-                    targetCalmDim = 1.0f,
-                    extrudeEnabled = extrudeEnabled,
-                    extrudeMode = extrudeMode
+                    dtSec = dt,
+                    density = pxPerMiniDp,
+                    enabled = extrudeEnabled,
+                    mode = extrudeMode
                 )
+
+                if (patternMode == MotionOverlayService.PATTERN_RAINDROP) {
+                    rintikEngine.step(
+                        dtSec = dt,
+                        dxPx = dx,
+                        dyPx = 0f,
+                        vxPx = 0f,
+                        vyPx = 0f,
+                        timeScale = if (isDemoRunning) 0.88f else 1.0f,
+                        targetCalmDim = 1.0f,
+                        extrudeEnabled = false,
+                        extrudeMode = extrudeMode
+                    )
+                }
+
                 invalidate()
-                postDelayed(this, if (isDemoRunning) 16L else 33L)
+
+                val keepGoing = isHostActive &&
+                    isAttachedToWindow &&
+                    windowVisibility == View.VISIBLE &&
+                    (patternMode == MotionOverlayService.PATTERN_RAINDROP ||
+                        isDemoRunning ||
+                        previewExtrude.energy > 0.008f ||
+                        abs(smoothedPreviewVx) > 0.5f)
+                if (keepGoing) {
+                    postOnAnimation(this)
+                } else {
+                    frameTickActive = false
+                    lastFrameNs = 0L
+                }
             }
         }
 
@@ -1597,42 +1865,49 @@ class MainActivity : Activity(), LocationListener {
 
         fun setHostActive(active: Boolean) {
             isHostActive = active
-            updateRintikTicker()
+            updateFrameTicker()
         }
 
-        private fun updateRintikTicker() {
+        private fun updateFrameTicker() {
             val shouldRun = isHostActive &&
                 isAttachedToWindow &&
                 windowVisibility == View.VISIBLE &&
-                patternMode == MotionOverlayService.PATTERN_RAINDROP
-            if (shouldRun && !rintikTickActive) {
-                rintikTickActive = true
-                lastRintikMs = SystemClock.uptimeMillis()
-                removeCallbacks(rintikTicker)
-                post(rintikTicker)
-            } else if (!shouldRun && rintikTickActive) {
-                rintikTickActive = false
-                removeCallbacks(rintikTicker)
-                pendingDemoDx = 0f
-                smoothedPreviewVx = 0f
+                (patternMode == MotionOverlayService.PATTERN_RAINDROP ||
+                    isDemoRunning ||
+                    previewExtrude.energy > 0.008f)
+            if (shouldRun && !frameTickActive) {
+                frameTickActive = true
+                lastFrameNs = 0L
+                removeCallbacks(frameTicker)
+                postOnAnimation(frameTicker)
+            } else if (!shouldRun && frameTickActive) {
+                frameTickActive = false
+                lastFrameNs = 0L
+                removeCallbacks(frameTicker)
             }
         }
 
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
-            updateRintikTicker()
+            updateFrameTicker()
         }
 
         override fun onDetachedFromWindow() {
             super.onDetachedFromWindow()
-            demoAnimator?.cancel()
-            rintikTickActive = false
-            removeCallbacks(rintikTicker)
+            isDemoRunning = false
+            frameTickActive = false
+            lastFrameNs = 0L
+            removeCallbacks(frameTicker)
         }
 
         override fun onWindowVisibilityChanged(visibility: Int) {
             super.onWindowVisibilityChanged(visibility)
-            updateRintikTicker()
+            if (visibility != View.VISIBLE) {
+                isDemoRunning = false
+                smoothedPreviewVx = 0f
+                previewExtrude.reset()
+            }
+            updateFrameTicker()
         }
 
         fun setStyle(
@@ -1673,78 +1948,21 @@ class MainActivity : Activity(), LocationListener {
             }
             rintikEngine.updateSizeScale(this.sizeScale)
             updateMiniMetrics(width, height)
-            updateRintikTicker()
+            updateFrameTicker()
             invalidate()
         }
 
         fun triggerTurnPreview() {
-            demoAnimator?.cancel()
             isDemoRunning = true
+            demoStartNs = System.nanoTime()
             prevShiftTiles = 0f
             worldOffsetX = 0f
-            pendingDemoDx = 0f
             smoothedPreviewVx = 0f
-            lastDemoUpdateMs = SystemClock.uptimeMillis()
             shapeAngle = 0f
             previewExtrude.reset()
             rintikEngine.resetExtrudes()
-
-            demoAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 2800L
-                interpolator = LinearInterpolator()
-                addUpdateListener { anim ->
-                    val now = SystemClock.uptimeMillis()
-                    val dt = ((now - lastDemoUpdateMs) / 1000f).coerceIn(0.004f, 0.05f)
-                    lastDemoUpdateMs = now
-
-                    val t = anim.animatedValue as Float
-                    val shiftTiles = when {
-                        t < 0.44f -> { val u = t / 0.44f; -1.2f * (u * u * (3f - 2f * u)) }
-                        t < 0.56f -> -1.2f
-                        else -> { val u = (t - 0.56f) / 0.44f; -1.2f + 1.2f * (u * u * (3f - 2f * u)) }
-                    }
-                    val delta = shiftTiles - prevShiftTiles
-                    prevShiftTiles = shiftTiles
-                    val dx = delta * tileW
-                    worldOffsetX = wrapMod(shiftTiles * tileW, tileW)
-                    pendingDemoDx += dx
-                    shapeAngle = (shapeAngle + delta * 95f) % 360f
-                    if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) dynamicPhase = 0.9f + t * 10f
-                    if (patternMode != MotionOverlayService.PATTERN_RAINDROP) {
-                        ExtrudeRenderer.update(
-                            state = previewExtrude,
-                            vxPx = dx / dt,
-                            vyPx = 0f,
-                            dtSec = dt,
-                            density = pxPerMiniDp,
-                            enabled = extrudeEnabled,
-                            mode = extrudeMode
-                        )
-                        invalidate()
-                    }
-                }
-                addListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) {
-                        isDemoRunning = false
-                        worldOffsetX = 0f
-                        pendingDemoDx = 0f
-                        smoothedPreviewVx = 0f
-                        shapeAngle = 0f
-                        previewExtrude.reset()
-                        rintikEngine.resetExtrudes()
-                        dynamicPhase = if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) 0.9f else 0f
-                        invalidate()
-                    }
-                    override fun onAnimationCancel(animation: Animator) {
-                        isDemoRunning = false
-                        pendingDemoDx = 0f
-                        smoothedPreviewVx = 0f
-                        previewExtrude.reset()
-                        rintikEngine.resetExtrudes()
-                    }
-                })
-                start()
-            }
+            updateFrameTicker()
+            invalidate()
         }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -1763,7 +1981,6 @@ class MainActivity : Activity(), LocationListener {
             val bezelBorder = dp(2.5f)
             frameLeft = bezelRect.left + bezelBorder
             frameRight = bezelRect.right - bezelBorder
-            // Full-bleed sampai atas layar (menutup area bar notifikasi & punch-hole di preview)
             frameTop = bezelRect.top + bezelBorder
             frameBottom = bezelRect.bottom - bezelBorder
             miniStatusBarH = dp(10.5f)
@@ -1975,10 +2192,10 @@ class MainActivity : Activity(), LocationListener {
                         val dotA = (userAlpha * m.alphaWeight * lifeA * edgeA * barDim).roundToInt().coerceIn(0, 255)
                         if (dotA < 4) continue
 
-                        ExtrudeRenderer.draw(
+                        SmoothExtrudeRenderer.draw(
                             canvas = canvas,
                             paint = extrudePaint,
-                            state = c.extrude,
+                            state = previewExtrude,
                             dotX = dx,
                             dotY = dy,
                             dotRadiusPx = r,
@@ -2049,7 +2266,7 @@ class MainActivity : Activity(), LocationListener {
                             val dotA = (userAlpha * p.alphaFactor * edgeA * barDim).roundToInt().coerceIn(0, 255)
                             if (dotA < 4) continue
 
-                            ExtrudeRenderer.draw(
+                            SmoothExtrudeRenderer.draw(
                                 canvas = canvas,
                                 paint = extrudePaint,
                                 state = previewExtrude,
@@ -2161,7 +2378,7 @@ class MainActivity : Activity(), LocationListener {
                 labelPaint.textSize = sp(10f)
                 labelPaint.color = if (isDemoRunning) Color.WHITE else Color.parseColor("#8BC0FF")
                 canvas.drawText(
-                    if (isDemoRunning) "Simulasi belok aktif…" else "Ketuk untuk tes belok",
+                    if (isDemoRunning) "Simulasi gerak aktif…" else "Ketuk untuk tes gerak",
                     ctaRect.centerX(), ctaRect.centerY() - (labelPaint.descent() + labelPaint.ascent()) * 0.5f, labelPaint
                 )
             }
