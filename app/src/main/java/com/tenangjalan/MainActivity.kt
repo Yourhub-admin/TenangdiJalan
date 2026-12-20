@@ -82,6 +82,12 @@ class MainActivity : Activity(), LocationListener {
         MotionOverlayService.DENSITY_HIGH to "Banyak"
     )
 
+    private val sideCountOptions = listOf(
+        MotionOverlayService.SIDE_COUNT_ONE to "1 Titik",
+        MotionOverlayService.SIDE_COUNT_TWO to "2 Titik",
+        MotionOverlayService.SIDE_COUNT_AUTO to "Otomatis"
+    )
+
     private val shapeOptions = listOf(
         MotionOverlayService.SHAPE_CIRCLE to "Bulat",
         MotionOverlayService.SHAPE_SQUARE to "Kotak",
@@ -105,6 +111,7 @@ class MainActivity : Activity(), LocationListener {
     private var selectedPreset = MotionOverlayService.PRESET_BALANCED
     private var selectedPattern = MotionOverlayService.PATTERN_REGULAR
     private var selectedDensity = MotionOverlayService.DENSITY_NORMAL
+    private var selectedSideCount = MotionOverlayService.SIDE_COUNT_AUTO
     private var selectedShape = MotionOverlayService.SHAPE_CIRCLE
     private var smartPauseEnabled = true
     private var autoStartEnabled = false
@@ -137,6 +144,7 @@ class MainActivity : Activity(), LocationListener {
     private val presetButtons = mutableListOf<Pair<String, TextView>>()
     private val patternButtons = mutableListOf<Pair<String, TextView>>()
     private val densityButtons = mutableListOf<Pair<String, TextView>>()
+    private val sideCountButtons = mutableListOf<Pair<String, TextView>>()
     private val shapeButtons = mutableListOf<Pair<String, TextView>>()
     private var isUpdatingProgrammatically = false
 
@@ -179,7 +187,7 @@ class MainActivity : Activity(), LocationListener {
         content.addView(buildSpeedCard())
         content.addView(spacer(14f))
 
-        // --- Settings Card (Preview + Warna + Bentuk + Pola + Kerapatan + Preset + 3 Sliders) ---
+        // --- Settings Card (Preview + Warna + Bentuk + Pola + Kerapatan + Jumlah Titik Sisi + Preset + 3 Sliders) ---
         content.addView(buildSettingsCard())
         content.addView(spacer(14f))
 
@@ -227,6 +235,7 @@ class MainActivity : Activity(), LocationListener {
         updatePresetHighlights()
         updatePatternHighlights()
         updateDensityHighlights()
+        updateSideCountHighlights()
         updateShapeHighlights()
         updateSwatchHighlights()
         updatePreview()
@@ -581,7 +590,7 @@ class MainActivity : Activity(), LocationListener {
         }
         card.addView(divider())
 
-        // Kerapatan Titik (More Dots)
+        // Kerapatan Titik (Aliran & Baris Atas-Bawah)
         addSegmentedRow(
             parent = card,
             title = "Kerapatan titik",
@@ -595,6 +604,24 @@ class MainActivity : Activity(), LocationListener {
                 .putString(MotionOverlayService.KEY_DENSITY, selectedDensity)
                 .apply()
             updateDensityHighlights()
+            notifyStyleUpdated()
+        }
+        card.addView(divider())
+
+        // Jumlah Titik Sisi (Terpisah dari Kerapatan)
+        addSegmentedRow(
+            parent = card,
+            title = "Jumlah titik sisi",
+            options = sideCountOptions,
+            targetList = sideCountButtons,
+            textSizeSp = 13f
+        ) { id ->
+            selectedSideCount = id
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(MotionOverlayService.KEY_SIDE_COUNT, selectedSideCount)
+                .apply()
+            updateSideCountHighlights()
             notifyStyleUpdated()
         }
         card.addView(divider())
@@ -1288,6 +1315,8 @@ class MainActivity : Activity(), LocationListener {
             ?: MotionOverlayService.PATTERN_REGULAR
         selectedDensity = prefs.getString(MotionOverlayService.KEY_DENSITY, MotionOverlayService.DENSITY_NORMAL)
             ?: MotionOverlayService.DENSITY_NORMAL
+        selectedSideCount = prefs.getString(MotionOverlayService.KEY_SIDE_COUNT, MotionOverlayService.SIDE_COUNT_AUTO)
+            ?: MotionOverlayService.SIDE_COUNT_AUTO
         selectedShape = prefs.getString(MotionOverlayService.KEY_SHAPE, MotionOverlayService.SHAPE_CIRCLE)
             ?: MotionOverlayService.SHAPE_CIRCLE
         smartPauseEnabled = prefs.getBoolean(MotionOverlayService.KEY_SMART_PAUSE, true)
@@ -1345,6 +1374,7 @@ class MainActivity : Activity(), LocationListener {
         selectedColor = Color.WHITE
         selectedPattern = MotionOverlayService.PATTERN_REGULAR
         selectedDensity = MotionOverlayService.DENSITY_NORMAL
+        selectedSideCount = MotionOverlayService.SIDE_COUNT_AUTO
         selectedShape = MotionOverlayService.SHAPE_CIRCLE
         val defaultPreset = presetOptions.first { it.id == MotionOverlayService.PRESET_BALANCED }
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1353,11 +1383,13 @@ class MainActivity : Activity(), LocationListener {
             .putInt(KEY_INTENSITY, 100)
             .putString(MotionOverlayService.KEY_PATTERN, selectedPattern)
             .putString(MotionOverlayService.KEY_DENSITY, selectedDensity)
+            .putString(MotionOverlayService.KEY_SIDE_COUNT, selectedSideCount)
             .putString(MotionOverlayService.KEY_SHAPE, selectedShape)
             .apply()
         applyPreset(defaultPreset)
         updatePatternHighlights()
         updateDensityHighlights()
+        updateSideCountHighlights()
         updateShapeHighlights()
         updateSwatchHighlights()
     }
@@ -1387,6 +1419,7 @@ class MainActivity : Activity(), LocationListener {
 
     private fun updatePatternHighlights() = highlightSegment(patternButtons, selectedPattern)
     private fun updateDensityHighlights() = highlightSegment(densityButtons, selectedDensity)
+    private fun updateSideCountHighlights() = highlightSegment(sideCountButtons, selectedSideCount)
     private fun updateShapeHighlights() = highlightSegment(shapeButtons, selectedShape)
 
     private fun updateSwatchHighlights() {
