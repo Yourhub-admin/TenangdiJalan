@@ -1,6 +1,7 @@
 package com.tenangjalan
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
@@ -17,9 +18,13 @@ import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -31,10 +36,11 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Space
+import android.widget.Switch
 import android.widget.TextView
 import kotlin.math.roundToInt
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), LocationListener {
 
     companion object {
         const val PREFS_NAME = "tenangjalan_prefs"
@@ -42,10 +48,25 @@ class MainActivity : Activity() {
         const val KEY_INTENSITY = "dot_intensity"
         const val ACTION_UPDATE_STYLE = "com.tenangjalan.UPDATE_STYLE"
         private const val REQ_NOTIF_PERMISSION = 101
+        private const val REQ_LOCATION_PERMISSION = 102
 
         @Volatile
         var isRunning: Boolean = false
     }
+
+    private data class MotionPreset(
+        val id: String,
+        val label: String,
+        val opacity: Int,
+        val size: Int,
+        val sensitivity: Int
+    )
+
+    private val presetOptions = listOf(
+        MotionPreset(MotionOverlayService.PRESET_SMOOTH, "Halus", opacity = 55, size = 75, sensitivity = 65),
+        MotionPreset(MotionOverlayService.PRESET_BALANCED, "Seimbang", opacity = 80, size = 100, sensitivity = 100),
+        MotionPreset(MotionOverlayService.PRESET_RESPONSIVE, "Responsif", opacity = 95, size = 115, sensitivity = 145)
+    )
 
     private val swatchOptions = listOf(
         "Putih" to Color.WHITE,
@@ -56,25 +77,44 @@ class MainActivity : Activity() {
     )
 
     private var selectedColor = Color.WHITE
-    private var dotOpacity = 90
+    private var dotOpacity = 80
     private var dotSize = 100
     private var dotSensitivity = 100
+    private var selectedPreset = MotionOverlayService.PRESET_BALANCED
+    private var smartPauseEnabled = true
+
+    private var locationManager: LocationManager? = null
+    private var isLocationListening = false
+    private var smoothedSpeedKmh = 0f
 
     private lateinit var statusDot: View
     private lateinit var statusTitle: TextView
     private lateinit var statusHint: TextView
     private lateinit var toggleButton: TextView
+    private lateinit var batteryStatusText: TextView
+    private lateinit var batteryActionBtn: TextView
+    private lateinit var smartPauseSwitch: Switch
+
+    private lateinit var speedValueText: TextView
+    private lateinit var speedHintText: TextView
+    private lateinit var speedActionBtn: TextView
+
     private lateinit var previewView: DotPreviewView
     private lateinit var colorLabel: TextView
+    private lateinit var presetStatusLabel: TextView
     private lateinit var opacitySeekBar: SeekBar
     private lateinit var sizeSeekBar: SeekBar
     private lateinit var sensitivitySeekBar: SeekBar
 
     private val swatchRings = mutableListOf<Pair<Int, View>>()
+    private val presetButtons = mutableListOf<Pair<String, TextView>>()
+    private var isUpdatingProgrammatically = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         loadPreferences()
+
         val root = FrameLayout(this)
         root.addView(
             AmbientBgView(this),
@@ -99,14 +139,22 @@ class MainActivity : Activity() {
 
         // --- Header ---
         content.addView(buildHeader())
-        content.addView(spacer(22f))
+        content.addView(spacer(20f))
 
         // --- Status & Main Toggle Card ---
         content.addView(buildStatusCard())
-        content.addView(spacer(16f))
+        content.addView(spacer(14f))
 
-        // --- Settings Card (Preview + Swatch + 3 Sliders) ---
+        // --- Speedometer Card ---
+        content.addView(buildSpeedCard())
+        content.addView(spacer(14f))
+
+        // --- Settings Card (Preview + Preset + Swatch + 3 Sliders) ---
         content.addView(buildSettingsCard())
+        content.addView(spacer(14f))
+
+        // --- Smart Pause & Battery Optimization Card ---
+        content.addView(buildStabilityCard())
 
         // --- Spacer agar footer selalu nempel rapi di bawah ---
         content.addView(
@@ -117,7 +165,7 @@ class MainActivity : Activity() {
                 1f
             )
         )
-        content.addView(spacer(24f))
+        content.addView(spacer(22f))
 
         // --- Footer (hanya tampil di dalam aplikasi TenangdiJalan) ---
         val footer = TextView(this).apply {
@@ -147,46 +195,55 @@ class MainActivity : Activity() {
         setContentView(root)
         setupEdgeToEdge()
         content.requestApplyInsets()
+        updatePresetHighlights()
         updateSwatchHighlights()
         updatePreview()
         refreshStatusUI()
+        refreshBatteryUI()
+        refreshSpeedUI()
     }
-
 
     override fun onResume() {
         super.onResume()
         refreshStatusUI()
+        refreshBatteryUI()
+        startSpeedUpdatesIfPermitted()
     }
 
-     private fun setupEdgeToEdge() {
-     try {
-         @Suppress("DEPRECATION")
-         window.statusBarColor = Color.TRANSPARENT
-         @Suppress("DEPRECATION")
-         window.navigationBarColor = Color.TRANSPARENT
+    override fun onPause() {
+        super.onPause()
+        stopSpeedUpdates()
+    }
 
-         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-             window.setDecorFitsSystemWindows(false)
-             window.decorView.post {
-                 try {
-                     window.insetsController?.setSystemBarsAppearance(
-                         0,
-                         WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                             WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                     )
-                 } catch (_: Throwable) {
-                 }
-             }
-         } else {
-             @Suppress("DEPRECATION")
-             window.decorView.systemUiVisibility =
-                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                     View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                     View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-         }
-     } catch (_: Throwable) {
-     }
- }
+    private fun setupEdgeToEdge() {
+        try {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = Color.TRANSPARENT
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.setDecorFitsSystemWindows(false)
+                window.decorView.post {
+                    try {
+                        window.insetsController?.setSystemBarsAppearance(
+                            0,
+                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                        )
+                    } catch (_: Throwable) {
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility =
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            }
+        } catch (_: Throwable) {
+        }
+    }
 
     private fun applySafePadding(target: View) {
         target.setOnApplyWindowInsetsListener { view, insets ->
@@ -297,6 +354,74 @@ class MainActivity : Activity() {
         return card
     }
 
+    private fun buildSpeedCard(): LinearLayout {
+        val card = glassCard(paddingDp = 16f)
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val leftCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val label = TextView(this).apply {
+            text = "KECEPATAN SAAT INI"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.argb(135, 220, 230, 245))
+            letterSpacing = 0.09f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+
+        val valueRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+        }
+        speedValueText = TextView(this).apply {
+            text = "0"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+        }
+        val unitText = TextView(this).apply {
+            text = " km/h"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(Color.argb(165, 220, 228, 242))
+            setPadding(0, 0, 0, dp(4f))
+        }
+        valueRow.addView(speedValueText)
+        valueRow.addView(unitText)
+
+        speedHintText = TextView(this).apply {
+            text = "Estimasi GPS saat layar aplikasi aktif"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.argb(130, 210, 220, 238))
+        }
+
+        leftCol.addView(label)
+        leftCol.addView(valueRow)
+        leftCol.addView(speedHintText)
+
+        speedActionBtn = TextView(this).apply {
+            text = "Aktifkan GPS"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+            background = pillBg(Color.parseColor("#2F80ED"), Color.argb(80, 255, 255, 255))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { requestLocationPermission() }
+        }
+
+        row.addView(leftCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(speedActionBtn)
+        card.addView(row, matchWrap())
+        return card
+    }
+
     private fun buildSettingsCard(): LinearLayout {
         val card = glassCard(paddingDp = 18f)
 
@@ -389,17 +514,66 @@ class MainActivity : Activity() {
         card.addView(swatchRow, matchWrap())
         card.addView(divider())
 
-        // Slider 1: Transparansi (50% - 100%, 100% = solid penuh)
+        // Preset Profil Kendaraan (Halus | Seimbang | Responsif)
+        val presetHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val presetTitle = TextView(this).apply {
+            text = "Profil kendaraan"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        presetStatusLabel = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.argb(175, 225, 234, 248))
+        }
+        presetHeader.addView(presetTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        presetHeader.addView(presetStatusLabel)
+        card.addView(presetHeader, matchWrap())
+        card.addView(spacer(10f))
+
+        val presetRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setColor(Color.argb(24, 255, 255, 255))
+                setStroke(dp(1f), Color.argb(30, 255, 255, 255))
+            }
+        }
+        presetButtons.clear()
+        for (preset in presetOptions) {
+            val btn = TextView(this).apply {
+                text = preset.label
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setPadding(dp(8f), dp(9f), dp(8f), dp(9f))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { applyPreset(preset) }
+            }
+            presetButtons.add(preset.id to btn)
+            presetRow.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        card.addView(presetRow, matchWrap())
+        card.addView(divider())
+
+        // Slider 1: Transparansi (35% - 100%, 100% = solid penuh)
         opacitySeekBar = addSliderRow(
             parent = card,
             title = "Transparansi",
-            minValue = 50,
+            minValue = 35,
             maxValue = 100,
             initialValue = dotOpacity,
             formatValue = { v -> if (v == 100) "100% Solid" else "$v%" },
             onValueChanged = { v ->
                 dotOpacity = v
-                saveIntAndNotify(MotionOverlayService.KEY_OPACITY, v, refreshPreview = true)
+                onManualSliderChanged(MotionOverlayService.KEY_OPACITY, v, refreshPreview = true)
             }
         )
         card.addView(divider())
@@ -414,7 +588,7 @@ class MainActivity : Activity() {
             formatValue = { v -> "$v%" },
             onValueChanged = { v ->
                 dotSize = v
-                saveIntAndNotify(MotionOverlayService.KEY_SIZE, v, refreshPreview = true)
+                onManualSliderChanged(MotionOverlayService.KEY_SIZE, v, refreshPreview = true)
             }
         )
         card.addView(divider())
@@ -429,9 +603,99 @@ class MainActivity : Activity() {
             formatValue = { v -> "$v%" },
             onValueChanged = { v ->
                 dotSensitivity = v
-                saveIntAndNotify(MotionOverlayService.KEY_SENSITIVITY, v, refreshPreview = false)
+                onManualSliderChanged(MotionOverlayService.KEY_SENSITIVITY, v, refreshPreview = false)
             }
         )
+
+        return card
+    }
+
+    private fun buildStabilityCard(): LinearLayout {
+        val card = glassCard(paddingDp = 18f)
+
+        val sectionTitle = TextView(this).apply {
+            text = "DAYA & STABILITAS"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.argb(135, 220, 230, 245))
+            letterSpacing = 0.09f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        card.addView(sectionTitle, matchWrap())
+        card.addView(spacer(12f))
+
+        // Row 1: Smart Pause
+        val pauseRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val pauseCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val pauseTitle = TextView(this).apply {
+            text = "Smart Pause"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val pauseHint = TextView(this).apply {
+            text = "Jeda setelah 3 mnt diam, berhenti di 15 mnt"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.argb(150, 220, 228, 242))
+        }
+        pauseCol.addView(pauseTitle)
+        pauseCol.addView(pauseHint)
+
+        smartPauseSwitch = Switch(this).apply {
+            isChecked = smartPauseEnabled
+            setOnCheckedChangeListener { _, isChecked ->
+                smartPauseEnabled = isChecked
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(MotionOverlayService.KEY_SMART_PAUSE, isChecked)
+                    .apply()
+                notifyStyleUpdated()
+            }
+        }
+        pauseRow.addView(pauseCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        pauseRow.addView(smartPauseSwitch)
+        card.addView(pauseRow, matchWrap())
+        card.addView(divider())
+
+        // Row 2: Optimasi Baterai (HyperOS / MIUI)
+        val batteryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val batteryCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val batteryTitle = TextView(this).apply {
+            text = "Baterai latar belakang"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        batteryStatusText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.argb(150, 220, 228, 242))
+        }
+        batteryCol.addView(batteryTitle)
+        batteryCol.addView(batteryStatusText)
+
+        batteryActionBtn = TextView(this).apply {
+            text = "Atur"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.parseColor("#64A8FF"))
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
+            background = pillBg(Color.argb(30, 47, 128, 237), Color.argb(90, 100, 168, 255))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { openBatteryOptimizationSettings() }
+        }
+        batteryRow.addView(batteryCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        batteryRow.addView(batteryActionBtn)
+        card.addView(batteryRow, matchWrap())
 
         return card
     }
@@ -484,7 +748,9 @@ class MainActivity : Activity() {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     val value = minValue + progress
                     valueView.text = formatValue(value)
-                    if (fromUser) onValueChanged(value)
+                    if (fromUser && !isUpdatingProgrammatically) {
+                        onValueChanged(value)
+                    }
                 }
 
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
@@ -526,8 +792,29 @@ class MainActivity : Activity() {
 
     private fun handleToggleClick() {
         if (isRunning) {
-            stopService(Intent(this, MotionOverlayService::class.java))
-            isRunning = false
+            if (MotionOverlayService.isPaused) {
+                startForegroundService(
+                    Intent(this, MotionOverlayService::class.java).apply {
+                        action = MotionOverlayService.ACTION_TOGGLE_PAUSE
+                    }
+                )
+            } else {
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(MotionOverlayService.KEY_SERVICE_ENABLED, false)
+                    .putBoolean(MotionOverlayService.KEY_PAUSED, false)
+                    .apply()
+                val stopIntent = Intent(this, MotionOverlayService::class.java).apply {
+                    action = MotionOverlayService.ACTION_STOP_SERVICE
+                }
+                try {
+                    startService(stopIntent)
+                } catch (_: Throwable) {
+                    stopService(Intent(this, MotionOverlayService::class.java))
+                }
+                isRunning = false
+                MotionOverlayService.isPaused = false
+            }
             refreshStatusUI()
             toggleButton.postDelayed({ if (!isFinishing) refreshStatusUI() }, 250)
             return
@@ -554,10 +841,146 @@ class MainActivity : Activity() {
                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                     Uri.parse("package:$packageName")
                 )
-                        startActivity(intent)
+                startActivity(intent)
             }
             .setNegativeButton("Nanti", null)
             .show()
+    }
+
+    private fun hasLocationPermission(): Boolean {
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestLocationPermission() {
+        if (hasLocationPermission()) {
+            startSpeedUpdatesIfPermitted()
+            return
+        }
+        requestPermissions(
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            ),
+            REQ_LOCATION_PERMISSION
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startSpeedUpdatesIfPermitted() {
+        if (!hasLocationPermission()) {
+            refreshSpeedUI()
+            return
+        }
+        val lm = locationManager ?: return
+        if (isLocationListening) return
+        try {
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 600L, 0f, this)
+                isLocationListening = true
+                speedHintText.text = "Mencari sinyal GPS…"
+            } else {
+                speedHintText.text = "Aktifkan GPS HP untuk membaca kecepatan"
+            }
+        } catch (_: Throwable) {
+            speedHintText.text = "GPS tidak tersedia pada perangkat ini"
+        }
+        refreshSpeedUI()
+    }
+
+    private fun stopSpeedUpdates() {
+        if (!isLocationListening) return
+        try {
+            locationManager?.removeUpdates(this)
+        } catch (_: Throwable) {
+        }
+        isLocationListening = false
+    }
+
+    override fun onLocationChanged(location: Location) {
+        if (!location.hasSpeed()) return
+        if (location.hasAccuracy() && location.accuracy > 25f) return
+
+        val rawKmh = (location.speed * 3.6f).coerceAtLeast(0f)
+        val filtered = if (rawKmh < 2.5f) 0f else rawKmh
+        smoothedSpeedKmh = if (filtered == 0f) {
+            0f
+        } else {
+            smoothedSpeedKmh * 0.65f + filtered * 0.35f
+        }
+        speedValueText.text = smoothedSpeedKmh.roundToInt().toString()
+        speedHintText.text = "Estimasi GPS (±${location.accuracy.roundToInt()} m)"
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+
+    override fun onProviderEnabled(provider: String) {
+        startSpeedUpdatesIfPermitted()
+    }
+
+    override fun onProviderDisabled(provider: String) {
+        smoothedSpeedKmh = 0f
+        speedValueText.text = "0"
+        speedHintText.text = "Aktifkan GPS HP untuk membaca kecepatan"
+    }
+
+    private fun refreshSpeedUI() {
+        if (hasLocationPermission()) {
+            speedActionBtn.visibility = View.GONE
+        } else {
+            speedActionBtn.visibility = View.VISIBLE
+            speedValueText.text = "--"
+            speedHintText.text = "Izin lokasi opsional untuk estimasi kecepatan"
+        }
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun refreshBatteryUI() {
+        if (isIgnoringBatteryOptimizations()) {
+            batteryStatusText.text = "Tanpa batasan — stabil di latar belakang"
+            batteryActionBtn.text = "Aman"
+            batteryActionBtn.setTextColor(Color.parseColor("#30D158"))
+            batteryActionBtn.background = pillBg(
+                Color.argb(34, 48, 209, 88),
+                Color.argb(90, 48, 209, 88)
+            )
+        } else {
+            batteryStatusText.text = "Disarankan: atur ke Tanpa batasan (HyperOS)"
+            batteryActionBtn.text = "Atur"
+            batteryActionBtn.setTextColor(Color.parseColor("#64A8FF"))
+            batteryActionBtn.background = pillBg(
+                Color.argb(30, 47, 128, 237),
+                Color.argb(90, 100, 168, 255)
+            )
+        }
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Throwable) {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                )
+            }
+        }
     }
 
     override fun onRequestPermissionsResult(
@@ -566,14 +989,25 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_NOTIF_PERMISSION && Settings.canDrawOverlays(this)) {
-            startOverlayService()
+        when (requestCode) {
+            REQ_NOTIF_PERMISSION -> {
+                if (Settings.canDrawOverlays(this)) startOverlayService()
+            }
+            REQ_LOCATION_PERMISSION -> {
+                startSpeedUpdatesIfPermitted()
+            }
         }
     }
 
     private fun startOverlayService() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(MotionOverlayService.KEY_SERVICE_ENABLED, true)
+            .putBoolean(MotionOverlayService.KEY_PAUSED, false)
+            .apply()
         startForegroundService(Intent(this, MotionOverlayService::class.java))
         isRunning = true
+        MotionOverlayService.isPaused = false
         refreshStatusUI()
         toggleButton.postDelayed({ if (!isFinishing) refreshStatusUI() }, 300)
     }
@@ -581,7 +1015,17 @@ class MainActivity : Activity() {
     private fun refreshStatusUI() {
         val hasOverlay = Settings.canDrawOverlays(this)
         val dotColor: Int
-        if (isRunning) {
+        if (isRunning && MotionOverlayService.isPaused) {
+            dotColor = Color.parseColor("#F2C94C")
+            statusTitle.text = "Dijeda"
+            statusHint.text = "Ketuk Lanjutkan untuk menampilkan titik lagi"
+            toggleButton.text = "Lanjutkan Overlay"
+            toggleButton.setTextColor(Color.WHITE)
+            toggleButton.background = pillBg(
+                fillColor = Color.parseColor("#2F80ED"),
+                strokeColor = Color.argb(85, 255, 255, 255)
+            )
+        } else if (isRunning) {
             dotColor = Color.parseColor("#30D158")
             statusTitle.text = "Aktif"
             statusHint.text = "Titik gerak berjalan di pinggir layar"
@@ -623,9 +1067,49 @@ class MainActivity : Activity() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val legacy = prefs.getInt(KEY_INTENSITY, 100)
         selectedColor = prefs.getInt(KEY_COLOR, Color.WHITE)
-        dotOpacity = prefs.getInt(MotionOverlayService.KEY_OPACITY, 90).coerceIn(50, 100)
+        dotOpacity = prefs.getInt(MotionOverlayService.KEY_OPACITY, 80).coerceIn(35, 100)
         dotSize = prefs.getInt(MotionOverlayService.KEY_SIZE, legacy).coerceIn(40, 180)
         dotSensitivity = prefs.getInt(MotionOverlayService.KEY_SENSITIVITY, legacy).coerceIn(40, 180)
+        selectedPreset = prefs.getString(MotionOverlayService.KEY_PRESET, MotionOverlayService.PRESET_BALANCED)
+            ?: MotionOverlayService.PRESET_BALANCED
+        smartPauseEnabled = prefs.getBoolean(MotionOverlayService.KEY_SMART_PAUSE, true)
+    }
+
+    private fun applyPreset(preset: MotionPreset) {
+        selectedPreset = preset.id
+        dotOpacity = preset.opacity
+        dotSize = preset.size
+        dotSensitivity = preset.sensitivity
+
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(MotionOverlayService.KEY_PRESET, selectedPreset)
+            .putInt(MotionOverlayService.KEY_OPACITY, dotOpacity)
+            .putInt(MotionOverlayService.KEY_SIZE, dotSize)
+            .putInt(MotionOverlayService.KEY_SENSITIVITY, dotSensitivity)
+            .apply()
+
+        isUpdatingProgrammatically = true
+        opacitySeekBar.progress = dotOpacity - 35
+        sizeSeekBar.progress = dotSize - 40
+        sensitivitySeekBar.progress = dotSensitivity - 40
+        isUpdatingProgrammatically = false
+
+        updatePresetHighlights()
+        updatePreview()
+        notifyStyleUpdated()
+    }
+
+    private fun onManualSliderChanged(key: String, value: Int, refreshPreview: Boolean) {
+        selectedPreset = MotionOverlayService.PRESET_CUSTOM
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(key, value)
+            .putString(MotionOverlayService.KEY_PRESET, selectedPreset)
+            .apply()
+        updatePresetHighlights()
+        if (refreshPreview) updatePreview()
+        notifyStyleUpdated()
     }
 
     private fun saveColorAndNotify() {
@@ -638,39 +1122,35 @@ class MainActivity : Activity() {
         notifyStyleUpdated()
     }
 
-    private fun saveIntAndNotify(key: String, value: Int, refreshPreview: Boolean) {
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putInt(key, value)
-            .apply()
-        if (refreshPreview) updatePreview()
-        notifyStyleUpdated()
-    }
-
     private fun resetPreferences() {
         selectedColor = Color.WHITE
-        dotOpacity = 90
-        dotSize = 100
-        dotSensitivity = 100
+        val defaultPreset = presetOptions.first { it.id == MotionOverlayService.PRESET_BALANCED }
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putInt(KEY_COLOR, selectedColor)
             .putInt(KEY_INTENSITY, 100)
-            .putInt(MotionOverlayService.KEY_OPACITY, dotOpacity)
-            .putInt(MotionOverlayService.KEY_SIZE, dotSize)
-            .putInt(MotionOverlayService.KEY_SENSITIVITY, dotSensitivity)
             .apply()
-        opacitySeekBar.progress = dotOpacity - 50
-        sizeSeekBar.progress = dotSize - 40
-        sensitivitySeekBar.progress = dotSensitivity - 40
+        applyPreset(defaultPreset)
         updateSwatchHighlights()
-        updatePreview()
-        notifyStyleUpdated()
     }
 
     private fun notifyStyleUpdated() {
         val intent = Intent(ACTION_UPDATE_STYLE).apply { setPackage(packageName) }
         sendBroadcast(intent)
+    }
+
+    private fun updatePresetHighlights() {
+        val label = presetOptions.firstOrNull { it.id == selectedPreset }?.label ?: "Kustom"
+        presetStatusLabel.text = label
+        for ((id, btn) in presetButtons) {
+            if (id == selectedPreset) {
+                btn.setTextColor(Color.WHITE)
+                btn.background = pillBg(Color.parseColor("#2F80ED"), Color.argb(80, 255, 255, 255))
+            } else {
+                btn.setTextColor(Color.argb(175, 220, 230, 245))
+                btn.background = null
+            }
+        }
     }
 
     private fun updateSwatchHighlights() {
@@ -876,7 +1356,7 @@ class MainActivity : Activity() {
         private val shadowOuter = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
         private var dotColor = Color.WHITE
-        private var opacityPercent = 90
+        private var opacityPercent = 80
         private var sizeScale = 1f
 
         private val sampleXs = floatArrayOf(0.10f, 0.23f, 0.43f, 0.57f, 0.77f, 0.90f)
@@ -884,7 +1364,7 @@ class MainActivity : Activity() {
 
         fun setStyle(color: Int, opacity: Int, size: Float) {
             dotColor = color
-            opacityPercent = opacity.coerceIn(50, 100)
+            opacityPercent = opacity.coerceIn(35, 100)
             sizeScale = size.coerceIn(0.4f, 1.8f)
             invalidate()
         }
@@ -910,7 +1390,7 @@ class MainActivity : Activity() {
             bgPaint.color = Color.parseColor("#E6ECF4")
             canvas.drawRect(w * 2f / 3f, 0f, w, h, bgPaint)
 
-            val userAlpha = (opacityPercent / 100f * 255f).roundToInt().coerceIn(128, 255)
+            val userAlpha = (opacityPercent / 100f * 255f).roundToInt().coerceIn(89, 255)
             val isDarkDot = Color.luminance(dotColor) < 0.35f
             val shadowRgb = if (isDarkDot) 255 else 0
             val r = Color.red(dotColor)
