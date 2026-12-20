@@ -1,8 +1,10 @@
 package com.tenangjalan
 
+import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -14,13 +16,16 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.drawable.Icon
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Display
 import android.view.Surface
@@ -29,6 +34,7 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -38,6 +44,32 @@ class MotionOverlayService : Service(), SensorEventListener {
         const val KEY_OPACITY = "dot_opacity"
         const val KEY_SIZE = "dot_size"
         const val KEY_SENSITIVITY = "dot_sensitivity"
+        const val KEY_PRESET = "motion_preset"
+        const val KEY_SMART_PAUSE = "smart_pause_enabled"
+        const val KEY_SERVICE_ENABLED = "service_enabled"
+        const val KEY_PAUSED = "service_paused"
+
+        const val PRESET_SMOOTH = "halus"
+        const val PRESET_BALANCED = "seimbang"
+        const val PRESET_RESPONSIVE = "responsif"
+        const val PRESET_CUSTOM = "kustom"
+
+        const val ACTION_TOGGLE_PAUSE = "com.tenangjalan.ACTION_TOGGLE_PAUSE"
+        const val ACTION_STOP_SERVICE = "com.tenangjalan.ACTION_STOP_SERVICE"
+
+        private const val NOTIF_CHANNEL_ID = "tenangjalan_channel"
+        private const val NOTIF_ID = 1
+        private const val AUTO_STOP_NOTIF_ID = 2
+        private const val REQ_PAUSE = 101
+        private const val REQ_STOP = 102
+
+        private const val SOFT_PAUSE_MS = 3L * 60L * 1000L   // 3 menit diam -> hemat daya
+        private const val AUTO_STOP_MS = 15L * 60L * 1000L   // 15 menit diam -> berhenti otomatis
+        private const val SMART_CHECK_MS = 10_000L
+        private const val WAKE_EFF_THRESHOLD = 0.06f
+
+        @Volatile
+        var isPaused: Boolean = false
     }
 
     private lateinit var windowManager: WindowManager
@@ -45,39 +77,84 @@ class MotionOverlayService : Service(), SensorEventListener {
     private lateinit var sensorManager: SensorManager
     private var accelSensor: Sensor? = null
     private var usingFallbackAccel = false
+    private var currentSensorDelay = -1
 
     private var gravX = 0f
     private var gravY = 0f
 
     private var velX = 0f
     private var velY = 0f
-    private var offsetX = 0f
-    private var quietXTime = 0f
+    private var flowX = 0f
     private var flowY = 0f
+    private var quietXTime = 0f
     private var motionEnergy = 0f
 
+    // Parameter fisika dinamis sesuai preset
+    private var deadzoneX = 0.18f
+    private var deadzoneY = 0.36f
+    private var gainX = 2.6f
+    private var gainY = 1.05f
+    private var dampingX = 4.0f
+    private var dampingY = 3.2f
+    private var maxVelX = 2.2f
+    private var maxVelY = 1.6f
+    private var smartPauseEnabled = true
+
     private var lastTimestampMs = 0L
+    private var lastMotionMs = 0L
     private var isSettled = false
-    private val deadzoneX = 0.20f
-    private val deadzoneY = 0.42f
+    private var manualPaused = false
+    private var softPaused = false
+    private var stoppedExplicitly = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var fadeAnimator: ValueAnimator? = null
+
+    private val smartPauseRunnable = object : Runnable {
+        override fun run() {
+            checkSmartPause()
+            mainHandler.postDelayed(this, SMART_CHECK_MS)
+        }
+    }
 
     private var receiverRegistered = false
     private val styleReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            loadTuningPreferences()
             if (::overlayView.isInitialized) {
                 overlayView.reloadPreferences()
                 isSettled = false
-                overlayView.updateMotion(offsetX, flowY, motionEnergy)
+                if (!manualPaused && softPaused) {
+                    exitSoftPause()
+                } else {
+                    lastMotionMs = SystemClock.elapsedRealtime()
+                    overlayView.updateMotion(flowX, flowY, motionEnergy)
+                }
             }
+            updateNotification()
         }
     }
 
     override fun onCreate() {
         super.onCreate()
-        startAsForeground()
+        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+        manualPaused = prefs.getBoolean(KEY_PAUSED, false)
+        isPaused = manualPaused
+
+        ensureNotificationChannel()
+        startForeground(
+            NOTIF_ID,
+            buildForegroundNotification(),
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+        )
 
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         overlayView = PatternDotsView(this)
+        loadTuningPreferences()
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -94,6 +171,7 @@ class MotionOverlayService : Service(), SensorEventListener {
         }
 
         windowManager.addView(overlayView, params)
+        overlayView.setFadeAlpha(if (manualPaused) 0f else 1f)
 
         val filter = IntentFilter(MainActivity.ACTION_UPDATE_STYLE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -113,16 +191,87 @@ class MotionOverlayService : Service(), SensorEventListener {
             usingFallbackAccel = true
         }
 
-        accelSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
+        lastMotionMs = SystemClock.elapsedRealtime()
+        applySensorRate(if (manualPaused) SensorManager.SENSOR_DELAY_NORMAL else SensorManager.SENSOR_DELAY_GAME)
+        mainHandler.postDelayed(smartPauseRunnable, SMART_CHECK_MS)
 
         MainActivity.isRunning = true
         MotionTileService.requestSync(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        return START_NOT_STICKY
+        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+        when (intent?.action) {
+            ACTION_STOP_SERVICE -> {
+                stoppedExplicitly = true
+                prefs.edit()
+                    .putBoolean(KEY_SERVICE_ENABLED, false)
+                    .putBoolean(KEY_PAUSED, false)
+                    .apply()
+                stopForegroundCompat()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_PAUSE -> {
+                manualPaused = !manualPaused
+                isPaused = manualPaused
+                prefs.edit().putBoolean(KEY_PAUSED, manualPaused).apply()
+                if (manualPaused) {
+                    velX = 0f
+                    velY = 0f
+                    motionEnergy = 0f
+                    applySensorRate(SensorManager.SENSOR_DELAY_NORMAL)
+                    animateFadeTo(0f)
+                } else {
+                    softPaused = false
+                    lastMotionMs = SystemClock.elapsedRealtime()
+                    lastTimestampMs = 0L
+                    isSettled = false
+                    applySensorRate(SensorManager.SENSOR_DELAY_GAME)
+                    animateFadeTo(1f)
+                }
+                updateNotification()
+                MotionTileService.requestSync(this)
+                return START_STICKY
+            }
+            null -> {
+                // Restart otomatis dari sistem (START_STICKY) setelah kill background
+                val enabled = prefs.getBoolean(KEY_SERVICE_ENABLED, false)
+                if (!enabled) {
+                    stopForegroundCompat()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                manualPaused = prefs.getBoolean(KEY_PAUSED, false)
+                isPaused = manualPaused
+                loadTuningPreferences()
+                applySensorRate(if (manualPaused || softPaused) SensorManager.SENSOR_DELAY_NORMAL else SensorManager.SENSOR_DELAY_GAME)
+                overlayView.setFadeAlpha(if (manualPaused || softPaused) 0f else 1f)
+                updateNotification()
+                return START_STICKY
+            }
+            else -> {
+                // Start normal dari MainActivity / Quick Settings Tile
+                manualPaused = false
+                softPaused = false
+                isPaused = false
+                lastMotionMs = SystemClock.elapsedRealtime()
+                prefs.edit()
+                    .putBoolean(KEY_SERVICE_ENABLED, true)
+                    .putBoolean(KEY_PAUSED, false)
+                    .apply()
+                loadTuningPreferences()
+                applySensorRate(SensorManager.SENSOR_DELAY_GAME)
+                animateFadeTo(1f)
+                updateNotification()
+                MotionTileService.requestSync(this)
+                return START_STICKY
+            }
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Biarkan overlay tetap hidup meski aplikasi disapu dari Recents
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -131,6 +280,107 @@ class MotionOverlayService : Service(), SensorEventListener {
             isSettled = false
             overlayView.requestApplyInsets()
             overlayView.invalidate()
+        }
+    }
+
+    private fun loadTuningPreferences() {
+        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+        smartPauseEnabled = prefs.getBoolean(KEY_SMART_PAUSE, true)
+        when (prefs.getString(KEY_PRESET, PRESET_BALANCED)) {
+            PRESET_SMOOTH -> {
+                deadzoneX = 0.24f
+                deadzoneY = 0.44f
+                gainX = 1.9f
+                gainY = 0.78f
+                dampingX = 5.0f
+                dampingY = 4.2f
+                maxVelX = 1.7f
+                maxVelY = 1.25f
+            }
+            PRESET_RESPONSIVE -> {
+                deadzoneX = 0.13f
+                deadzoneY = 0.28f
+                gainX = 3.3f
+                gainY = 1.32f
+                dampingX = 3.2f
+                dampingY = 2.6f
+                maxVelX = 2.7f
+                maxVelY = 2.0f
+            }
+            else -> {
+                // Seimbang & Kustom
+                deadzoneX = 0.18f
+                deadzoneY = 0.36f
+                gainX = 2.6f
+                gainY = 1.05f
+                dampingX = 4.0f
+                dampingY = 3.2f
+                maxVelX = 2.2f
+                maxVelY = 1.6f
+            }
+        }
+    }
+
+    private fun applySensorRate(delay: Int) {
+        val sensor = accelSensor ?: return
+        if (currentSensorDelay == delay) return
+        sensorManager.unregisterListener(this)
+        sensorManager.registerListener(this, sensor, delay)
+        currentSensorDelay = delay
+        lastTimestampMs = 0L
+    }
+
+    private fun checkSmartPause() {
+        if (!smartPauseEnabled || manualPaused) return
+        val idleMs = SystemClock.elapsedRealtime() - lastMotionMs
+        if (idleMs >= AUTO_STOP_MS) {
+            stoppedExplicitly = true
+            getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_SERVICE_ENABLED, false)
+                .putBoolean(KEY_PAUSED, false)
+                .apply()
+            postAutoStopNotification()
+            stopForegroundCompat()
+            stopSelf()
+        } else if (idleMs >= SOFT_PAUSE_MS && !softPaused) {
+            enterSoftPause()
+        }
+    }
+
+    private fun enterSoftPause() {
+        softPaused = true
+        velX = 0f
+        velY = 0f
+        motionEnergy = 0f
+        applySensorRate(SensorManager.SENSOR_DELAY_NORMAL)
+        animateFadeTo(0f)
+        updateNotification()
+    }
+
+    private fun exitSoftPause() {
+        softPaused = false
+        lastMotionMs = SystemClock.elapsedRealtime()
+        isSettled = false
+        applySensorRate(SensorManager.SENSOR_DELAY_GAME)
+        animateFadeTo(1f)
+        updateNotification()
+    }
+
+    private fun animateFadeTo(target: Float) {
+        if (!::overlayView.isInitialized) return
+        fadeAnimator?.cancel()
+        val start = overlayView.getFadeAlpha()
+        if (abs(start - target) < 0.01f) {
+            overlayView.setFadeAlpha(target)
+            return
+        }
+        fadeAnimator = ValueAnimator.ofFloat(start, target).apply {
+            duration = if (target > start) 260L else 380L
+            addUpdateListener { anim ->
+                overlayView.setFadeAlpha(anim.animatedValue as Float)
+            }
+            start()
         }
     }
 
@@ -143,30 +393,74 @@ class MotionOverlayService : Service(), SensorEventListener {
         }
     }
 
-    private fun startAsForeground() {
-        val channelId = "tenangjalan_channel"
+    private fun ensureNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
-            channelId,
-            "TenangJalan Overlay",
+            NOTIF_CHANNEL_ID,
+            "TenangdiJalan Overlay",
             NotificationManager.IMPORTANCE_LOW
         )
-        val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(channel)
+    }
 
-        val notification = Notification.Builder(this, channelId)
-            .setContentTitle("TenangdiJalan aktif")
-            .setContentText("Motion cues adaptif berjalan di layar")
+    private fun buildForegroundNotification(): Notification {
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val pauseIntent = Intent(this, MotionOverlayService::class.java).apply {
+            action = ACTION_TOGGLE_PAUSE
+        }
+        val stopIntent = Intent(this, MotionOverlayService::class.java).apply {
+            action = ACTION_STOP_SERVICE
+        }
+        val pausePi = PendingIntent.getService(this, REQ_PAUSE, pauseIntent, flags)
+        val stopPi = PendingIntent.getService(this, REQ_STOP, stopIntent, flags)
+
+        val statusText = when {
+            manualPaused -> "Dijeda sementara — tap Lanjutkan untuk aktif"
+            softPaused -> "Mode hemat daya (tidak ada gerak)"
+            else -> "Motion cues adaptif berjalan di layar"
+        }
+        val pauseLabel = if (manualPaused) "Lanjutkan" else "Jeda"
+        val noIcon: Icon? = null
+
+        return Notification.Builder(this, NOTIF_CHANNEL_ID)
+            .setContentTitle(if (manualPaused) "TenangdiJalan dijeda" else "TenangdiJalan aktif")
+            .setContentText(statusText)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(noIcon, pauseLabel, pausePi).build())
+            .addAction(Notification.Action.Builder(noIcon, "Matikan", stopPi).build())
             .build()
+    }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(1, notification)
+    private fun updateNotification() {
+        try {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIF_ID, buildForegroundNotification())
+        } catch (_: SecurityException) {
         }
     }
 
+    private fun postAutoStopNotification() {
+        try {
+            val manager = getSystemService(NotificationManager::class.java)
+            val notif = Notification.Builder(this, NOTIF_CHANNEL_ID)
+                .setContentTitle("TenangdiJalan dijeda otomatis")
+                .setContentText("Tidak ada pergerakan terdeteksi selama 15 menit.")
+                .setSmallIcon(android.R.drawable.ic_menu_compass)
+                .setAutoCancel(true)
+                .build()
+            manager.notify(AUTO_STOP_NOTIF_ID, notif)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    private fun stopForegroundCompat() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
     override fun onSensorChanged(event: SensorEvent) {
+        if (manualPaused) return
+
         val now = SystemClock.uptimeMillis()
         val dt = if (lastTimestampMs == 0L) {
             0.016f
@@ -218,52 +512,73 @@ class MotionOverlayService : Service(), SensorEventListener {
             ay < -deadzoneY -> ay + deadzoneY
             else -> 0f
         }
+
+        val effMag = sqrt(effAx * effAx * 1.4f + effAy * effAy)
+        if (effMag > WAKE_EFF_THRESHOLD) {
+            lastMotionMs = SystemClock.elapsedRealtime()
+            if (softPaused) {
+                exitSoftPause()
+            }
+        } else if (softPaused) {
+            return
+        }
+
         val sensScale = overlayView.getSensitivityScale()
 
-        // Horizontal: lebih peka + kembali pelan ke posisi awal saat diam
+        // Horizontal: aliran kontinu tak terbatas (wrap01) agar titik hilang selalu diganti dari sisi belakang
         if (effAx != 0f) {
             quietXTime = 0f
-            val sameDir = (effAx < 0f && offsetX > 0f) || (effAx > 0f && offsetX < 0f)
-            val roomFactor = if (sameDir) (1f - (abs(offsetX) / 1.15f)).coerceIn(0.15f, 1f) else 1f
-            velX += (-effAx) * 5.0f * roomFactor * dt * sensScale
+            velX += (-effAx) * gainX * dt * sensScale
             isSettled = false
         } else {
             quietXTime += dt
         }
-        velX = (velX * exp(-4.0f * dt)).coerceIn(-2.6f, 2.6f)
-        offsetX = (offsetX + velX * dt).coerceIn(-1.0f, 1.0f)
+        velX = (velX * exp(-dampingX * dt)).coerceIn(-maxVelX, maxVelX)
+        flowX = wrap01(flowX + velX * dt)
 
-        if (effAx == 0f && quietXTime > 0.16f && abs(offsetX) > 0f) {
-            offsetX *= exp(-1.25f * dt)
-            if (abs(offsetX) < 0.004f) offsetX = 0f
+        // Saat diam sejenak, geser super halus ke fase simetris terdekat supaya formasi kiri/kanan rapi
+        val restStep = overlayView.getHorizontalRestStep()
+        if (effAx == 0f && quietXTime > 0.45f) {
+            val targetX = (flowX * restStep).roundToInt() / restStep
+            val diff = targetX - flowX
+            if (abs(diff) > 0.002f) {
+                flowX = wrap01(flowX + diff * (1f - exp(-2.4f * dt)))
+                isSettled = false
+            } else {
+                flowX = wrap01(targetX)
+            }
         }
 
-        // Vertikal: aliran kontinu sedikit ditenangkan biar seimbang sama horizontal
+        // Vertikal: aliran kontinu
         if (effAy != 0f) {
-            velY += effAy * 0.95f * dt * sensScale
+            velY += effAy * gainY * dt * sensScale
             isSettled = false
         }
-        velY = (velY * exp(-3.4f * dt)).coerceIn(-1.5f, 1.5f)
+        velY = (velY * exp(-dampingY * dt)).coerceIn(-maxVelY, maxVelY)
         flowY = wrap01(flowY + velY * dt)
 
-        val effMag = sqrt(effAx * effAx * 1.4f + effAy * effAy)
-        val targetEnergy = (effMag / 2.6f).coerceIn(0f, 1f)
-        val energySpeed = if (targetEnergy > motionEnergy) 10f else 3.0f
+        // Energy lebih responsif (cepat naik & cepat mengecil kembali)
+        val targetEnergy = (effMag / 2.2f).coerceIn(0f, 1f)
+        val energySpeed = if (targetEnergy > motionEnergy) 14f else 7.5f
         motionEnergy += (dt * energySpeed).coerceAtMost(1f) * (targetEnergy - motionEnergy)
 
-        if (abs(velX) < 0.003f && abs(velY) < 0.002f && abs(offsetX) < 0.004f && motionEnergy < 0.005f) {
+        val restDiff = abs(((flowX * restStep).roundToInt() / restStep) - flowX)
+        if (effAx == 0f && effAy == 0f &&
+            abs(velX) < 0.004f && abs(velY) < 0.003f &&
+            restDiff < 0.004f && motionEnergy < 0.006f
+        ) {
             velX = 0f
             velY = 0f
-            offsetX = 0f
+            flowX = wrap01((flowX * restStep).roundToInt() / restStep)
             motionEnergy = 0f
             if (!isSettled) {
                 isSettled = true
-                overlayView.updateMotion(0f, flowY, 0f)
+                overlayView.updateMotion(flowX, flowY, 0f)
             }
             return
         }
 
-        overlayView.updateMotion(offsetX, flowY, motionEnergy)
+        overlayView.updateMotion(flowX, flowY, motionEnergy)
     }
 
     private fun wrap01(value: Float): Float {
@@ -275,7 +590,17 @@ class MotionOverlayService : Service(), SensorEventListener {
 
     override fun onDestroy() {
         super.onDestroy()
+        fadeAnimator?.cancel()
+        mainHandler.removeCallbacks(smartPauseRunnable)
         MainActivity.isRunning = false
+        isPaused = false
+        if (stoppedExplicitly) {
+            getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_SERVICE_ENABLED, false)
+                .putBoolean(KEY_PAUSED, false)
+                .apply()
+        }
         MotionTileService.requestSync(this)
         sensorManager.unregisterListener(this)
         if (receiverRegistered) {
@@ -303,21 +628,22 @@ class MotionOverlayService : Service(), SensorEventListener {
         private var isLandscape = false
         private var sideCols = 2
         private var sideRowsPerCol = 3
-        private var topBottomPairs = 1
+        private var wingDots = 2
         private var usableW = 0f
         private var usableH = 0f
         private var sideBandW = 0f
         private var topBandH = 0f
         private var sidePadY = 0f
         private var sideSpanY = 0f
-        private var wingLeftStart = 0.22f
-        private var wingLeftEnd = 0.42f
-        private var wingRightStart = 0.58f
-        private var wingRightEnd = 0.78f
+        private var wingLeftStart = 0.18f
+        private var wingLeftEnd = 0.43f
+        private var wingRightStart = 0.57f
+        private var wingRightEnd = 0.82f
 
-        private var shiftX = 0f
+        private var flowX = 0f
         private var flowY = 0f
         private var energy = 0f
+        private var fadeAlpha = 1f
 
         private var dotColor = Color.WHITE
         private var isDarkDot = false
@@ -388,27 +714,27 @@ class MotionOverlayService : Service(), SensorEventListener {
                     sideCols = 2
                     sideRowsPerCol = (usableHDp / 200f).roundToInt().coerceIn(2, 4)
                 }
-                topBottomPairs = (usableWDp / 520f).roundToInt().coerceIn(1, 2)
+                wingDots = if (usableWDp >= 850f) 4 else 2
                 sideBandW = minOf(usableW * 0.17f, dp(122f))
                 topBandH = minOf(usableH * 0.15f, dp(58f))
                 sidePadY = usableH * 0.16f
                 sideSpanY = usableH * 0.68f
-                wingLeftStart = 0.16f
-                wingLeftEnd = 0.30f
-                wingRightStart = 0.70f
-                wingRightEnd = 0.84f
+                wingLeftStart = 0.14f
+                wingLeftEnd = 0.31f
+                wingRightStart = 0.69f
+                wingRightEnd = 0.86f
             } else {
                 sideCols = 2
                 sideRowsPerCol = (usableHDp / 245f).roundToInt().coerceIn(2, 5)
-                topBottomPairs = (usableWDp / 380f).roundToInt().coerceIn(1, 2)
+                wingDots = 2
                 sideBandW = minOf(usableW * 0.24f, dp(136f))
                 topBandH = minOf(usableH * 0.11f, dp(88f))
                 sidePadY = usableH * 0.12f
                 sideSpanY = usableH * 0.76f
-                wingLeftStart = 0.22f
-                wingLeftEnd = 0.42f
-                wingRightStart = 0.58f
-                wingRightEnd = 0.78f
+                wingLeftStart = 0.18f
+                wingLeftEnd = 0.43f
+                wingRightStart = 0.57f
+                wingRightEnd = 0.82f
             }
         }
 
@@ -419,22 +745,28 @@ class MotionOverlayService : Service(), SensorEventListener {
             return if (m < 0f) m + 1f else m
         }
 
-        private fun smoothBand(t: Float, enterEnd: Float, exitStart: Float): Float {
+        /**
+         * Kurva shrink & grow yang lebih responsif dibanding smoothstep lama.
+         */
+        private fun fastBand(t: Float, enterEnd: Float, exitStart: Float, power: Float = 2.2f): Float {
             return when {
                 t <= 0f || t >= 1f -> 0f
-                t < enterEnd -> {
-                    val x = t / enterEnd
-                    x * x * (3f - 2f * x)
-                }
-                t > exitStart -> {
-                    val x = (1f - t) / (1f - exitStart)
-                    x * x * (3f - 2f * x)
-                }
+                t < enterEnd -> (t / enterEnd).coerceIn(0f, 1f).pow(power)
+                t > exitStart -> ((1f - t) / (1f - exitStart)).coerceIn(0f, 1f).pow(power)
                 else -> 1f
             }
         }
 
         fun getSensitivityScale(): Float = sensitivityScale
+
+        fun getHorizontalRestStep(): Float = if (sideCols == 1) 1f else 2f
+
+        fun getFadeAlpha(): Float = fadeAlpha
+
+        fun setFadeAlpha(alpha: Float) {
+            fadeAlpha = alpha.coerceIn(0f, 1f)
+            invalidate()
+        }
 
         fun reloadPreferences() {
             val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
@@ -442,13 +774,13 @@ class MotionOverlayService : Service(), SensorEventListener {
             dotColor = prefs.getInt(MainActivity.KEY_COLOR, Color.WHITE)
             sizeScale = prefs.getInt(KEY_SIZE, legacy).coerceIn(40, 180) / 100f
             sensitivityScale = prefs.getInt(KEY_SENSITIVITY, legacy).coerceIn(40, 180) / 100f
-            opacityPercent = prefs.getInt(KEY_OPACITY, 90).coerceIn(50, 100)
+            opacityPercent = prefs.getInt(KEY_OPACITY, 90).coerceIn(35, 100)
             isDarkDot = Color.luminance(dotColor) < 0.35f
             invalidate()
         }
 
-        fun updateMotion(sx: Float, fy: Float, motionEnergy: Float) {
-            shiftX = sx
+        fun updateMotion(fx: Float, fy: Float, motionEnergy: Float) {
+            flowX = fx
             flowY = fy
             energy = motionEnergy
             invalidate()
@@ -470,7 +802,7 @@ class MotionOverlayService : Service(), SensorEventListener {
             outerPad: Float
         ) {
             if (edgeScale <= 0.02f) return
-            val radius = dp((baseDp + energy * 2.8f) * sizeScale * edgeScale)
+            val radius = dp((baseDp + energy * 3.0f) * sizeScale * edgeScale)
             if (radius < dp(0.4f)) return
 
             val dotAlpha = (userAlpha * edgeScale).roundToInt().coerceIn(0, 255)
@@ -487,9 +819,12 @@ class MotionOverlayService : Service(), SensorEventListener {
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (usableW <= 0f || usableH <= 0f) return
+            if (usableW <= 0f || usableH <= 0f || fadeAlpha <= 0.005f) return
 
-            val userAlpha = (opacityPercent / 100f * 255f).roundToInt().coerceIn(128, 255)
+            val baseAlpha = (opacityPercent / 100f * 255f).roundToInt().coerceIn(89, 255)
+            val userAlpha = (baseAlpha * fadeAlpha).roundToInt().coerceIn(0, 255)
+            if (userAlpha < 2) return
+
             val shadowRgb = if (isDarkDot) 255 else 0
             val r = Color.red(dotColor)
             val g = Color.green(dotColor)
@@ -498,74 +833,78 @@ class MotionOverlayService : Service(), SensorEventListener {
             val shadowShiftY = dp(0.6f) * sizeScale
             val innerPad = dp(1.0f) * sizeScale
             val outerPad = dp(2.3f) * sizeScale
-            val sideShift = shiftX * 0.56f
 
-            // Zona Kiri & Kanan
+            // Zona Kiri & Kanan (wrapping horizontal + vertikal kontinu)
             for (i in 0 until sideRowsPerCol) {
                 if (sideCols == 1) {
                     val v = wrap01((i + 0.5f) / sideRowsPerCol + flowY * 0.55f)
-                    val vFade = smoothBand(v, 0.08f, 0.92f)
+                    val vFade = fastBand(v, 0.08f, 0.92f, 2.0f)
                     val y = safeTop + sidePadY + v * sideSpanY
 
-                    val uL = 0.46f + sideShift
+                    val uL = wrap01(0.50f + flowX)
                     val xL = safeLeft + uL * sideBandW
-                    drawCueDot(canvas, xL, y, 3.3f, smoothBand(uL, 0.08f, 0.94f) * vFade,
+                    drawCueDot(canvas, xL, y, 3.3f, fastBand(uL, 0.20f, 0.80f, 2.2f) * vFade,
                         userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
 
-                    val uR = 0.46f - sideShift
+                    val uR = wrap01(0.50f - flowX)
                     val xR = (width - safeRight) - uR * sideBandW
-                    drawCueDot(canvas, xR, y, 3.3f, smoothBand(uR, 0.08f, 0.94f) * vFade,
+                    drawCueDot(canvas, xR, y, 3.3f, fastBand(uR, 0.20f, 0.80f, 2.2f) * vFade,
                         userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
                 } else {
                     val vOuter = wrap01((i + 0.25f) / sideRowsPerCol + flowY * 0.55f)
-                    val vOuterFade = smoothBand(vOuter, 0.08f, 0.92f)
+                    val vOuterFade = fastBand(vOuter, 0.08f, 0.92f, 2.0f)
                     val yOuter = safeTop + sidePadY + vOuter * sideSpanY
 
-                    val uLO = 0.28f + sideShift
+                    val uLO = wrap01(0.25f + flowX)
+                    val sizeLO = 3.35f - 0.55f * uLO
                     val xLO = safeLeft + uLO * sideBandW
-                    drawCueDot(canvas, xLO, yOuter, 3.4f, smoothBand(uLO, 0.08f, 0.94f) * vOuterFade,
+                    drawCueDot(canvas, xLO, yOuter, sizeLO, fastBand(uLO, 0.22f, 0.78f, 2.2f) * vOuterFade,
                         userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
 
-                    val uRO = 0.28f - sideShift
+                    val uRO = wrap01(0.25f - flowX)
+                    val sizeRO = 3.35f - 0.55f * uRO
                     val xRO = (width - safeRight) - uRO * sideBandW
-                    drawCueDot(canvas, xRO, yOuter, 3.4f, smoothBand(uRO, 0.08f, 0.94f) * vOuterFade,
+                    drawCueDot(canvas, xRO, yOuter, sizeRO, fastBand(uRO, 0.22f, 0.78f, 2.2f) * vOuterFade,
                         userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
 
                     val vInner = wrap01((i + 0.75f) / sideRowsPerCol + flowY * 0.55f)
-                    val vInnerFade = smoothBand(vInner, 0.08f, 0.92f)
+                    val vInnerFade = fastBand(vInner, 0.08f, 0.92f, 2.0f)
                     val yInner = safeTop + sidePadY + vInner * sideSpanY
 
-                    val uLI = 0.64f + sideShift
+                    val uLI = wrap01(0.75f + flowX)
+                    val sizeLI = 3.35f - 0.55f * uLI
                     val xLI = safeLeft + uLI * sideBandW
-                    drawCueDot(canvas, xLI, yInner, 2.6f, smoothBand(uLI, 0.08f, 0.94f) * vInnerFade,
+                    drawCueDot(canvas, xLI, yInner, sizeLI, fastBand(uLI, 0.22f, 0.78f, 2.2f) * vInnerFade,
                         userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
 
-                    val uRI = 0.64f - sideShift
+                    val uRI = wrap01(0.75f - flowX)
+                    val sizeRI = 3.35f - 0.55f * uRI
                     val xRI = (width - safeRight) - uRI * sideBandW
-                    drawCueDot(canvas, xRI, yInner, 2.6f, smoothBand(uRI, 0.08f, 0.94f) * vInnerFade,
+                    drawCueDot(canvas, xRI, yInner, sizeRI, fastBand(uRI, 0.22f, 0.78f, 2.2f) * vInnerFade,
                         userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
                 }
             }
 
-            // Zona Atas & Bawah (sayap kiri & kanan)
+            // Zona Atas & Bawah (sayap kiri & kanan dengan wrapping horizontal kontinu)
             val leftWingSpan = (wingLeftEnd - wingLeftStart) * usableW
             val rightWingSpan = (wingRightEnd - wingRightStart) * usableW
+            val wingEdgeZone = if (wingDots >= 4) 0.10f else 0.20f
 
-            for (p in 0 until topBottomPairs) {
-                val baseLocal = (p + 0.5f) / topBottomPairs
-                val localU = baseLocal + shiftX * 0.52f
-                val uFade = smoothBand(localU, 0.06f, 0.94f)
+            val vT = wrap01(0.34f + flowY)
+            val vTFade = fastBand(vT, 0.16f, 0.66f, 2.2f)
+            val yT = safeTop + vT * topBandH
+
+            val vB = wrap01(0.34f - flowY)
+            val vBFade = fastBand(vB, 0.16f, 0.66f, 2.2f)
+            val yB = (height - safeBottom) - vB * topBandH
+
+            for (p in 0 until wingDots) {
+                val baseLocal = (p + 0.5f) / wingDots
+                val localU = wrap01(baseLocal + flowX)
+                val uFade = fastBand(localU, wingEdgeZone, 1f - wingEdgeZone, 2.2f)
 
                 val xLeft = safeLeft + wingLeftStart * usableW + localU * leftWingSpan
                 val xRight = safeLeft + wingRightStart * usableW + localU * rightWingSpan
-
-                val vT = wrap01(0.34f + flowY)
-                val vTFade = smoothBand(vT, 0.16f, 0.68f)
-                val yT = safeTop + vT * topBandH
-
-                val vB = wrap01(0.34f - flowY)
-                val vBFade = smoothBand(vB, 0.16f, 0.68f)
-                val yB = (height - safeBottom) - vB * topBandH
 
                 drawCueDot(canvas, xLeft, yT, 2.8f, vTFade * uFade,
                     userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad)
