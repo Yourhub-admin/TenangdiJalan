@@ -19,6 +19,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.Region
 import android.graphics.drawable.Icon
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -40,9 +41,10 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
-import kotlin.math.pow
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -55,6 +57,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         const val KEY_SENSITIVITY = "dot_sensitivity"
         const val KEY_PRESET = "motion_preset"
         const val KEY_PATTERN = "dot_pattern"
+        const val KEY_AREA_MODE = "dot_area_mode"
         const val KEY_DENSITY = "dot_density"
         const val KEY_SIDE_COUNT = "side_dot_count"
         const val KEY_SHAPE = "dot_shape"
@@ -70,6 +73,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         const val PATTERN_REGULAR = "regular"
         const val PATTERN_DYNAMIC = "dynamic"
+
+        const val AREA_SIDES = "pinggir"
+        const val AREA_NO_TOP = "tanpa_atas"
+        const val AREA_FULL = "full"
 
         const val DENSITY_LOW = "sedikit"
         const val DENSITY_NORMAL = "normal"
@@ -94,50 +101,63 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private const val REQ_PAUSE = 101
         private const val REQ_STOP = 102
 
-        private const val SOFT_PAUSE_MS = 3L * 60L * 1000L   // 3 menit diam -> hemat daya
-        private const val AUTO_STOP_MS = 15L * 60L * 1000L   // 15 menit diam -> berhenti otomatis (jika auto-start OFF)
+        private const val SOFT_PAUSE_MS = 3L * 60L * 1000L
+        private const val AUTO_STOP_MS = 15L * 60L * 1000L
         private const val SMART_CHECK_MS = 10_000L
         private const val WAKE_EFF_THRESHOLD = 0.06f
         private const val AUTO_START_SPEED_KMH = 10f
+
+        const val MIN_DOT_SIZE = 40
+        const val MAX_DOT_SIZE = 500
 
         @Volatile
         var isPaused: Boolean = false
     }
 
     private lateinit var windowManager: WindowManager
-    private lateinit var overlayView: PatternDotsView
+    private lateinit var overlayView: InfiniteSheetDotsView
     private lateinit var sensorManager: SensorManager
     private var locationManager: LocationManager? = null
     private var isGpsMonitoring = false
 
     private var accelSensor: Sensor? = null
+    private var gravitySensor: Sensor? = null
+    private var gyroSensor: Sensor? = null
     private var usingFallbackAccel = false
     private var currentSensorDelay = -1
 
+    // Vektor gravitasi (untuk ekstraksi fallback & proyeksi yaw gyroscope 3D)
     private var gravX = 0f
     private var gravY = 0f
+    private var gravZ = 0f
+    private var hasGravity = false
 
-    private var velX = 0f
-    private var velY = 0f
-    private var sideScrollX = 0f
-    private var sideIndexShift = 0
-    private var topScrollX = 0f
-    private var flowY = 0f
+    // Sinyal gyroscope yaw terhadap gravitasi (rad/s: + = belok kiri, - = belok kanan)
+    private var latestYaw = 0f
+    private var smoothedYaw = 0f
+    private var lastGyroMs = 0L
+
+    // State gerak satu lembaran kontinu (satuan piksel)
+    private var velXPx = 0f
+    private var velYPx = 0f
+    private var worldOffsetX = 0f
+    private var worldOffsetY = 0f
     private var shapeAngle = 0f
     private var dynamicPhase = 0f
     private var quietXTime = 0f
     private var quietYTime = 0f
     private var motionEnergy = 0f
 
-    // Parameter fisika dinamis sesuai preset
-    private var deadzoneX = 0.18f
-    private var deadzoneY = 0.36f
-    private var gainX = 2.6f
-    private var gainY = 1.05f
-    private var dampingX = 4.0f
+    // Parameter fisika dinamis sesuai preset (dalam satuan dp/s & dp/s^2)
+    private var deadzoneX = 0.16f
+    private var deadzoneY = 0.34f
+    private var deadzoneYaw = 0.06f
+    private var gainXDp = 260f
+    private var gainYDp = 160f
+    private var yawGainDp = 880f
+    private var dampingX = 3.2f
     private var dampingY = 3.2f
-    private var maxVelX = 2.2f
-    private var maxVelY = 1.6f
+    private var maxSpeedDp = 580f
     private var smartPauseEnabled = true
     private var autoStartEnabled = false
 
@@ -167,12 +187,13 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 val prevLayout = overlayView.getLayoutSignature()
                 overlayView.reloadPreferences()
                 if (prevLayout != overlayView.getLayoutSignature()) {
-                    sideScrollX = 0f
-                    sideIndexShift = 0
-                    topScrollX = 0f
-                    flowY = 0f
+                    worldOffsetX = 0f
+                    worldOffsetY = 0f
                     quietXTime = 0f
                     quietYTime = 0f
+                } else {
+                    worldOffsetX = wrapMod(worldOffsetX, overlayView.getTileW())
+                    worldOffsetY = wrapMod(worldOffsetY, overlayView.getTileH())
                 }
                 isSettled = false
                 if (!manualPaused && softPaused) {
@@ -180,10 +201,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 } else {
                     lastMotionMs = SystemClock.elapsedRealtime()
                     overlayView.updateMotion(
-                        sideScrollX,
-                        sideIndexShift,
-                        topScrollX,
-                        flowY,
+                        worldOffsetX,
+                        worldOffsetY,
                         motionEnergy,
                         shapeAngle,
                         dynamicPhase
@@ -213,7 +232,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        overlayView = PatternDotsView(this)
+        overlayView = InfiniteSheetDotsView(this)
         loadTuningPreferences()
 
         val params = WindowManager.LayoutParams(
@@ -250,9 +269,13 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
             usingFallbackAccel = true
         }
+        gravitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
+        gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
         lastMotionMs = SystemClock.elapsedRealtime()
-        applySensorRate(if (manualPaused) SensorManager.SENSOR_DELAY_NORMAL else SensorManager.SENSOR_DELAY_GAME)
+        applySensorRate(
+            if (manualPaused) SensorManager.SENSOR_DELAY_NORMAL else SensorManager.SENSOR_DELAY_GAME
+        )
         updateAutoStartMonitor()
         mainHandler.postDelayed(smartPauseRunnable, SMART_CHECK_MS)
 
@@ -278,9 +301,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 isPaused = manualPaused
                 prefs.edit().putBoolean(KEY_PAUSED, manualPaused).apply()
                 if (manualPaused) {
-                    velX = 0f
-                    velY = 0f
-                    motionEnergy = 0f
+                    resetVelocity()
                     applySensorRate(SensorManager.SENSOR_DELAY_NORMAL)
                     animateFadeTo(0f)
                 } else {
@@ -306,7 +327,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 manualPaused = prefs.getBoolean(KEY_PAUSED, false)
                 isPaused = manualPaused
                 loadTuningPreferences()
-                applySensorRate(if (manualPaused || softPaused) SensorManager.SENSOR_DELAY_NORMAL else SensorManager.SENSOR_DELAY_GAME)
+                applySensorRate(
+                    if (manualPaused || softPaused) SensorManager.SENSOR_DELAY_NORMAL else SensorManager.SENSOR_DELAY_GAME
+                )
                 overlayView.setFadeAlpha(if (manualPaused || softPaused) 0f else 1f)
                 updateAutoStartMonitor()
                 updateNotification()
@@ -345,40 +368,51 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
     }
 
+    private fun resetVelocity() {
+        velXPx = 0f
+        velYPx = 0f
+        latestYaw = 0f
+        smoothedYaw = 0f
+        motionEnergy = 0f
+    }
+
     private fun loadTuningPreferences() {
         val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
         smartPauseEnabled = prefs.getBoolean(KEY_SMART_PAUSE, true)
         autoStartEnabled = prefs.getBoolean(KEY_AUTO_START, false)
         when (prefs.getString(KEY_PRESET, PRESET_BALANCED)) {
             PRESET_SMOOTH -> {
-                deadzoneX = 0.24f
-                deadzoneY = 0.44f
-                gainX = 1.9f
-                gainY = 0.78f
-                dampingX = 5.0f
-                dampingY = 4.2f
-                maxVelX = 1.7f
-                maxVelY = 1.25f
+                deadzoneX = 0.22f
+                deadzoneY = 0.42f
+                deadzoneYaw = 0.08f
+                gainXDp = 185f
+                gainYDp = 115f
+                yawGainDp = 640f
+                dampingX = 4.0f
+                dampingY = 4.0f
+                maxSpeedDp = 420f
             }
             PRESET_RESPONSIVE -> {
-                deadzoneX = 0.13f
-                deadzoneY = 0.28f
-                gainX = 3.3f
-                gainY = 1.32f
-                dampingX = 3.2f
+                deadzoneX = 0.12f
+                deadzoneY = 0.26f
+                deadzoneYaw = 0.05f
+                gainXDp = 350f
+                gainYDp = 215f
+                yawGainDp = 1120f
+                dampingX = 2.6f
                 dampingY = 2.6f
-                maxVelX = 2.7f
-                maxVelY = 2.0f
+                maxSpeedDp = 720f
             }
             else -> {
-                deadzoneX = 0.18f
-                deadzoneY = 0.36f
-                gainX = 2.6f
-                gainY = 1.05f
-                dampingX = 4.0f
+                deadzoneX = 0.16f
+                deadzoneY = 0.34f
+                deadzoneYaw = 0.06f
+                gainXDp = 260f
+                gainYDp = 160f
+                yawGainDp = 880f
+                dampingX = 3.2f
                 dampingY = 3.2f
-                maxVelX = 2.2f
-                maxVelY = 1.6f
+                maxSpeedDp = 580f
             }
         }
     }
@@ -437,6 +471,21 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         if (currentSensorDelay == delay) return
         sensorManager.unregisterListener(this)
         sensorManager.registerListener(this, sensor, delay)
+
+        // Gyro + gravity hanya aktif saat mode jalan supaya baterai tetap irit saat pause/standby
+        if (delay == SensorManager.SENSOR_DELAY_GAME) {
+            val grav = gravitySensor
+            val gyro = gyroSensor
+            if (grav != null) {
+                sensorManager.registerListener(this, grav, delay)
+            }
+            if (gyro != null && (grav != null || usingFallbackAccel)) {
+                sensorManager.registerListener(this, gyro, delay)
+            }
+        } else {
+            latestYaw = 0f
+            smoothedYaw = 0f
+        }
         currentSensorDelay = delay
         lastTimestampMs = 0L
     }
@@ -461,9 +510,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private fun enterSoftPause() {
         softPaused = true
-        velX = 0f
-        velY = 0f
-        motionEnergy = 0f
+        resetVelocity()
         applySensorRate(SensorManager.SENSOR_DELAY_NORMAL)
         updateAutoStartMonitor()
         animateFadeTo(0f)
@@ -576,6 +623,30 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     override fun onSensorChanged(event: SensorEvent) {
         if (manualPaused) return
 
+        // Update referensi gravitasi untuk proyeksi belokan gyroscope 3D
+        if (event.sensor.type == Sensor.TYPE_GRAVITY) {
+            gravX = event.values[0]
+            gravY = event.values[1]
+            gravZ = event.values[2]
+            hasGravity = true
+            return
+        }
+
+        // Update laju belok (yaw rate) terhadap sumbu gravitasi: + = belok kiri, - = belok kanan
+        if (event.sensor.type == Sensor.TYPE_GYROSCOPE) {
+            if (!hasGravity) return
+            val gLen = sqrt(gravX * gravX + gravY * gravY + gravZ * gravZ)
+            if (gLen > 4f) {
+                latestYaw =
+                    (event.values[0] * gravX + event.values[1] * gravY + event.values[2] * gravZ) / gLen
+                lastGyroMs = SystemClock.uptimeMillis()
+            }
+            return
+        }
+
+        // Step fisika hanya dijalankan pada tick akselerometer utama
+        if (event.sensor.type != accelSensor?.type) return
+
         val now = SystemClock.uptimeMillis()
         val dt = if (lastTimestampMs == 0L) {
             0.016f
@@ -587,8 +658,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val rawAx: Float
         val rawAy: Float
         if (usingFallbackAccel) {
-            gravX = 0.8f * gravX + 0.2f * event.values[0]
-            gravY = 0.8f * gravY + 0.2f * event.values[1]
+            gravX = 0.90f * gravX + 0.10f * event.values[0]
+            gravY = 0.90f * gravY + 0.10f * event.values[1]
+            gravZ = 0.90f * gravZ + 0.10f * event.values[2]
+            hasGravity = true
             rawAx = event.values[0] - gravX
             rawAy = event.values[1] - gravY
         } else {
@@ -617,6 +690,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             }
         }
 
+        // Haluskan yaw agar kedutan tangan singkat teredam tapi belokan panjang tetap solid
+        val targetYaw = if (!softPaused && (now - lastGyroMs) < 300L) latestYaw else 0f
+        smoothedYaw += (1f - exp(-4.5f * dt)) * (targetYaw - smoothedYaw)
+
         val effAx = when {
             ax > deadzoneX -> ax - deadzoneX
             ax < -deadzoneX -> ax + deadzoneX
@@ -627,9 +704,14 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             ay < -deadzoneY -> ay + deadzoneY
             else -> 0f
         }
+        val effYaw = when {
+            smoothedYaw > deadzoneYaw -> smoothedYaw - deadzoneYaw
+            smoothedYaw < -deadzoneYaw -> smoothedYaw + deadzoneYaw
+            else -> 0f
+        }
 
-        val effMag = sqrt(effAx * effAx * 1.4f + effAy * effAy)
-        if (effMag > WAKE_EFF_THRESHOLD) {
+        val effMag = sqrt(effAx * effAx * 1.4f + effAy * effAy + effYaw * effYaw * 16f)
+        if (effMag > WAKE_EFF_THRESHOLD || abs(effYaw) > 0.03f) {
             lastMotionMs = SystemClock.elapsedRealtime()
             if (softPaused) {
                 exitSoftPause()
@@ -638,125 +720,106 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             return
         }
 
+        val density = resources.displayMetrics.density
         val sensScale = overlayView.getSensitivityScale()
-        val sideStep = overlayView.getSideStep()
-        val horizScale = overlayView.getHorizontalScale()
+        val maxVelPx = maxSpeedDp * density * sensScale.coerceIn(0.6f, 1.8f)
 
-        // Horizontal: aliran kontinu tak terbatas (infinite conveyor belt)
-        var dxSide = 0f
-        if (effAx != 0f) {
+        val colSpacingX = overlayView.getColSpacingX()
+        val rowSpacingY = overlayView.getRowSpacingY()
+        val tileW = overlayView.getTileW()
+        val tileH = overlayView.getTileH()
+
+        // --- Horizontal: gabungan gaya lateral (effAx) + belokan berkelanjutan (effYaw) ---
+        var dxPx = 0f
+        if (effAx != 0f || effYaw != 0f) {
             quietXTime = 0f
-            velX += (-effAx) * gainX * dt * sensScale
+            velXPx += ((-effAx) * gainXDp + effYaw * yawGainDp) * density * dt * sensScale
             isSettled = false
         } else {
             quietXTime += dt
         }
-        velX = (velX * exp(-(dampingX * 0.62f) * dt)).coerceIn(-maxVelX * 1.35f, maxVelX * 1.35f)
-        dxSide += velX * dt
+        velXPx = (velXPx * exp(-dampingX * dt)).coerceIn(-maxVelPx, maxVelPx)
+        dxPx += velXPx * dt
 
-        if (effAx == 0f && quietXTime > 1.2f) {
-            val restDiff = if (sideScrollX < sideStep * 0.5f) -sideScrollX else sideStep - sideScrollX
-            if (abs(restDiff) > 0.002f) {
-                dxSide += restDiff * (1f - exp(-1.8f * dt))
+        val modX = wrapMod(worldOffsetX, colSpacingX)
+        val restDiffX = if (modX <= colSpacingX * 0.5f) -modX else colSpacingX - modX
+        if (effAx == 0f && effYaw == 0f && quietXTime > 1.2f) {
+            if (abs(restDiffX) > 0.5f) {
+                dxPx += restDiffX * (1f - exp(-2.2f * dt))
                 isSettled = false
             } else {
-                dxSide += restDiff
+                dxPx += restDiffX
             }
         }
+        worldOffsetX = wrapMod(worldOffsetX + dxPx, tileW)
 
-        if (dxSide != 0f) {
-            var nextSide = sideScrollX + dxSide
-            while (nextSide >= sideStep) {
-                nextSide -= sideStep
-                sideIndexShift -= 1
-            }
-            while (nextSide < 0f) {
-                nextSide += sideStep
-                sideIndexShift += 1
-            }
-            sideScrollX = nextSide
-            topScrollX = wrap01(topScrollX + dxSide * horizScale)
-        }
-
-        // Vertikal: aliran kontinu + balik halus ke posisi seimbang saat diam
+        // --- Vertikal: pengereman / akselerasi ---
+        var dyPx = 0f
         if (effAy != 0f) {
             quietYTime = 0f
-            velY += effAy * gainY * dt * sensScale
+            velYPx += (effAy * gainYDp) * density * dt * sensScale
             isSettled = false
         } else {
             quietYTime += dt
         }
-        velY = (velY * exp(-dampingY * dt)).coerceIn(-maxVelY, maxVelY)
-        var nextFlowY = wrap01(flowY + velY * dt)
+        velYPx = (velYPx * exp(-dampingY * dt)).coerceIn(-maxVelPx * 0.85f, maxVelPx * 0.85f)
+        dyPx += velYPx * dt
 
+        val modY = wrapMod(worldOffsetY, rowSpacingY)
+        val restDiffY = if (modY <= rowSpacingY * 0.5f) -modY else rowSpacingY - modY
         if (effAy == 0f && quietYTime > 1.2f) {
-            val diffY = if (nextFlowY <= 0.5f) -nextFlowY else 1f - nextFlowY
-            if (abs(diffY) > 0.002f) {
-                nextFlowY = wrap01(nextFlowY + diffY * (1f - exp(-1.8f * dt)))
+            if (abs(restDiffY) > 0.5f) {
+                dyPx += restDiffY * (1f - exp(-2.2f * dt))
                 isSettled = false
             } else {
-                nextFlowY = 0f
+                dyPx += restDiffY
             }
         }
-        flowY = nextFlowY
+        worldOffsetY = wrapMod(worldOffsetY + dyPx, tileH)
 
-        // Rotasi halus bentuk saat bergerak
-        val velRot = velX * 65f + velY * 28f
+        // Rotasi halus bentuk sesuai kecepatan scroll lembar titik
+        val speedNormX = velXPx / (260f * density)
+        val speedNormY = velYPx / (260f * density)
+        val velRot = speedNormX * 85f + speedNormY * 36f
         if (abs(velRot) > 0.25f) {
             shapeAngle = (shapeAngle + velRot * dt) % 360f
             dynamicPhase += dt * (1.2f + motionEnergy * 2.2f)
         }
 
-        // Energy lebih responsif
-        val targetEnergy = (effMag / 2.2f).coerceIn(0f, 1f)
+        val targetEnergy = (effMag / 2.6f).coerceIn(0f, 1f)
         val energySpeed = if (targetEnergy > motionEnergy) 14f else 7.5f
         motionEnergy += (dt * energySpeed).coerceAtMost(1f) * (targetEnergy - motionEnergy)
 
-        val restDistX = if (sideScrollX < sideStep * 0.5f) sideScrollX else sideStep - sideScrollX
-        val restDistY = if (flowY <= 0.5f) flowY else 1f - flowY
-        if (effAx == 0f && effAy == 0f &&
-            abs(velX) < 0.004f && abs(velY) < 0.003f &&
-            restDistX < 0.004f && restDistY < 0.004f && motionEnergy < 0.006f
+        val finalModX = wrapMod(worldOffsetX, colSpacingX)
+        val finalRestX = if (finalModX <= colSpacingX * 0.5f) finalModX else colSpacingX - finalModX
+        val finalModY = wrapMod(worldOffsetY, rowSpacingY)
+        val finalRestY = if (finalModY <= rowSpacingY * 0.5f) finalModY else rowSpacingY - finalModY
+
+        if (effAx == 0f && effAy == 0f && effYaw == 0f &&
+            abs(velXPx) < 2f * density && abs(velYPx) < 2f * density &&
+            finalRestX < 0.75f && finalRestY < 0.75f && motionEnergy < 0.006f
         ) {
-            velX = 0f
-            velY = 0f
-            val snapDelta = if (sideScrollX < sideStep * 0.5f) -sideScrollX else sideStep - sideScrollX
-            topScrollX = wrap01(topScrollX + snapDelta * horizScale)
-            if (sideScrollX >= sideStep * 0.5f) {
-                sideIndexShift -= 1
-            }
-            sideScrollX = 0f
-            flowY = 0f
+            velXPx = 0f
+            velYPx = 0f
+            val snapX = if (finalModX <= colSpacingX * 0.5f) -finalModX else colSpacingX - finalModX
+            val snapY = if (finalModY <= rowSpacingY * 0.5f) -finalModY else rowSpacingY - finalModY
+            worldOffsetX = wrapMod(worldOffsetX + snapX, tileW)
+            worldOffsetY = wrapMod(worldOffsetY + snapY, tileH)
             motionEnergy = 0f
             if (!isSettled) {
                 isSettled = true
-                overlayView.updateMotion(
-                    sideScrollX,
-                    sideIndexShift,
-                    topScrollX,
-                    flowY,
-                    0f,
-                    shapeAngle,
-                    dynamicPhase
-                )
+                overlayView.updateMotion(worldOffsetX, worldOffsetY, 0f, shapeAngle, dynamicPhase)
             }
             return
         }
 
-        overlayView.updateMotion(
-            sideScrollX,
-            sideIndexShift,
-            topScrollX,
-            flowY,
-            motionEnergy,
-            shapeAngle,
-            dynamicPhase
-        )
+        overlayView.updateMotion(worldOffsetX, worldOffsetY, motionEnergy, shapeAngle, dynamicPhase)
     }
 
-    private fun wrap01(value: Float): Float {
-        val m = value % 1f
-        return if (m < 0f) m + 1f else m
+    private fun wrapMod(value: Float, mod: Float): Float {
+        if (mod <= 0f) return 0f
+        val m = value % mod
+        return if (m < 0f) m + mod else m
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -791,41 +854,58 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private class PatternDotsView(context: Context) : View(context) {
+    private class InfiniteSheetDotsView(context: Context) : View(context) {
         private val density = resources.displayMetrics.density
 
-        private var safeLeft = dp(10f)
+        private var safeLeft = dp(8f)
         private var safeTop = dp(38f)
-        private var safeRight = dp(10f)
-        private var safeBottom = dp(28f)
+        private var safeRight = dp(8f)
+        private var safeBottom = dp(20f)
+
+        // Batas layar luar (bezel penuh di kiri/kanan/bawah; aman di bawah status bar di atas)
+        private var frameLeft = 0f
+        private var frameTop = dp(38f)
+        private var frameRight = 0f
+        private var frameBottom = 0f
 
         private var isLandscape = false
-        private var sideRowsPerCol = 5
-        private var fullEdgeDots = 6
-        private var sideStep = 0.82f
-        private var sideFadeEdge = 0.18f
         private var usableW = 0f
         private var usableH = 0f
-        private var sideBandW = 0f
-        private var topBandH = 0f
-        private var sidePadY = 0f
-        private var sideSpanY = 0f
+        private var sideBandW = dp(68f)
+        private var horizBandH = dp(74f)
+        private var innerGrowBandPx = dp(17f)
+        private var sterileCornerRadius = dp(30f)
 
-        private var sideScrollX = 0f
-        private var sideIndexShift = 0
-        private var topScrollX = 0f
-        private var flowY = 0f
+        // Metrik satu lembaran matriks titik kontinu tanpa batas (world-space lattice)
+        private var colSpacingX = dp(56f)
+        private var rowSpacingY = dp(44f)
+        private var originX = 0f
+        private var originY = 0f
+        private var useStagger = true
+        private var periodCols = 2
+        private var periodRows = 2
+        private var tileW = dp(112f)
+        private var tileH = dp(88f)
+
+        private val sterileRect = RectF()
+        private val sterilePath = Path()
+
+        // State gerak lembaran
+        private var worldOffsetX = 0f
+        private var worldOffsetY = 0f
         private var energy = 0f
         private var shapeAngle = 0f
         private var dynamicPhase = 0f
         private var fadeAlpha = 1f
 
+        // Preferensi pengguna
         private var dotColor = Color.WHITE
         private var isDarkDot = false
         private var sizeScale = 1f
         private var sensitivityScale = 1f
         private var opacityPercent = 80
         private var patternMode = PATTERN_REGULAR
+        private var areaMode = AREA_FULL
         private var densityMode = DENSITY_NORMAL
         private var sideCountMode = SIDE_COUNT_AUTO
         private var shapeMode = SHAPE_CIRCLE
@@ -838,15 +918,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         init {
             setOnApplyWindowInsetsListener { _, insets ->
-                val padExtra = dp(8f)
+                val padExtra = dp(6f)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val sys = insets.getInsetsIgnoringVisibility(
                         WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
                     )
-                    safeLeft = maxOf(sys.left.toFloat() + padExtra, dp(10f))
+                    safeLeft = maxOf(sys.left.toFloat() + padExtra, dp(6f))
                     safeTop = maxOf(sys.top.toFloat() + padExtra, dp(16f))
-                    safeRight = maxOf(sys.right.toFloat() + padExtra, dp(10f))
-                    safeBottom = maxOf(sys.bottom.toFloat() + padExtra, dp(16f))
+                    safeRight = maxOf(sys.right.toFloat() + padExtra, dp(6f))
+                    safeBottom = maxOf(sys.bottom.toFloat(), dp(8f))
                 } else {
                     @Suppress("DEPRECATION")
                     val topBase = insets.systemWindowInsetTop
@@ -857,10 +937,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                     @Suppress("DEPRECATION")
                     val rightBase = insets.systemWindowInsetRight
                     val cutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) insets.displayCutout else null
-                    safeLeft = maxOf(maxOf(leftBase, cutout?.safeInsetLeft ?: 0).toFloat() + padExtra, dp(10f))
+                    safeLeft = maxOf(maxOf(leftBase, cutout?.safeInsetLeft ?: 0).toFloat() + padExtra, dp(6f))
                     safeTop = maxOf(maxOf(topBase, cutout?.safeInsetTop ?: 0).toFloat() + padExtra, dp(16f))
-                    safeRight = maxOf(maxOf(rightBase, cutout?.safeInsetRight ?: 0).toFloat() + padExtra, dp(10f))
-                    safeBottom = maxOf(maxOf(bottomBase, cutout?.safeInsetBottom ?: 0).toFloat() + padExtra, dp(16f))
+                    safeRight = maxOf(maxOf(rightBase, cutout?.safeInsetRight ?: 0).toFloat() + padExtra, dp(6f))
+                    safeBottom = maxOf(maxOf(bottomBase, cutout?.safeInsetBottom ?: 0).toFloat(), dp(8f))
                 }
                 updateGridMetrics(width, height)
                 insets
@@ -880,97 +960,141 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         private fun updateGridMetrics(w: Int, h: Int) {
             if (w <= 0 || h <= 0) return
-            usableW = (w - safeLeft - safeRight).coerceAtLeast(100f)
-            usableH = (h - safeTop - safeBottom).coerceAtLeast(100f)
-
             isLandscape = w > h
 
-            fullEdgeDots = when (densityMode) {
-                DENSITY_LOW -> 4
-                DENSITY_HIGH -> 8
-                else -> 6
-            }
+            frameLeft = if (isLandscape) safeLeft else 0f
+            frameRight = if (isLandscape) (w - safeRight) else w.toFloat()
+            frameTop = safeTop
+            frameBottom = h.toFloat()
 
-            // Kerapatan mengatur banyaknya titik memanjang dari atas ke bawah
-            sideRowsPerCol = if (isLandscape) {
-                when (sideCountMode) {
-                    SIDE_COUNT_AUTO -> when (densityMode) {
-                        DENSITY_LOW -> 2
-                        DENSITY_HIGH -> 6
-                        else -> 4
-                    }
-                    else -> when (densityMode) {
-                        DENSITY_LOW -> 2
-                        DENSITY_HIGH -> 4
-                        else -> 3
-                    }
-                }
-            } else {
-                when (sideCountMode) {
-                    SIDE_COUNT_AUTO -> when (densityMode) {
-                        // Selalu genap agar pola zigzag luar-dalam tidak bentrok saat wrap
-                        DENSITY_LOW -> 4
-                        DENSITY_HIGH -> 8
-                        else -> 6
-                    }
-                    else -> when (densityMode) {
-                        DENSITY_LOW -> 3
-                        DENSITY_HIGH -> 7
-                        else -> 5
-                    }
-                }
-            }
+            usableW = (frameRight - frameLeft).coerceAtLeast(dp(120f))
+            usableH = (frameBottom - frameTop).coerceAtLeast(dp(160f))
+
+            // Lebarkan sedikit area pinggir saat ukuran titik besar (220% - 500%)
+            val extraSizeFactor = (sizeScale - 2.2f).coerceAtLeast(0f)
+            val autoBandBonus = if (sideCountMode == SIDE_COUNT_AUTO) dp(4f) else 0f
 
             if (isLandscape) {
-                sideBandW = minOf(usableW * 0.20f, dp(136f))
-                topBandH = minOf(usableH * 0.15f, dp(58f))
-                sidePadY = usableH * 0.15f
-                sideSpanY = usableH * 0.70f
+                val baseSide = (usableW * 0.105f).coerceIn(dp(50f), dp(76f)) + autoBandBonus
+                val baseHoriz = (usableH * 0.18f).coerceIn(dp(48f), dp(72f)) + autoBandBonus
+                sideBandW = (baseSide + extraSizeFactor * dp(5.5f)).coerceAtMost(usableW * 0.24f)
+                horizBandH = (baseHoriz + extraSizeFactor * dp(4.0f)).coerceAtMost(usableH * 0.27f)
+                sterileCornerRadius = dp(24f)
             } else {
-                sideBandW = minOf(usableW * 0.28f, dp(136f))
-                topBandH = minOf(usableH * 0.11f, dp(88f))
-                sidePadY = usableH * 0.12f
-                sideSpanY = usableH * 0.76f
+                val baseSide = (usableW * 0.165f).coerceIn(dp(54f), dp(80f)) + autoBandBonus
+                val baseHoriz = (usableH * 0.095f).coerceIn(dp(60f), dp(86f)) + autoBandBonus
+                sideBandW = (baseSide + extraSizeFactor * dp(6.5f)).coerceAtMost(usableW * 0.25f)
+                horizBandH = (baseHoriz + extraSizeFactor * dp(4.5f)).coerceAtMost(usableH * 0.19f)
+                sterileCornerRadius = dp(30f)
             }
 
-            // Jumlah titik sisi mengatur banyaknya lajur/kolom vertikal (1 lurus, 2 sejajar, Otomatis zigzag)
+            // Definisikan Layar Steril sesuai pilihan Area dot:
+            // - Pinggir: kiri/kanan penuh atas-bawah (tengah atas & bawah kosong)
+            // - Tanpa Atas: kiri, kanan, dan bawah (tengah atas kosong)
+            // - Full Sisi: bingkai penuh 4 sisi seperti skema lstr.jpg
+            val offscreenPad = dp(500f)
+            val sLeft = minOf(frameLeft + sideBandW, (frameLeft + frameRight) * 0.5f - dp(20f))
+            val sRight = maxOf(frameRight - sideBandW, (frameLeft + frameRight) * 0.5f + dp(20f))
+            val sTop = when (areaMode) {
+                AREA_SIDES, AREA_NO_TOP -> frameTop - offscreenPad
+                else -> minOf(frameTop + horizBandH, (frameTop + frameBottom) * 0.5f - dp(20f))
+            }
+            val sBottom = when (areaMode) {
+                AREA_SIDES -> frameBottom + offscreenPad
+                else -> maxOf(frameBottom - horizBandH, (frameTop + frameBottom) * 0.5f + dp(20f))
+            }
+            sterileRect.set(sLeft, sTop, sRight, sBottom)
+            val maxCorner = minOf(sterileRect.width(), sterileRect.height()) * 0.4f
+            sterileCornerRadius = minOf(sterileCornerRadius, maxCorner)
+            sterilePath.reset()
+            sterilePath.addRoundRect(
+                sterileRect,
+                sterileCornerRadius,
+                sterileCornerRadius,
+                Path.Direction.CW
+            )
+
+            innerGrowBandPx = minOf(sideBandW, horizBandH) * 0.24f
+
+            // Konfigurasi satu lembaran matriks titik simetris kiri-kanan
             when (sideCountMode) {
                 SIDE_COUNT_ONE -> {
-                    sideStep = 0.82f
-                    sideFadeEdge = 0.18f
+                    useStagger = false
+                    periodCols = 4
+                    periodRows = 4
+                    val centerSpan = (usableW - sideBandW).coerceAtLeast(dp(40f))
+                    val numCols = maxOf(2, (centerSpan / sideBandW).roundToInt())
+                    colSpacingX = centerSpan / numCols
+                    originX = frameLeft + sideBandW * 0.5f
                 }
                 SIDE_COUNT_TWO -> {
-                    sideStep = 0.42f
-                    sideFadeEdge = 0.16f
+                    useStagger = false
+                    periodCols = 4
+                    periodRows = 4
+                    val outerOff = sideBandW * 0.25f
+                    val outerSpan = (usableW - 2f * outerOff).coerceAtLeast(dp(40f))
+                    val numCols = maxOf(4, (outerSpan / (sideBandW * 0.48f)).roundToInt())
+                    colSpacingX = outerSpan / numCols
+                    originX = frameLeft + outerOff
                 }
                 else -> {
-                    sideStep = 0.82f
-                    sideFadeEdge = 0.18f
+                    // Otomatis: hexagonal / brick staggered polka-dot sheet (seperti skema lstr.jpg)
+                    useStagger = true
+                    periodCols = 2
+                    periodRows = 2
+                    val outerOff = sideBandW * 0.24f
+                    val outerSpan = (usableW - 2f * outerOff).coerceAtLeast(dp(40f))
+                    val numCols = maxOf(3, (outerSpan / (sideBandW * 0.88f)).roundToInt())
+                    colSpacingX = outerSpan / numCols
+                    originX = frameLeft + outerOff
                 }
             }
+
+            // Kerapatan vertikal antar baris (Otomatis selalu genap agar simetri sudut rapi)
+            val desiredRow = when (densityMode) {
+                DENSITY_LOW -> dp(68f)
+                DENSITY_HIGH -> dp(32f)
+                else -> dp(44f)
+            }
+            val topOriginOff = if (useStagger) horizBandH * 0.28f else horizBandH * 0.36f
+            val vSpan = (usableH - 2f * topOriginOff).coerceAtLeast(dp(80f))
+            val rawRows = maxOf(4f, vSpan / desiredRow)
+            val numRows = if (useStagger) {
+                maxOf(4, (rawRows / 2f).roundToInt() * 2)
+            } else {
+                maxOf(4, rawRows.roundToInt())
+            }
+            rowSpacingY = vSpan / numRows
+            originY = frameTop + topOriginOff
+
+            tileW = colSpacingX * periodCols
+            tileH = rowSpacingY * periodRows
         }
 
         private fun dp(value: Float): Float = value * density
 
-        private fun wrap01(value: Float): Float {
-            val m = value % 1f
-            return if (m < 0f) m + 1f else m
-        }
+        private fun distanceToSterile(px: Float, py: Float): Float {
+            val cx = sterileRect.centerX()
+            val cy = sterileRect.centerY()
+            val hx = sterileRect.width() * 0.5f
+            val hy = sterileRect.height() * 0.5f
+            val cr = sterileCornerRadius
 
-        private fun fastBand(t: Float, enterEnd: Float, exitStart: Float, power: Float = 2.2f): Float {
-            return when {
-                t <= 0f || t >= 1f -> 0f
-                t < enterEnd -> (t / enterEnd).coerceIn(0f, 1f).pow(power)
-                t > exitStart -> ((1f - t) / (1f - exitStart)).coerceIn(0f, 1f).pow(power)
-                else -> 1f
-            }
+            val dx = abs(px - cx) - (hx - cr)
+            val dy = abs(py - cy) - (hy - cr)
+            val outsideX = maxOf(dx, 0f)
+            val outsideY = maxOf(dy, 0f)
+            val outsideDist = sqrt(outsideX * outsideX + outsideY * outsideY)
+            val insideDist = minOf(maxOf(dx, dy), 0f)
+            return outsideDist + insideDist - cr
         }
 
         fun getSensitivityScale(): Float = sensitivityScale
-        fun getSideStep(): Float = sideStep
-        fun getLayoutSignature(): String = "$sideCountMode|$densityMode"
-        fun getHorizontalScale(): Float =
-            if (usableW > 0f && sideBandW > 0f) (sideBandW / usableW).coerceIn(0.15f, 0.60f) else 0.35f
+        fun getColSpacingX(): Float = colSpacingX.coerceAtLeast(1f)
+        fun getRowSpacingY(): Float = rowSpacingY.coerceAtLeast(1f)
+        fun getTileW(): Float = tileW.coerceAtLeast(1f)
+        fun getTileH(): Float = tileH.coerceAtLeast(1f)
+        fun getLayoutSignature(): String = "$areaMode|$sideCountMode|$densityMode"
         fun getFadeAlpha(): Float = fadeAlpha
 
         fun setFadeAlpha(alpha: Float) {
@@ -982,10 +1106,11 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
             val legacy = prefs.getInt(MainActivity.KEY_INTENSITY, 100)
             dotColor = prefs.getInt(MainActivity.KEY_COLOR, Color.WHITE)
-            sizeScale = prefs.getInt(KEY_SIZE, legacy).coerceIn(40, 230) / 100f
+            sizeScale = prefs.getInt(KEY_SIZE, legacy).coerceIn(MIN_DOT_SIZE, MAX_DOT_SIZE) / 100f
             sensitivityScale = prefs.getInt(KEY_SENSITIVITY, legacy).coerceIn(40, 180) / 100f
             opacityPercent = prefs.getInt(KEY_OPACITY, 80).coerceIn(35, 100)
             patternMode = prefs.getString(KEY_PATTERN, PATTERN_REGULAR) ?: PATTERN_REGULAR
+            areaMode = prefs.getString(KEY_AREA_MODE, AREA_FULL) ?: AREA_FULL
             densityMode = prefs.getString(KEY_DENSITY, DENSITY_NORMAL) ?: DENSITY_NORMAL
             sideCountMode = prefs.getString(KEY_SIDE_COUNT, SIDE_COUNT_AUTO) ?: SIDE_COUNT_AUTO
             shapeMode = prefs.getString(KEY_SHAPE, SHAPE_CIRCLE) ?: SHAPE_CIRCLE
@@ -995,18 +1120,14 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
 
         fun updateMotion(
-            sideFx: Float,
-            indexShift: Int,
-            topFx: Float,
-            fy: Float,
+            offsetX: Float,
+            offsetY: Float,
             motionEnergy: Float,
             angle: Float,
             phase: Float
         ) {
-            sideScrollX = sideFx
-            sideIndexShift = indexShift
-            topScrollX = topFx
-            flowY = fy
+            worldOffsetX = offsetX
+            worldOffsetY = offsetY
             energy = motionEnergy
             shapeAngle = angle
             dynamicPhase = phase
@@ -1057,7 +1178,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             x: Float,
             y: Float,
             baseDp: Float,
-            edgeScale: Float,
+            sizeJitter: Float,
             userAlpha: Int,
             r: Int,
             g: Int,
@@ -1068,25 +1189,48 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             outerPad: Float,
             dotSeed: Int
         ) {
-            if (edgeScale <= 0.02f) return
+            val sdf = distanceToSterile(x, y)
+            if (sdf <= 0f) return // Layar steril: mutlak tanpa dot
+
             val dynScale = if (patternMode == PATTERN_DYNAMIC) {
                 0.86f + 0.24f * sin(dynamicPhase + dotSeed * 1.37f)
             } else {
                 1f
             }
-            val radius = dp((baseDp + energy * 3.0f) * sizeScale * edgeScale * dynScale)
+
+            // Ukuran normal penuh di bezel luar (tanpa mengecil)
+            val boostRadius = dp(energy * 2.4f) * sizeScale.coerceAtMost(2.2f)
+            val fullRadius = dp(baseDp) * sizeScale * sizeJitter * dynScale + boostRadius
+            if (fullRadius < dp(0.4f)) return
+
+            // Hanya mengecil/membesar saat mendekati batas Layar Steril
+            val shapeReach = if (shapeMode == SHAPE_CIRCLE) 1.0f else 1.24f
+            val growDist = maxOf(innerGrowBandPx, fullRadius * shapeReach * 1.25f)
+            val tNorm = (sdf / growDist).coerceIn(0f, 1f)
+            val smoothScale = tNorm * tNorm * (3f - 2f * tNorm)
+            val roundFitScale = (sdf / (fullRadius * shapeReach)).coerceIn(0f, 1f)
+            val sterileScale = minOf(smoothScale, roundFitScale)
+            if (sterileScale <= 0.02f) return
+
+            val radius = fullRadius * sterileScale
             if (radius < dp(0.4f)) return
 
-            val dotAlpha = (userAlpha * edgeScale).roundToInt().coerceIn(0, 255)
+            val alphaFactor = if (sterileScale < 0.35f) (sterileScale / 0.35f) else 1f
+            val dotAlpha = (userAlpha * alphaFactor).roundToInt().coerceIn(0, 255)
             if (dotAlpha < 4) return
 
+            val shadowScale = sterileScale.coerceIn(0.2f, 1f)
             shadowOuterPaint.color = Color.argb((dotAlpha * 0.24f).toInt(), shadowRgb, shadowRgb, shadowRgb)
             shadowInnerPaint.color = Color.argb((dotAlpha * 0.48f).toInt(), shadowRgb, shadowRgb, shadowRgb)
             paint.color = Color.argb(dotAlpha, r, g, b)
 
+            val padInner = innerPad * shadowScale
+            val padOuter = outerPad * shadowScale
+            val shiftY = shadowShiftY * shadowScale
+
             if (shapeMode == SHAPE_CIRCLE) {
-                canvas.drawCircle(x, y + shadowShiftY, radius + outerPad, shadowOuterPaint)
-                canvas.drawCircle(x, y + shadowShiftY, radius + innerPad, shadowInnerPaint)
+                canvas.drawCircle(x, y + shiftY, radius + padOuter, shadowOuterPaint)
+                canvas.drawCircle(x, y + shiftY, radius + padInner, shadowInnerPaint)
                 canvas.drawCircle(x, y, radius, paint)
                 return
             }
@@ -1097,10 +1241,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             canvas.rotate(rot)
 
             canvas.save()
-            canvas.translate(0f, shadowShiftY)
-            buildShapePath(radius + outerPad)
+            canvas.translate(0f, shiftY)
+            buildShapePath(radius + padOuter)
             canvas.drawPath(shapePath, shadowOuterPaint)
-            buildShapePath(radius + innerPad)
+            buildShapePath(radius + padInner)
             canvas.drawPath(shapePath, shadowInnerPaint)
             canvas.restore()
 
@@ -1118,83 +1262,98 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             if (userAlpha < 2) return
 
             val shadowRgb = if (isDarkDot) 255 else 0
-            val r = Color.red(dotColor)
-            val g = Color.green(dotColor)
-            val b = Color.blue(dotColor)
+            val rColor = Color.red(dotColor)
+            val gColor = Color.green(dotColor)
+            val bColor = Color.blue(dotColor)
 
-            val shadowShiftY = dp(0.6f) * sizeScale
-            val innerPad = dp(1.0f) * sizeScale
-            val outerPad = dp(2.3f) * sizeScale
+            val padScale = sizeScale.coerceAtMost(2.5f)
+            val shadowShiftY = dp(0.6f) * padScale
+            val innerPad = dp(1.0f) * padScale
+            val outerPad = dp(2.2f) * padScale
             val isDynamic = patternMode == PATTERN_DYNAMIC
+            val bleedMargin = dp(28f) * sizeScale.coerceAtMost(3f)
 
-            // Zona Kiri & Kanan (1 lajur lurus / 2 lajur sejajar / Otomatis zigzag)
-            for (i in 0 until sideRowsPerCol) {
-                val dynDriftX = if (isDynamic) 0.04f * sin(dynamicPhase * 0.9f + i * 1.4f) else 0f
-                val dynDriftY = if (isDynamic) 0.025f * cos(dynamicPhase * 0.8f + i * 1.7f) else 0f
+            val innerLeft = sterileRect.left + sterileCornerRadius
+            val innerRight = sterileRect.right - sterileCornerRadius
+            val innerTop = sterileRect.top + sterileCornerRadius
+            val innerBottom = sterileRect.bottom - sterileCornerRadius
+            val hasInnerReject = innerLeft < innerRight && innerTop < innerBottom
 
-                val baseV = (i + 0.5f) / sideRowsPerCol
-                val v = wrap01(baseV + flowY * 0.55f + dynDriftY)
-                val vFade = fastBand(v, 0.08f, 0.92f, 1.8f)
-                val y = safeTop + sidePadY + v * sideSpanY
+            val baseOriginX = originX + worldOffsetX
+            val baseOriginY = originY + worldOffsetY
+            val cStart = floor((frameLeft - bleedMargin - baseOriginX) / colSpacingX).toInt() - 1
+            val cEnd = ceil((frameRight + bleedMargin - baseOriginX) / colSpacingX).toInt() + 1
+            val rStart = floor((frameTop - bleedMargin - baseOriginY) / rowSpacingY).toInt() - 1
+            val rEnd = ceil((frameBottom + bleedMargin - baseOriginY) / rowSpacingY).toInt() + 1
 
-                val uBase = when (sideCountMode) {
-                    SIDE_COUNT_ONE -> 0.24f
-                    SIDE_COUNT_TWO -> 0.20f
-                    else -> if (i % 2 == 0) 0.22f else 0.58f
-                }
+            val organicAmp = minOf(horizBandH * 0.20f, rowSpacingY * 0.34f)
+            val midBlendWidth = dp(32f)
 
-                for (k in -2..2) {
-                    // Kiri
-                    val uL = uBase + sideScrollX + k * sideStep + dynDriftX
-                    if (uL > 0f && uL < 1f) {
-                        val xL = safeLeft + uL * sideBandW
-                        val fadeL = fastBand(uL, sideFadeEdge, 1f - sideFadeEdge, 1.5f) * vFade
-                        val seedL = i * 31 + (k + sideIndexShift) * 7 + 1
-                        drawCueDot(
-                            canvas, xL, y, 3.25f - 0.45f * uL, fadeL,
-                            userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, seedL
+            canvas.save()
+            // Clip luar tepat di bezel layar (atas aman di bawah status bar / cutout)
+            canvas.clipRect(frameLeft, frameTop, frameRight, frameBottom)
+            // Pagar keras: nol piksel diizinkan masuk ke Layar Steril
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                canvas.clipOutPath(sterilePath)
+            } else {
+                @Suppress("DEPRECATION")
+                canvas.clipPath(sterilePath, Region.Op.DIFFERENCE)
+            }
+
+            // Render satu lembaran matriks titik kontinu tanpa batas
+            for (r in rStart..rEnd) {
+                val rowClass = ((r % periodRows) + periodRows) % periodRows
+                val rowShiftX = if (useStagger && (rowClass and 1) == 1) colSpacingX * 0.5f else 0f
+                val baseY = baseOriginY + r * rowSpacingY
+
+                for (c in cStart..cEnd) {
+                    val colClass = ((c % periodCols) + periodCols) % periodCols
+                    val seed = rowClass * 31 + colClass * 17 + 5
+
+                    var drawX = baseOriginX + c * colSpacingX + rowShiftX
+                    var drawY = baseY
+
+                    // Jika mode 1/2 Baris dan dot tengah aktif, beri sedikit alun organik khusus di zona tengah atas/bawah
+                    if (!useStagger && areaMode != AREA_SIDES) {
+                        val minMidDist = minOf(
+                            drawX - (frameLeft + sideBandW),
+                            (frameRight - sideBandW) - drawX
                         )
+                        if (minMidDist > 0f) {
+                            val tMid = (minMidDist / midBlendWidth).coerceIn(0f, 1f)
+                            val inMidX = tMid * tMid * (3f - 2f * tMid)
+                            drawY += inMidX * organicAmp * sin(colClass * 1.9f + rowClass * 2.3f)
+                        }
                     }
 
-                    // Kanan
-                    val uR = uBase - sideScrollX + k * sideStep - dynDriftX
-                    if (uR > 0f && uR < 1f) {
-                        val xR = (width - safeRight) - uR * sideBandW
-                        val fadeR = fastBand(uR, sideFadeEdge, 1f - sideFadeEdge, 1.5f) * vFade
-                        val seedR = i * 31 + (k - sideIndexShift) * 7 + 2
-                        drawCueDot(
-                            canvas, xR, y, 3.25f - 0.45f * uR, fadeR,
-                            userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, seedR
-                        )
+                    if (isDynamic) {
+                        drawX += dp(3.5f) * sin(dynamicPhase * 0.9f + seed * 1.13f)
+                        drawY += dp(3.5f) * cos(dynamicPhase * 0.85f + seed * 1.47f)
                     }
+
+                    // Lewati cepat titik yang berada jauh di dalam Layar Steril
+                    if (hasInnerReject &&
+                        drawX > innerLeft && drawX < innerRight &&
+                        drawY > innerTop && drawY < innerBottom
+                    ) {
+                        continue
+                    }
+
+                    val sizeJitter = if (useStagger) {
+                        1f
+                    } else {
+                        0.92f + 0.12f * sin(seed * 1.7f)
+                    }
+
+                    drawCueDot(
+                        canvas, drawX, drawY, 3.1f, sizeJitter,
+                        userAlpha, rColor, gColor, bColor, shadowRgb,
+                        shadowShiftY, innerPad, outerPad, seed
+                    )
                 }
             }
 
-            // Zona Atas & Bawah (baris penuh kontinu kiri-ke-kanan, sinkron kecepatan piksel)
-            val vT = wrap01(0.34f + flowY)
-            val vTFade = fastBand(vT, 0.14f, 0.72f, 1.8f)
-            val yT = safeTop + vT * topBandH
-
-            val vB = wrap01(0.34f - flowY)
-            val vBFade = fastBand(vB, 0.14f, 0.72f, 1.8f)
-            val yB = (height - safeBottom) - vB * topBandH
-
-            for (p in 0 until fullEdgeDots) {
-                val baseU = (p + 0.5f) / fullEdgeDots
-                val dynWing = if (isDynamic) 0.03f * sin(dynamicPhase + p * 1.9f) else 0f
-                val u = wrap01(baseU + topScrollX + dynWing)
-                val uFade = fastBand(u, 0.08f, 0.92f, 1.5f)
-                val x = safeLeft + u * usableW
-
-                drawCueDot(
-                    canvas, x, yT, 2.8f, vTFade * uFade,
-                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, 40 + p
-                )
-                drawCueDot(
-                    canvas, x, yB, 2.8f, vBFade * uFade,
-                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, 70 + p
-                )
-            }
+            canvas.restore()
         }
     }
 }
