@@ -112,6 +112,11 @@ class MainActivity : Activity(), LocationListener {
         MotionOverlayService.SHAPE_STAR to "Bintang"
     )
 
+    private val extrudeModeOptions = listOf(
+        MotionOverlayService.EXTRUDE_MODE_IMPULSE to "Impuls (Gas/Rem)",
+        MotionOverlayService.EXTRUDE_MODE_SPEED to "Kecepatan"
+    )
+
     private val swatchOptions = listOf(
         "Putih" to Color.WHITE,
         "Biru" to Color.parseColor("#2F80ED"),
@@ -130,6 +135,9 @@ class MainActivity : Activity(), LocationListener {
     private var selectedDensity = MotionOverlayService.DENSITY_NORMAL
     private var selectedSpreadMode = MotionOverlayService.SIDE_COUNT_TWO
     private var selectedShape = MotionOverlayService.SHAPE_CIRCLE
+    private var extrudeEnabled = false
+    private var extrudeMode = MotionOverlayService.EXTRUDE_MODE_IMPULSE
+    private var extrudeIntensity = 60
     private var smartPauseEnabled = true
     private var autoStartEnabled = false
 
@@ -156,6 +164,9 @@ class MainActivity : Activity(), LocationListener {
     private lateinit var opacitySeekBar: SeekBar
     private lateinit var sizeSeekBar: SeekBar
     private lateinit var sensitivitySeekBar: SeekBar
+    private lateinit var extrudeSwitch: Switch
+    private lateinit var extrudeControls: LinearLayout
+    private lateinit var extrudeIntensitySeekBar: SeekBar
 
     private val swatchRings = mutableListOf<Pair<Int, View>>()
     private val presetButtons = mutableListOf<Pair<String, TextView>>()
@@ -164,6 +175,7 @@ class MainActivity : Activity(), LocationListener {
     private val densityButtons = mutableListOf<Pair<String, TextView>>()
     private val spreadButtons = mutableListOf<Pair<String, TextView>>()
     private val shapeButtons = mutableListOf<Pair<String, TextView>>()
+    private val extrudeModeButtons = mutableListOf<Pair<String, TextView>>()
     private var isUpdatingProgrammatically = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -238,6 +250,8 @@ class MainActivity : Activity(), LocationListener {
         updateDensityHighlights()
         updateSpreadHighlights()
         updateShapeHighlights()
+        updateExtrudeHighlights()
+        updateExtrudeControlsEnabled()
         updateSwatchHighlights()
         updatePreview()
         refreshStatusUI()
@@ -623,6 +637,71 @@ class MainActivity : Activity(), LocationListener {
             dotSensitivity = v
             onManualSliderChanged(MotionOverlayService.KEY_SENSITIVITY, v, false)
         }
+        card.addView(divider())
+
+        val extrudeHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val extrudeCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        extrudeCol.addView(TextView(this).apply {
+            text = "Running extrude"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        extrudeCol.addView(TextView(this).apply {
+            text = "Jejak tipis & lebih transparan saat gerak kuat"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.argb(150, 220, 228, 242))
+        })
+        extrudeSwitch = Switch(this).apply {
+            isChecked = extrudeEnabled
+            setOnCheckedChangeListener { _, isChecked ->
+                if (isUpdatingProgrammatically) return@setOnCheckedChangeListener
+                extrudeEnabled = isChecked
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(MotionOverlayService.KEY_EXTRUDE_ENABLED, isChecked)
+                    .apply()
+                updateExtrudeControlsEnabled()
+                updatePreview()
+                notifyStyleUpdated()
+            }
+        }
+        extrudeHeader.addView(extrudeCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        extrudeHeader.addView(extrudeSwitch)
+        card.addView(extrudeHeader, matchWrap())
+
+        extrudeControls = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        extrudeControls.addView(spacer(12f))
+        addSegmentedRow(extrudeControls, "Mode pemicu", extrudeModeOptions, extrudeModeButtons, 12.5f) { id ->
+            if (!extrudeEnabled) return@addSegmentedRow
+            extrudeMode = id
+            saveStringPref(MotionOverlayService.KEY_EXTRUDE_MODE, id)
+            updateExtrudeHighlights()
+            updatePreview()
+            notifyStyleUpdated()
+        }
+        extrudeControls.addView(spacer(12f))
+        extrudeIntensitySeekBar = addSliderRow(
+            extrudeControls, "Intensitas extrude",
+            MotionOverlayService.MIN_EXTRUDE_INTENSITY,
+            MotionOverlayService.MAX_EXTRUDE_INTENSITY,
+            extrudeIntensity,
+            { v -> "$v%" }
+        ) { v ->
+            extrudeIntensity = v
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(MotionOverlayService.KEY_EXTRUDE_INTENSITY, v)
+                .apply()
+            updatePreview()
+            notifyStyleUpdated()
+        }
+        card.addView(extrudeControls, matchWrap())
 
         return card
     }
@@ -1143,6 +1222,11 @@ class MainActivity : Activity(), LocationListener {
             ?: MotionOverlayService.SIDE_COUNT_TWO
         selectedShape = prefs.getString(MotionOverlayService.KEY_SHAPE, MotionOverlayService.SHAPE_CIRCLE)
             ?: MotionOverlayService.SHAPE_CIRCLE
+        extrudeEnabled = prefs.getBoolean(MotionOverlayService.KEY_EXTRUDE_ENABLED, false)
+        extrudeMode = prefs.getString(MotionOverlayService.KEY_EXTRUDE_MODE, MotionOverlayService.EXTRUDE_MODE_IMPULSE)
+            ?: MotionOverlayService.EXTRUDE_MODE_IMPULSE
+        extrudeIntensity = prefs.getInt(MotionOverlayService.KEY_EXTRUDE_INTENSITY, 60)
+            .coerceIn(MotionOverlayService.MIN_EXTRUDE_INTENSITY, MotionOverlayService.MAX_EXTRUDE_INTENSITY)
         smartPauseEnabled = prefs.getBoolean(MotionOverlayService.KEY_SMART_PAUSE, true)
         autoStartEnabled = prefs.getBoolean(MotionOverlayService.KEY_AUTO_START, false)
     }
@@ -1198,6 +1282,9 @@ class MainActivity : Activity(), LocationListener {
         selectedDensity = MotionOverlayService.DENSITY_NORMAL
         selectedSpreadMode = MotionOverlayService.SIDE_COUNT_TWO
         selectedShape = MotionOverlayService.SHAPE_CIRCLE
+        extrudeEnabled = false
+        extrudeMode = MotionOverlayService.EXTRUDE_MODE_IMPULSE
+        extrudeIntensity = 60
         val defaultPreset = presetOptions.first { it.id == MotionOverlayService.PRESET_BALANCED }
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -1208,13 +1295,22 @@ class MainActivity : Activity(), LocationListener {
             .putString(MotionOverlayService.KEY_DENSITY, selectedDensity)
             .putString(MotionOverlayService.KEY_SIDE_COUNT, selectedSpreadMode)
             .putString(MotionOverlayService.KEY_SHAPE, selectedShape)
+            .putBoolean(MotionOverlayService.KEY_EXTRUDE_ENABLED, extrudeEnabled)
+            .putString(MotionOverlayService.KEY_EXTRUDE_MODE, extrudeMode)
+            .putInt(MotionOverlayService.KEY_EXTRUDE_INTENSITY, extrudeIntensity)
             .apply()
+        isUpdatingProgrammatically = true
+        extrudeSwitch.isChecked = extrudeEnabled
+        extrudeIntensitySeekBar.progress = extrudeIntensity - MotionOverlayService.MIN_EXTRUDE_INTENSITY
+        isUpdatingProgrammatically = false
         applyPreset(defaultPreset)
         updatePatternHighlights()
         updateAreaHighlights()
         updateDensityHighlights()
         updateSpreadHighlights()
         updateShapeHighlights()
+        updateExtrudeHighlights()
+        updateExtrudeControlsEnabled()
         updateSwatchHighlights()
     }
 
@@ -1243,10 +1339,21 @@ class MainActivity : Activity(), LocationListener {
         highlightSegment(patternButtons, selectedPattern)
         refreshStatusUI()
     }
+
     private fun updateAreaHighlights() = highlightSegment(areaButtons, selectedAreaMode)
     private fun updateDensityHighlights() = highlightSegment(densityButtons, selectedDensity)
     private fun updateSpreadHighlights() = highlightSegment(spreadButtons, selectedSpreadMode)
     private fun updateShapeHighlights() = highlightSegment(shapeButtons, selectedShape)
+    private fun updateExtrudeHighlights() = highlightSegment(extrudeModeButtons, extrudeMode)
+
+    private fun updateExtrudeControlsEnabled() {
+        extrudeControls.alpha = if (extrudeEnabled) 1f else 0.4f
+        extrudeIntensitySeekBar.isEnabled = extrudeEnabled
+        for ((_, btn) in extrudeModeButtons) {
+            btn.isEnabled = extrudeEnabled
+            btn.isClickable = extrudeEnabled
+        }
+    }
 
     private fun updateSwatchHighlights() {
         colorLabel.text = swatchOptions.firstOrNull { it.second == selectedColor }?.first ?: "Kustom"
@@ -1271,7 +1378,10 @@ class MainActivity : Activity(), LocationListener {
             areaMode = selectedAreaMode,
             densityMode = selectedDensity,
             spreadMode = selectedSpreadMode,
-            patternMode = selectedPattern
+            patternMode = selectedPattern,
+            extrudeEnabled = extrudeEnabled,
+            extrudeMode = extrudeMode,
+            extrudeIntensity = extrudeIntensity
         )
     }
 
@@ -1399,11 +1509,16 @@ class MainActivity : Activity(), LocationListener {
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val shadowInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val shadowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val extrudePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
         private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
         private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) }
         private val descPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif", Typeface.NORMAL) }
 
         private var frameLeft = 0f; private var frameTop = 0f; private var frameRight = 0f; private var frameBottom = 0f
+        private var miniStatusBarH = 0f
         private var usableW = 0f; private var usableH = 0f
         private var pxPerMiniDp = 0.22f
         private var sideBandW = 0f; private var horizBandH = 0f
@@ -1412,6 +1527,7 @@ class MainActivity : Activity(), LocationListener {
         private var lastDensityBuilt = ""
         private var drops: List<RaindropLayout.DropPoint> = emptyList()
         private val rintikEngine = RintikEngine(20261220L)
+        private val previewExtrude = ExtrudeState()
         private val evalOut = FloatArray(2)
         private val offsetOut = FloatArray(2)
 
@@ -1423,11 +1539,16 @@ class MainActivity : Activity(), LocationListener {
         private var densityMode = MotionOverlayService.DENSITY_NORMAL
         private var spreadMode = MotionOverlayService.SIDE_COUNT_TWO
         private var patternMode = MotionOverlayService.PATTERN_RAINDROP
+        private var extrudeEnabled = false
+        private var extrudeMode = MotionOverlayService.EXTRUDE_MODE_IMPULSE
+        private var extrudeIntensity = 60
 
         private var demoAnimator: ValueAnimator? = null
         private var isDemoRunning = false
         private var worldOffsetX = 0f
         private var pendingDemoDx = 0f
+        private var smoothedPreviewVx = 0f
+        private var lastDemoUpdateMs = 0L
         private var shapeAngle = 0f
         private var dynamicPhase = 0f
         private var prevShiftTiles = 0f
@@ -1445,12 +1566,19 @@ class MainActivity : Activity(), LocationListener {
 
                 val dx = pendingDemoDx
                 pendingDemoDx = 0f
+                val rawVx = if (isDemoRunning && dt > 0.001f) dx / dt else 0f
+                smoothedPreviewVx = smoothedPreviewVx * 0.4f + rawVx * 0.6f
+
                 rintikEngine.step(
                     dtSec = dt,
                     dxPx = dx,
                     dyPx = 0f,
+                    vxPx = smoothedPreviewVx,
+                    vyPx = 0f,
                     timeScale = if (isDemoRunning) 0.88f else 1.0f,
-                    targetCalmDim = 1.0f
+                    targetCalmDim = 1.0f,
+                    extrudeEnabled = extrudeEnabled,
+                    extrudeMode = extrudeMode
                 )
                 invalidate()
                 postDelayed(this, if (isDemoRunning) 16L else 33L)
@@ -1486,6 +1614,7 @@ class MainActivity : Activity(), LocationListener {
                 rintikTickActive = false
                 removeCallbacks(rintikTicker)
                 pendingDemoDx = 0f
+                smoothedPreviewVx = 0f
             }
         }
 
@@ -1507,8 +1636,17 @@ class MainActivity : Activity(), LocationListener {
         }
 
         fun setStyle(
-            color: Int, opacity: Int, size: Float, shape: String,
-            areaMode: String, densityMode: String, spreadMode: String, patternMode: String
+            color: Int,
+            opacity: Int,
+            size: Float,
+            shape: String,
+            areaMode: String,
+            densityMode: String,
+            spreadMode: String,
+            patternMode: String,
+            extrudeEnabled: Boolean,
+            extrudeMode: String,
+            extrudeIntensity: Int
         ) {
             this.dotColor = color
             this.opacityPercent = opacity.coerceIn(MotionOverlayService.MIN_OPACITY, MotionOverlayService.MAX_OPACITY)
@@ -1518,6 +1656,16 @@ class MainActivity : Activity(), LocationListener {
             this.densityMode = densityMode
             this.spreadMode = spreadMode
             this.patternMode = patternMode
+            this.extrudeEnabled = extrudeEnabled
+            this.extrudeMode = extrudeMode
+            this.extrudeIntensity = extrudeIntensity.coerceIn(
+                MotionOverlayService.MIN_EXTRUDE_INTENSITY,
+                MotionOverlayService.MAX_EXTRUDE_INTENSITY
+            )
+            if (!extrudeEnabled) {
+                previewExtrude.reset()
+                rintikEngine.resetExtrudes()
+            }
             if (!isDemoRunning) {
                 worldOffsetX = 0f
                 shapeAngle = 0f
@@ -1535,11 +1683,20 @@ class MainActivity : Activity(), LocationListener {
             prevShiftTiles = 0f
             worldOffsetX = 0f
             pendingDemoDx = 0f
+            smoothedPreviewVx = 0f
+            lastDemoUpdateMs = SystemClock.uptimeMillis()
             shapeAngle = 0f
+            previewExtrude.reset()
+            rintikEngine.resetExtrudes()
+
             demoAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = 2800L
                 interpolator = LinearInterpolator()
                 addUpdateListener { anim ->
+                    val now = SystemClock.uptimeMillis()
+                    val dt = ((now - lastDemoUpdateMs) / 1000f).coerceIn(0.004f, 0.05f)
+                    lastDemoUpdateMs = now
+
                     val t = anim.animatedValue as Float
                     val shiftTiles = when {
                         t < 0.44f -> { val u = t / 0.44f; -1.2f * (u * u * (3f - 2f * u)) }
@@ -1553,20 +1710,37 @@ class MainActivity : Activity(), LocationListener {
                     pendingDemoDx += dx
                     shapeAngle = (shapeAngle + delta * 95f) % 360f
                     if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) dynamicPhase = 0.9f + t * 10f
-                    if (patternMode != MotionOverlayService.PATTERN_RAINDROP) invalidate()
+                    if (patternMode != MotionOverlayService.PATTERN_RAINDROP) {
+                        ExtrudeRenderer.update(
+                            state = previewExtrude,
+                            vxPx = dx / dt,
+                            vyPx = 0f,
+                            dtSec = dt,
+                            density = pxPerMiniDp,
+                            enabled = extrudeEnabled,
+                            mode = extrudeMode
+                        )
+                        invalidate()
+                    }
                 }
                 addListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
                         isDemoRunning = false
                         worldOffsetX = 0f
                         pendingDemoDx = 0f
+                        smoothedPreviewVx = 0f
                         shapeAngle = 0f
+                        previewExtrude.reset()
+                        rintikEngine.resetExtrudes()
                         dynamicPhase = if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) 0.9f else 0f
                         invalidate()
                     }
                     override fun onAnimationCancel(animation: Animator) {
                         isDemoRunning = false
                         pendingDemoDx = 0f
+                        smoothedPreviewVx = 0f
+                        previewExtrude.reset()
+                        rintikEngine.resetExtrudes()
                     }
                 })
                 start()
@@ -1586,14 +1760,16 @@ class MainActivity : Activity(), LocationListener {
             val phoneW = minOf(w * 0.34f, phoneH * 0.63f).coerceAtLeast(dp(64f))
             bezelRect.set(padL, padV, padL + phoneW, padV + phoneH)
 
-            val bezelSide = dp(2.5f); val bezelTop = dp(9.5f); val bezelBottom = dp(2.5f)
-            frameLeft = bezelRect.left + bezelSide
-            frameRight = bezelRect.right - bezelSide
-            frameTop = bezelRect.top + bezelTop
-            frameBottom = bezelRect.bottom - bezelBottom
+            val bezelBorder = dp(2.5f)
+            frameLeft = bezelRect.left + bezelBorder
+            frameRight = bezelRect.right - bezelBorder
+            // Full-bleed sampai atas layar (menutup area bar notifikasi & punch-hole di preview)
+            frameTop = bezelRect.top + bezelBorder
+            frameBottom = bezelRect.bottom - bezelBorder
+            miniStatusBarH = dp(10.5f)
 
-            val islandW = phoneW * 0.28f; val islandH = dp(4.2f)
-            val islandTop = bezelRect.top + (bezelTop - islandH) * 0.5f + dp(0.4f)
+            val islandW = phoneW * 0.24f; val islandH = dp(4.2f)
+            val islandTop = frameTop + dp(3.0f)
             islandRect.set(bezelRect.centerX() - islandW * 0.5f, islandTop, bezelRect.centerX() + islandW * 0.5f, islandTop + islandH)
 
             usableW = (frameRight - frameLeft).coerceAtLeast(dp(40f))
@@ -1622,7 +1798,8 @@ class MainActivity : Activity(), LocationListener {
             sterileCornerRadius = minOf(28f * pxPerMiniDp, minOf(sterileRect.width(), sterileRect.height()) * 0.4f)
             sterilePath.reset()
             sterilePath.addRoundRect(sterileRect, sterileCornerRadius, sterileCornerRadius, Path.Direction.CW)
-            innerGrowBandPx = minOf(sideBandW, horizBandH) * 0.28f
+            innerGrowBandPx = minOf(sideBandW, horizBandH) *
+                if (spreadMode == MotionOverlayService.SIDE_COUNT_AUTO) 0.34f else 0.28f
 
             if (lastDensityBuilt != densityMode) {
                 drops = RaindropLayout.generateTile(densityMode)
@@ -1641,6 +1818,7 @@ class MainActivity : Activity(), LocationListener {
                 sterileBottom = sterileRect.bottom,
                 areaMode = areaMode,
                 densityMode = densityMode,
+                spreadMode = spreadMode,
                 sizeScale = sizeScale,
                 pxPerDp = pxPerMiniDp
             )
@@ -1728,8 +1906,6 @@ class MainActivity : Activity(), LocationListener {
             canvas.save()
             canvas.clipPath(screenClipPath)
 
-            bgPaint.color = swatchBgColors[0]
-            canvas.drawRect(bezelRect.left, bezelRect.top, bezelRect.right, frameTop, bgPaint)
             val bandH = usableH / 3f
             for (i in 0 until 3) {
                 bgPaint.color = swatchBgColors[i]
@@ -1783,13 +1959,36 @@ class MainActivity : Activity(), LocationListener {
                         val rBeforeEdge = memberFullR * lifeS
                         val growDist = maxOf(innerGrowBandPx, rBeforeEdge * shapeReach * 1.15f)
                         val tN = (sdf / growDist).coerceIn(0f, 1f)
-                        val sterileS = minOf(tN * tN * (3f - 2f * tN), (sdf / (rBeforeEdge * shapeReach)).coerceIn(0f, 1f))
+                        val smoothS = tN * tN * (3f - 2f * tN)
+                        val sterileS = minOf(smoothS, (sdf / (rBeforeEdge * shapeReach)).coerceIn(0f, 1f))
                         if (sterileS <= 0.04f) continue
 
                         val r = (rBeforeEdge * sterileS).coerceAtLeast(0.45f)
-                        val edgeA = if (sterileS < 0.35f) sterileS / 0.35f else 1f
-                        val dotA = (userAlpha * m.alphaWeight * lifeA * edgeA).roundToInt().coerceIn(0, 255)
+                        val edgeA = if (spreadMode == MotionOverlayService.SIDE_COUNT_AUTO) {
+                            smoothS
+                        } else if (sterileS < 0.35f) {
+                            sterileS / 0.35f
+                        } else {
+                            1f
+                        }
+                        val barDim = if (dy < frameTop + miniStatusBarH) 0.72f else 1.0f
+                        val dotA = (userAlpha * m.alphaWeight * lifeA * edgeA * barDim).roundToInt().coerceIn(0, 255)
                         if (dotA < 4) continue
+
+                        ExtrudeRenderer.draw(
+                            canvas = canvas,
+                            paint = extrudePaint,
+                            state = c.extrude,
+                            dotX = dx,
+                            dotY = dy,
+                            dotRadiusPx = r,
+                            dotColorRgb = dotColor,
+                            dotAlphaInt = dotA,
+                            dotLifeAlpha = lifeA,
+                            density = pxPerMiniDp,
+                            enabled = extrudeEnabled,
+                            intensityPercent = extrudeIntensity
+                        )
 
                         val shS = (sterileS * lifeS).coerceIn(0.2f, 1f)
                         shadowOuterPaint.color = Color.argb((dotA * 0.16f).toInt(), shadowRgb, shadowRgb, shadowRgb)
@@ -1834,13 +2033,36 @@ class MainActivity : Activity(), LocationListener {
                             val fullR = baseMiniPx * p.sizeFactor * dynS
                             val growDist = maxOf(innerGrowBandPx, fullR * shapeReach * 1.15f)
                             val tN = (sdf / growDist).coerceIn(0f, 1f)
-                            val sterileS = minOf(tN * tN * (3f - 2f * tN), (sdf / (fullR * shapeReach)).coerceIn(0f, 1f))
+                            val smoothS = tN * tN * (3f - 2f * tN)
+                            val sterileS = minOf(smoothS, (sdf / (fullR * shapeReach)).coerceIn(0f, 1f))
                             if (sterileS <= 0.04f) continue
 
                             val r = (fullR * sterileS).coerceAtLeast(0.5f)
-                            val edgeA = if (sterileS < 0.35f) sterileS / 0.35f else 1f
-                            val dotA = (userAlpha * p.alphaFactor * edgeA).roundToInt().coerceIn(0, 255)
+                            val edgeA = if (spreadMode == MotionOverlayService.SIDE_COUNT_AUTO) {
+                                smoothS
+                            } else if (sterileS < 0.35f) {
+                                sterileS / 0.35f
+                            } else {
+                                1f
+                            }
+                            val barDim = if (dy < frameTop + miniStatusBarH) 0.72f else 1.0f
+                            val dotA = (userAlpha * p.alphaFactor * edgeA * barDim).roundToInt().coerceIn(0, 255)
                             if (dotA < 4) continue
+
+                            ExtrudeRenderer.draw(
+                                canvas = canvas,
+                                paint = extrudePaint,
+                                state = previewExtrude,
+                                dotX = dx,
+                                dotY = dy,
+                                dotRadiusPx = r,
+                                dotColorRgb = dotColor,
+                                dotAlphaInt = dotA,
+                                dotLifeAlpha = 1f,
+                                density = pxPerMiniDp,
+                                enabled = extrudeEnabled,
+                                intensityPercent = extrudeIntensity
+                            )
 
                             val shS = sterileS.coerceIn(0.2f, 1f)
                             shadowOuterPaint.color = Color.argb((dotA * 0.16f).toInt(), shadowRgb, shadowRgb, shadowRgb)
@@ -1860,12 +2082,12 @@ class MainActivity : Activity(), LocationListener {
             canvas.restore()
 
             labelPaint.color = Color.argb(145, 255, 255, 255)
-            labelPaint.textSize = sp(7.2f)
-            labelPaint.letterSpacing = 0.14f
+            labelPaint.textSize = if (sterileRect.width() < dp(42f)) sp(5.8f) else sp(7.2f)
+            labelPaint.letterSpacing = if (sterileRect.width() < dp(42f)) 0.08f else 0.14f
             labelPaint.textAlign = Paint.Align.CENTER
             canvas.drawText("STERIL", bezelRect.centerX(), frameTop + usableH * 0.5f - (labelPaint.descent() + labelPaint.ascent()) * 0.5f, labelPaint)
 
-            bgPaint.color = Color.argb(230, 8, 11, 16)
+            bgPaint.color = Color.argb(235, 8, 11, 16)
             canvas.drawRoundRect(islandRect, islandRect.height() * 0.5f, islandRect.height() * 0.5f, bgPaint)
             canvas.restore()
 
