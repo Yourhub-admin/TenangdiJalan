@@ -56,6 +56,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         const val KEY_PRESET = "motion_preset"
         const val KEY_PATTERN = "dot_pattern"
         const val KEY_DENSITY = "dot_density"
+        const val KEY_SIDE_COUNT = "side_dot_count"
         const val KEY_SHAPE = "dot_shape"
         const val KEY_SMART_PAUSE = "smart_pause_enabled"
         const val KEY_AUTO_START = "auto_start_vehicle"
@@ -73,6 +74,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         const val DENSITY_LOW = "sedikit"
         const val DENSITY_NORMAL = "normal"
         const val DENSITY_HIGH = "banyak"
+
+        const val SIDE_COUNT_ONE = "satu"
+        const val SIDE_COUNT_TWO = "dua"
+        const val SIDE_COUNT_AUTO = "otomatis"
 
         const val SHAPE_CIRCLE = "circle"
         const val SHAPE_SQUARE = "square"
@@ -114,7 +119,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private var velX = 0f
     private var velY = 0f
-    private var flowX = 0f
+    private var sideScrollX = 0f
+    private var sideIndexShift = 0
+    private var topScrollX = 0f
     private var flowY = 0f
     private var shapeAngle = 0f
     private var dynamicPhase = 0f
@@ -156,13 +163,26 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             loadTuningPreferences()
             updateAutoStartMonitor()
             if (::overlayView.isInitialized) {
+                val prevStep = overlayView.getSideStep()
                 overlayView.reloadPreferences()
+                if (abs(prevStep - overlayView.getSideStep()) > 0.001f) {
+                    sideScrollX = 0f
+                    sideIndexShift = 0
+                }
                 isSettled = false
                 if (!manualPaused && softPaused) {
                     exitSoftPause()
                 } else {
                     lastMotionMs = SystemClock.elapsedRealtime()
-                    overlayView.updateMotion(flowX, flowY, motionEnergy, shapeAngle, dynamicPhase)
+                    overlayView.updateMotion(
+                        sideScrollX,
+                        sideIndexShift,
+                        topScrollX,
+                        flowY,
+                        motionEnergy,
+                        shapeAngle,
+                        dynamicPhase
+                    )
                 }
             }
             updateNotification()
@@ -614,8 +634,11 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
 
         val sensScale = overlayView.getSensitivityScale()
+        val sideStep = overlayView.getSideStep()
+        val horizScale = overlayView.getHorizontalScale()
 
-        // Horizontal: aliran kontinu tak terbatas (wrap01)
+        // Horizontal: aliran kontinu tak terbatas (infinite conveyor belt)
+        var dxSide = 0f
         if (effAx != 0f) {
             quietXTime = 0f
             velX += (-effAx) * gainX * dt * sensScale
@@ -623,20 +646,33 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         } else {
             quietXTime += dt
         }
-        velX = (velX * exp(-dampingX * dt)).coerceIn(-maxVelX, maxVelX)
-        flowX = wrap01(flowX + velX * dt)
+        // Damping & batas kecepatan lebih longgar agar gerak panjang tetap ngalir mulus
+        velX = (velX * exp(-(dampingX * 0.62f) * dt)).coerceIn(-maxVelX * 1.35f, maxVelX * 1.35f)
+        dxSide += velX * dt
 
-        // Kembali halus ke fase simetris saat diam
-        val restStep = overlayView.getHorizontalRestStep()
-        if (effAx == 0f && quietXTime > 0.45f) {
-            val targetX = (flowX * restStep).roundToInt() / restStep
-            val diff = targetX - flowX
-            if (abs(diff) > 0.002f) {
-                flowX = wrap01(flowX + diff * (1f - exp(-2.4f * dt)))
+        // Tunggu lebih lama (1.2 detik) sebelum menggeser halus ke titik istirahat simetris
+        if (effAx == 0f && quietXTime > 1.2f) {
+            val restDiff = if (sideScrollX < sideStep * 0.5f) -sideScrollX else sideStep - sideScrollX
+            if (abs(restDiff) > 0.002f) {
+                dxSide += restDiff * (1f - exp(-1.8f * dt))
                 isSettled = false
             } else {
-                flowX = wrap01(targetX)
+                dxSide += restDiff
             }
+        }
+
+        if (dxSide != 0f) {
+            var nextSide = sideScrollX + dxSide
+            while (nextSide >= sideStep) {
+                nextSide -= sideStep
+                sideIndexShift -= 1
+            }
+            while (nextSide < 0f) {
+                nextSide += sideStep
+                sideIndexShift += 1
+            }
+            sideScrollX = nextSide
+            topScrollX = wrap01(topScrollX + dxSide * horizScale)
         }
 
         // Vertikal: aliran kontinu
@@ -659,23 +695,44 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val energySpeed = if (targetEnergy > motionEnergy) 14f else 7.5f
         motionEnergy += (dt * energySpeed).coerceAtMost(1f) * (targetEnergy - motionEnergy)
 
-        val restDiff = abs(((flowX * restStep).roundToInt() / restStep) - flowX)
+        val restDist = if (sideScrollX < sideStep * 0.5f) sideScrollX else sideStep - sideScrollX
         if (effAx == 0f && effAy == 0f &&
             abs(velX) < 0.004f && abs(velY) < 0.003f &&
-            restDiff < 0.004f && motionEnergy < 0.006f
+            restDist < 0.004f && motionEnergy < 0.006f
         ) {
             velX = 0f
             velY = 0f
-            flowX = wrap01((flowX * restStep).roundToInt() / restStep)
+            val snapDelta = if (sideScrollX < sideStep * 0.5f) -sideScrollX else sideStep - sideScrollX
+            topScrollX = wrap01(topScrollX + snapDelta * horizScale)
+            if (sideScrollX >= sideStep * 0.5f) {
+                sideIndexShift -= 1
+            }
+            sideScrollX = 0f
             motionEnergy = 0f
             if (!isSettled) {
                 isSettled = true
-                overlayView.updateMotion(flowX, flowY, 0f, shapeAngle, dynamicPhase)
+                overlayView.updateMotion(
+                    sideScrollX,
+                    sideIndexShift,
+                    topScrollX,
+                    flowY,
+                    0f,
+                    shapeAngle,
+                    dynamicPhase
+                )
             }
             return
         }
 
-        overlayView.updateMotion(flowX, flowY, motionEnergy, shapeAngle, dynamicPhase)
+        overlayView.updateMotion(
+            sideScrollX,
+            sideIndexShift,
+            topScrollX,
+            flowY,
+            motionEnergy,
+            shapeAngle,
+            dynamicPhase
+        )
     }
 
     private fun wrap01(value: Float): Float {
@@ -724,21 +781,20 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private var safeBottom = dp(28f)
 
         private var isLandscape = false
-        private var sideCols = 2
         private var sideRowsPerCol = 3
-        private var wingDots = 2
+        private var fullEdgeDots = 6
+        private var sideStep = 0.50f
+        private var sideFadeEdge = 0.22f
         private var usableW = 0f
         private var usableH = 0f
         private var sideBandW = 0f
         private var topBandH = 0f
         private var sidePadY = 0f
         private var sideSpanY = 0f
-        private var wingLeftStart = 0.18f
-        private var wingLeftEnd = 0.43f
-        private var wingRightStart = 0.57f
-        private var wingRightEnd = 0.82f
 
-        private var flowX = 0f
+        private var sideScrollX = 0f
+        private var sideIndexShift = 0
+        private var topScrollX = 0f
         private var flowY = 0f
         private var energy = 0f
         private var shapeAngle = 0f
@@ -752,6 +808,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private var opacityPercent = 80
         private var patternMode = PATTERN_REGULAR
         private var densityMode = DENSITY_NORMAL
+        private var sideCountMode = SIDE_COUNT_AUTO
         private var shapeMode = SHAPE_CIRCLE
 
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -807,7 +864,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             usableW = (w - safeLeft - safeRight).coerceAtLeast(100f)
             usableH = (h - safeTop - safeBottom).coerceAtLeast(100f)
 
-            val usableWDp = usableW / density
             val usableHDp = usableH / density
             isLandscape = w > h
 
@@ -817,40 +873,57 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 else -> 0
             }
 
+            fullEdgeDots = when (densityMode) {
+                DENSITY_LOW -> 4
+                DENSITY_HIGH -> 8
+                else -> 6
+            }
+
             if (isLandscape) {
-                if (usableHDp < 325f) {
-                    sideCols = if (densityMode == DENSITY_HIGH) 2 else 1
-                    sideRowsPerCol = (2 + densityBonus).coerceIn(2, 5)
-                } else {
-                    sideCols = 2
-                    sideRowsPerCol = ((usableHDp / 200f).roundToInt() + densityBonus).coerceIn(2, 6)
+                sideRowsPerCol = when (sideCountMode) {
+                    SIDE_COUNT_ONE -> 1
+                    SIDE_COUNT_TWO -> 2
+                    else -> if (usableHDp < 325f) {
+                        (2 + densityBonus).coerceIn(1, 4)
+                    } else {
+                        ((usableHDp / 200f).roundToInt() + densityBonus).coerceIn(2, 6)
+                    }
                 }
-                val baseWing = if (usableWDp >= 850f) 4 else 2
-                wingDots = (baseWing + if (densityMode == DENSITY_HIGH) 2 else if (densityMode == DENSITY_LOW) -1 else 0).coerceIn(1, 6)
-                sideBandW = minOf(usableW * 0.17f, dp(122f))
+                sideBandW = minOf(usableW * 0.19f, dp(136f))
                 topBandH = minOf(usableH * 0.15f, dp(58f))
-                sidePadY = usableH * 0.16f
-                sideSpanY = usableH * 0.68f
-                wingLeftStart = 0.14f
-                wingLeftEnd = 0.31f
-                wingRightStart = 0.69f
-                wingRightEnd = 0.86f
+                sidePadY = usableH * 0.15f
+                sideSpanY = usableH * 0.70f
             } else {
-                sideCols = 2
-                sideRowsPerCol = ((usableHDp / 245f).roundToInt() + densityBonus).coerceIn(2, 7)
-                wingDots = when (densityMode) {
-                    DENSITY_LOW -> 1
-                    DENSITY_HIGH -> 3
-                    else -> 2
+                sideRowsPerCol = when (sideCountMode) {
+                    SIDE_COUNT_ONE -> 1
+                    SIDE_COUNT_TWO -> 2
+                    else -> ((usableHDp / 245f).roundToInt() + densityBonus).coerceIn(2, 7)
                 }
-                sideBandW = minOf(usableW * 0.24f, dp(136f))
+                sideBandW = minOf(usableW * 0.27f, dp(148f))
                 topBandH = minOf(usableH * 0.11f, dp(88f))
                 sidePadY = usableH * 0.12f
                 sideSpanY = usableH * 0.76f
-                wingLeftStart = 0.18f
-                wingLeftEnd = 0.43f
-                wingRightStart = 0.57f
-                wingRightEnd = 0.82f
+            }
+
+            when (sideCountMode) {
+                SIDE_COUNT_ONE, SIDE_COUNT_TWO -> {
+                    sideStep = 0.74f
+                    sideFadeEdge = 0.28f
+                }
+                else -> when (densityMode) {
+                    DENSITY_LOW -> {
+                        sideStep = 0.74f
+                        sideFadeEdge = 0.28f
+                    }
+                    DENSITY_HIGH -> {
+                        sideStep = 0.34f
+                        sideFadeEdge = 0.16f
+                    }
+                    else -> {
+                        sideStep = 0.50f
+                        sideFadeEdge = 0.22f
+                    }
+                }
             }
         }
 
@@ -871,7 +944,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
 
         fun getSensitivityScale(): Float = sensitivityScale
-        fun getHorizontalRestStep(): Float = if (sideCols == 1) 1f else 2f
+        fun getSideStep(): Float = sideStep
+        fun getHorizontalScale(): Float =
+            if (usableW > 0f && sideBandW > 0f) (sideBandW / usableW).coerceIn(0.15f, 0.60f) else 0.35f
         fun getFadeAlpha(): Float = fadeAlpha
 
         fun setFadeAlpha(alpha: Float) {
@@ -888,14 +963,25 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             opacityPercent = prefs.getInt(KEY_OPACITY, 80).coerceIn(35, 100)
             patternMode = prefs.getString(KEY_PATTERN, PATTERN_REGULAR) ?: PATTERN_REGULAR
             densityMode = prefs.getString(KEY_DENSITY, DENSITY_NORMAL) ?: DENSITY_NORMAL
+            sideCountMode = prefs.getString(KEY_SIDE_COUNT, SIDE_COUNT_AUTO) ?: SIDE_COUNT_AUTO
             shapeMode = prefs.getString(KEY_SHAPE, SHAPE_CIRCLE) ?: SHAPE_CIRCLE
             isDarkDot = Color.luminance(dotColor) < 0.35f
             updateGridMetrics(width, height)
             invalidate()
         }
 
-        fun updateMotion(fx: Float, fy: Float, motionEnergy: Float, angle: Float, phase: Float) {
-            flowX = fx
+        fun updateMotion(
+            sideFx: Float,
+            indexShift: Int,
+            topFx: Float,
+            fy: Float,
+            motionEnergy: Float,
+            angle: Float,
+            phase: Float
+        ) {
+            sideScrollX = sideFx
+            sideIndexShift = indexShift
+            topScrollX = topFx
             flowY = fy
             energy = motionEnergy
             shapeAngle = angle
@@ -1017,86 +1103,79 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             val outerPad = dp(2.3f) * sizeScale
             val isDynamic = patternMode == PATTERN_DYNAMIC
 
-            // Zona Kiri & Kanan
+            // Zona Kiri & Kanan (infinite conveyor belt horizontal dengan hand-off overlap mulus)
             for (i in 0 until sideRowsPerCol) {
-                val dynDriftX = if (isDynamic) 0.06f * sin(dynamicPhase * 0.9f + i * 1.4f) else 0f
-                val dynDriftY = if (isDynamic) 0.03f * cos(dynamicPhase * 0.8f + i * 1.7f) else 0f
+                val dynDriftX = if (isDynamic) 0.04f * sin(dynamicPhase * 0.9f + i * 1.4f) else 0f
+                val dynDriftY = if (isDynamic) 0.025f * cos(dynamicPhase * 0.8f + i * 1.7f) else 0f
 
-                if (sideCols == 1) {
-                    val v = wrap01((i + 0.5f) / sideRowsPerCol + flowY * 0.55f + dynDriftY)
-                    val vFade = fastBand(v, 0.08f, 0.92f, 2.0f)
-                    val y = safeTop + sidePadY + v * sideSpanY
+                val baseV = when (sideRowsPerCol) {
+                    1 -> 0.50f
+                    2 -> if (i == 0) 0.30f else 0.70f
+                    else -> (i + 0.5f) / sideRowsPerCol
+                }
+                val v = wrap01(baseV + flowY * 0.55f + dynDriftY)
+                val vFade = fastBand(v, 0.08f, 0.92f, 1.8f)
+                val y = safeTop + sidePadY + v * sideSpanY
 
-                    val uL = wrap01(0.50f + flowX + dynDriftX)
-                    val xL = safeLeft + uL * sideBandW
-                    drawCueDot(canvas, xL, y, 3.3f, fastBand(uL, 0.20f, 0.80f, 2.2f) * vFade,
-                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, i * 3 + 1)
+                val uBase = when {
+                    sideCountMode == SIDE_COUNT_ONE -> 0.50f
+                    sideCountMode == SIDE_COUNT_TWO -> if (i == 0) 0.38f else 0.62f
+                    densityMode == DENSITY_LOW -> if (i % 2 == 0) 0.38f else 0.62f
+                    densityMode == DENSITY_HIGH -> if (i % 2 == 0) 0.16f else 0.33f
+                    else -> if (i % 2 == 0) 0.25f else 0.50f
+                }
 
-                    val uR = wrap01(0.50f - flowX - dynDriftX)
-                    val xR = (width - safeRight) - uR * sideBandW
-                    drawCueDot(canvas, xR, y, 3.3f, fastBand(uR, 0.20f, 0.80f, 2.2f) * vFade,
-                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, i * 3 + 2)
-                } else {
-                    val vOuter = wrap01((i + 0.25f) / sideRowsPerCol + flowY * 0.55f + dynDriftY)
-                    val vOuterFade = fastBand(vOuter, 0.08f, 0.92f, 2.0f)
-                    val yOuter = safeTop + sidePadY + vOuter * sideSpanY
+                for (k in -2..2) {
+                    // Kiri (scroll sinkron ke kanan saat sideScrollX naik)
+                    val uL = uBase + sideScrollX + k * sideStep + dynDriftX
+                    if (uL > 0f && uL < 1f) {
+                        val xL = safeLeft + uL * sideBandW
+                        val fadeL = fastBand(uL, sideFadeEdge, 1f - sideFadeEdge, 1.5f) * vFade
+                        val seedL = i * 31 + (k + sideIndexShift) * 7 + 1
+                        drawCueDot(
+                            canvas, xL, y, 3.25f - 0.45f * uL, fadeL,
+                            userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, seedL
+                        )
+                    }
 
-                    val uLO = wrap01(0.25f + flowX + dynDriftX)
-                    val xLO = safeLeft + uLO * sideBandW
-                    drawCueDot(canvas, xLO, yOuter, 3.35f - 0.55f * uLO, fastBand(uLO, 0.22f, 0.78f, 2.2f) * vOuterFade,
-                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, i * 4 + 1)
-
-                    val uRO = wrap01(0.25f - flowX - dynDriftX)
-                    val xRO = (width - safeRight) - uRO * sideBandW
-                    drawCueDot(canvas, xRO, yOuter, 3.35f - 0.55f * uRO, fastBand(uRO, 0.22f, 0.78f, 2.2f) * vOuterFade,
-                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, i * 4 + 2)
-
-                    val vInner = wrap01((i + 0.75f) / sideRowsPerCol + flowY * 0.55f - dynDriftY)
-                    val vInnerFade = fastBand(vInner, 0.08f, 0.92f, 2.0f)
-                    val yInner = safeTop + sidePadY + vInner * sideSpanY
-
-                    val uLI = wrap01(0.75f + flowX - dynDriftX)
-                    val xLI = safeLeft + uLI * sideBandW
-                    drawCueDot(canvas, xLI, yInner, 3.35f - 0.55f * uLI, fastBand(uLI, 0.22f, 0.78f, 2.2f) * vInnerFade,
-                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, i * 4 + 3)
-
-                    val uRI = wrap01(0.75f - flowX + dynDriftX)
-                    val xRI = (width - safeRight) - uRI * sideBandW
-                    drawCueDot(canvas, xRI, yInner, 3.35f - 0.55f * uRI, fastBand(uRI, 0.22f, 0.78f, 2.2f) * vInnerFade,
-                        userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, i * 4 + 4)
+                    // Kanan (scroll sinkron ke kanan saat sideScrollX naik)
+                    val uR = uBase - sideScrollX + k * sideStep - dynDriftX
+                    if (uR > 0f && uR < 1f) {
+                        val xR = (width - safeRight) - uR * sideBandW
+                        val fadeR = fastBand(uR, sideFadeEdge, 1f - sideFadeEdge, 1.5f) * vFade
+                        val seedR = i * 31 + (k - sideIndexShift) * 7 + 2
+                        drawCueDot(
+                            canvas, xR, y, 3.25f - 0.45f * uR, fadeR,
+                            userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, seedR
+                        )
+                    }
                 }
             }
 
-            // Zona Atas & Bawah
-            val leftWingSpan = (wingLeftEnd - wingLeftStart) * usableW
-            val rightWingSpan = (wingRightEnd - wingRightStart) * usableW
-            val wingEdgeZone = if (wingDots >= 4) 0.10f else 0.20f
-
+            // Zona Atas & Bawah (baris penuh kontinu kiri-ke-kanan, sinkron kecepatan piksel)
             val vT = wrap01(0.34f + flowY)
-            val vTFade = fastBand(vT, 0.16f, 0.66f, 2.2f)
+            val vTFade = fastBand(vT, 0.14f, 0.72f, 1.8f)
             val yT = safeTop + vT * topBandH
 
             val vB = wrap01(0.34f - flowY)
-            val vBFade = fastBand(vB, 0.16f, 0.66f, 2.2f)
+            val vBFade = fastBand(vB, 0.14f, 0.72f, 1.8f)
             val yB = (height - safeBottom) - vB * topBandH
 
-            for (p in 0 until wingDots) {
-                val baseLocal = (p + 0.5f) / wingDots
-                val dynWing = if (isDynamic) 0.05f * sin(dynamicPhase + p * 1.9f) else 0f
-                val localU = wrap01(baseLocal + flowX + dynWing)
-                val uFade = fastBand(localU, wingEdgeZone, 1f - wingEdgeZone, 2.2f)
+            for (p in 0 until fullEdgeDots) {
+                val baseU = (p + 0.5f) / fullEdgeDots
+                val dynWing = if (isDynamic) 0.03f * sin(dynamicPhase + p * 1.9f) else 0f
+                val u = wrap01(baseU + topScrollX + dynWing)
+                val uFade = fastBand(u, 0.08f, 0.92f, 1.5f)
+                val x = safeLeft + u * usableW
 
-                val xLeft = safeLeft + wingLeftStart * usableW + localU * leftWingSpan
-                val xRight = safeLeft + wingRightStart * usableW + localU * rightWingSpan
-
-                drawCueDot(canvas, xLeft, yT, 2.8f, vTFade * uFade,
-                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, 40 + p)
-                drawCueDot(canvas, xRight, yT, 2.8f, vTFade * uFade,
-                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, 50 + p)
-                drawCueDot(canvas, xLeft, yB, 2.8f, vBFade * uFade,
-                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, 60 + p)
-                drawCueDot(canvas, xRight, yB, 2.8f, vBFade * uFade,
-                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, 70 + p)
+                drawCueDot(
+                    canvas, x, yT, 2.8f, vTFade * uFade,
+                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, 40 + p
+                )
+                drawCueDot(
+                    canvas, x, yB, 2.8f, vBFade * uFade,
+                    userAlpha, r, g, b, shadowRgb, shadowShiftY, innerPad, outerPad, 70 + p
+                )
             }
         }
     }
