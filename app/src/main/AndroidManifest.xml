@@ -5,6 +5,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:allowBackup="false"
@@ -12,7 +15,7 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:label="TenangdiJalan"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
-                
+
         <activity
             android:name=".MainActivity"
             android:exported="true">
@@ -30,7 +33,8 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Motion sickness visual cues overlay" />
-            </service>
+        </service>
+
         <service
             android:name=".MotionTileService"
             android:exported="true"
@@ -39,7 +43,7 @@
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
-            </intent-filter>   
+            </intent-filter>
         </service>
     </application>
 </manifest>
