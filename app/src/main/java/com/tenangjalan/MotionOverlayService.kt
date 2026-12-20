@@ -126,6 +126,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private var shapeAngle = 0f
     private var dynamicPhase = 0f
     private var quietXTime = 0f
+    private var quietYTime = 0f
     private var motionEnergy = 0f
 
     // Parameter fisika dinamis sesuai preset
@@ -163,11 +164,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             loadTuningPreferences()
             updateAutoStartMonitor()
             if (::overlayView.isInitialized) {
-                val prevStep = overlayView.getSideStep()
+                val prevLayout = overlayView.getLayoutSignature()
                 overlayView.reloadPreferences()
-                if (abs(prevStep - overlayView.getSideStep()) > 0.001f) {
+                if (prevLayout != overlayView.getLayoutSignature()) {
                     sideScrollX = 0f
                     sideIndexShift = 0
+                    topScrollX = 0f
+                    flowY = 0f
+                    quietXTime = 0f
+                    quietYTime = 0f
                 }
                 isSettled = false
                 if (!manualPaused && softPaused) {
@@ -646,11 +651,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         } else {
             quietXTime += dt
         }
-        // Damping & batas kecepatan lebih longgar agar gerak panjang tetap ngalir mulus
         velX = (velX * exp(-(dampingX * 0.62f) * dt)).coerceIn(-maxVelX * 1.35f, maxVelX * 1.35f)
         dxSide += velX * dt
 
-        // Tunggu lebih lama (1.2 detik) sebelum menggeser halus ke titik istirahat simetris
         if (effAx == 0f && quietXTime > 1.2f) {
             val restDiff = if (sideScrollX < sideStep * 0.5f) -sideScrollX else sideStep - sideScrollX
             if (abs(restDiff) > 0.002f) {
@@ -675,13 +678,27 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             topScrollX = wrap01(topScrollX + dxSide * horizScale)
         }
 
-        // Vertikal: aliran kontinu
+        // Vertikal: aliran kontinu + balik halus ke posisi seimbang saat diam
         if (effAy != 0f) {
+            quietYTime = 0f
             velY += effAy * gainY * dt * sensScale
             isSettled = false
+        } else {
+            quietYTime += dt
         }
         velY = (velY * exp(-dampingY * dt)).coerceIn(-maxVelY, maxVelY)
-        flowY = wrap01(flowY + velY * dt)
+        var nextFlowY = wrap01(flowY + velY * dt)
+
+        if (effAy == 0f && quietYTime > 1.2f) {
+            val diffY = if (nextFlowY <= 0.5f) -nextFlowY else 1f - nextFlowY
+            if (abs(diffY) > 0.002f) {
+                nextFlowY = wrap01(nextFlowY + diffY * (1f - exp(-1.8f * dt)))
+                isSettled = false
+            } else {
+                nextFlowY = 0f
+            }
+        }
+        flowY = nextFlowY
 
         // Rotasi halus bentuk saat bergerak
         val velRot = velX * 65f + velY * 28f
@@ -695,10 +712,11 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val energySpeed = if (targetEnergy > motionEnergy) 14f else 7.5f
         motionEnergy += (dt * energySpeed).coerceAtMost(1f) * (targetEnergy - motionEnergy)
 
-        val restDist = if (sideScrollX < sideStep * 0.5f) sideScrollX else sideStep - sideScrollX
+        val restDistX = if (sideScrollX < sideStep * 0.5f) sideScrollX else sideStep - sideScrollX
+        val restDistY = if (flowY <= 0.5f) flowY else 1f - flowY
         if (effAx == 0f && effAy == 0f &&
             abs(velX) < 0.004f && abs(velY) < 0.003f &&
-            restDist < 0.004f && motionEnergy < 0.006f
+            restDistX < 0.004f && restDistY < 0.004f && motionEnergy < 0.006f
         ) {
             velX = 0f
             velY = 0f
@@ -708,6 +726,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 sideIndexShift -= 1
             }
             sideScrollX = 0f
+            flowY = 0f
             motionEnergy = 0f
             if (!isSettled) {
                 isSettled = true
@@ -781,10 +800,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private var safeBottom = dp(28f)
 
         private var isLandscape = false
-        private var sideRowsPerCol = 3
+        private var sideRowsPerCol = 5
         private var fullEdgeDots = 6
-        private var sideStep = 0.50f
-        private var sideFadeEdge = 0.22f
+        private var sideStep = 0.82f
+        private var sideFadeEdge = 0.18f
         private var usableW = 0f
         private var usableH = 0f
         private var sideBandW = 0f
@@ -864,14 +883,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             usableW = (w - safeLeft - safeRight).coerceAtLeast(100f)
             usableH = (h - safeTop - safeBottom).coerceAtLeast(100f)
 
-            val usableHDp = usableH / density
             isLandscape = w > h
-
-            val densityBonus = when (densityMode) {
-                DENSITY_LOW -> -1
-                DENSITY_HIGH -> 2
-                else -> 0
-            }
 
             fullEdgeDots = when (densityMode) {
                 DENSITY_LOW -> 4
@@ -879,50 +891,61 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 else -> 6
             }
 
-            if (isLandscape) {
-                sideRowsPerCol = when (sideCountMode) {
-                    SIDE_COUNT_ONE -> 1
-                    SIDE_COUNT_TWO -> 2
-                    else -> if (usableHDp < 325f) {
-                        (2 + densityBonus).coerceIn(1, 4)
-                    } else {
-                        ((usableHDp / 200f).roundToInt() + densityBonus).coerceIn(2, 6)
+            // Kerapatan mengatur banyaknya titik memanjang dari atas ke bawah
+            sideRowsPerCol = if (isLandscape) {
+                when (sideCountMode) {
+                    SIDE_COUNT_AUTO -> when (densityMode) {
+                        DENSITY_LOW -> 2
+                        DENSITY_HIGH -> 6
+                        else -> 4
+                    }
+                    else -> when (densityMode) {
+                        DENSITY_LOW -> 2
+                        DENSITY_HIGH -> 4
+                        else -> 3
                     }
                 }
-                sideBandW = minOf(usableW * 0.19f, dp(136f))
+            } else {
+                when (sideCountMode) {
+                    SIDE_COUNT_AUTO -> when (densityMode) {
+                        // Selalu genap agar pola zigzag luar-dalam tidak bentrok saat wrap
+                        DENSITY_LOW -> 4
+                        DENSITY_HIGH -> 8
+                        else -> 6
+                    }
+                    else -> when (densityMode) {
+                        DENSITY_LOW -> 3
+                        DENSITY_HIGH -> 7
+                        else -> 5
+                    }
+                }
+            }
+
+            if (isLandscape) {
+                sideBandW = minOf(usableW * 0.20f, dp(136f))
                 topBandH = minOf(usableH * 0.15f, dp(58f))
                 sidePadY = usableH * 0.15f
                 sideSpanY = usableH * 0.70f
             } else {
-                sideRowsPerCol = when (sideCountMode) {
-                    SIDE_COUNT_ONE -> 1
-                    SIDE_COUNT_TWO -> 2
-                    else -> ((usableHDp / 245f).roundToInt() + densityBonus).coerceIn(2, 7)
-                }
-                sideBandW = minOf(usableW * 0.27f, dp(148f))
+                sideBandW = minOf(usableW * 0.28f, dp(136f))
                 topBandH = minOf(usableH * 0.11f, dp(88f))
                 sidePadY = usableH * 0.12f
                 sideSpanY = usableH * 0.76f
             }
 
+            // Jumlah titik sisi mengatur banyaknya lajur/kolom vertikal (1 lurus, 2 sejajar, Otomatis zigzag)
             when (sideCountMode) {
-                SIDE_COUNT_ONE, SIDE_COUNT_TWO -> {
-                    sideStep = 0.74f
-                    sideFadeEdge = 0.28f
+                SIDE_COUNT_ONE -> {
+                    sideStep = 0.82f
+                    sideFadeEdge = 0.18f
                 }
-                else -> when (densityMode) {
-                    DENSITY_LOW -> {
-                        sideStep = 0.74f
-                        sideFadeEdge = 0.28f
-                    }
-                    DENSITY_HIGH -> {
-                        sideStep = 0.34f
-                        sideFadeEdge = 0.16f
-                    }
-                    else -> {
-                        sideStep = 0.50f
-                        sideFadeEdge = 0.22f
-                    }
+                SIDE_COUNT_TWO -> {
+                    sideStep = 0.42f
+                    sideFadeEdge = 0.16f
+                }
+                else -> {
+                    sideStep = 0.82f
+                    sideFadeEdge = 0.18f
                 }
             }
         }
@@ -945,6 +968,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         fun getSensitivityScale(): Float = sensitivityScale
         fun getSideStep(): Float = sideStep
+        fun getLayoutSignature(): String = "$sideCountMode|$densityMode"
         fun getHorizontalScale(): Float =
             if (usableW > 0f && sideBandW > 0f) (sideBandW / usableW).coerceIn(0.15f, 0.60f) else 0.35f
         fun getFadeAlpha(): Float = fadeAlpha
@@ -1103,30 +1127,24 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             val outerPad = dp(2.3f) * sizeScale
             val isDynamic = patternMode == PATTERN_DYNAMIC
 
-            // Zona Kiri & Kanan (infinite conveyor belt horizontal dengan hand-off overlap mulus)
+            // Zona Kiri & Kanan (1 lajur lurus / 2 lajur sejajar / Otomatis zigzag)
             for (i in 0 until sideRowsPerCol) {
                 val dynDriftX = if (isDynamic) 0.04f * sin(dynamicPhase * 0.9f + i * 1.4f) else 0f
                 val dynDriftY = if (isDynamic) 0.025f * cos(dynamicPhase * 0.8f + i * 1.7f) else 0f
 
-                val baseV = when (sideRowsPerCol) {
-                    1 -> 0.50f
-                    2 -> if (i == 0) 0.30f else 0.70f
-                    else -> (i + 0.5f) / sideRowsPerCol
-                }
+                val baseV = (i + 0.5f) / sideRowsPerCol
                 val v = wrap01(baseV + flowY * 0.55f + dynDriftY)
                 val vFade = fastBand(v, 0.08f, 0.92f, 1.8f)
                 val y = safeTop + sidePadY + v * sideSpanY
 
-                val uBase = when {
-                    sideCountMode == SIDE_COUNT_ONE -> 0.50f
-                    sideCountMode == SIDE_COUNT_TWO -> if (i == 0) 0.38f else 0.62f
-                    densityMode == DENSITY_LOW -> if (i % 2 == 0) 0.38f else 0.62f
-                    densityMode == DENSITY_HIGH -> if (i % 2 == 0) 0.16f else 0.33f
-                    else -> if (i % 2 == 0) 0.25f else 0.50f
+                val uBase = when (sideCountMode) {
+                    SIDE_COUNT_ONE -> 0.24f
+                    SIDE_COUNT_TWO -> 0.20f
+                    else -> if (i % 2 == 0) 0.22f else 0.58f
                 }
 
                 for (k in -2..2) {
-                    // Kiri (scroll sinkron ke kanan saat sideScrollX naik)
+                    // Kiri
                     val uL = uBase + sideScrollX + k * sideStep + dynDriftX
                     if (uL > 0f && uL < 1f) {
                         val xL = safeLeft + uL * sideBandW
@@ -1138,7 +1156,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                         )
                     }
 
-                    // Kanan (scroll sinkron ke kanan saat sideScrollX naik)
+                    // Kanan
                     val uR = uBase - sideScrollX + k * sideStep - dynDriftX
                     if (uR > 0f && uR < 1f) {
                         val xR = (width - safeRight) - uR * sideBandW
