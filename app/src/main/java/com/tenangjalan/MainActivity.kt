@@ -38,7 +38,9 @@ import android.widget.SeekBar
 import android.widget.Space
 import android.widget.Switch
 import android.widget.TextView
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 class MainActivity : Activity(), LocationListener {
 
@@ -49,6 +51,7 @@ class MainActivity : Activity(), LocationListener {
         const val ACTION_UPDATE_STYLE = "com.tenangjalan.UPDATE_STYLE"
         private const val REQ_NOTIF_PERMISSION = 101
         private const val REQ_LOCATION_PERMISSION = 102
+        private const val REQ_LOCATION_AUTO_START = 103
 
         @Volatile
         var isRunning: Boolean = false
@@ -65,7 +68,26 @@ class MainActivity : Activity(), LocationListener {
     private val presetOptions = listOf(
         MotionPreset(MotionOverlayService.PRESET_SMOOTH, "Halus", opacity = 55, size = 75, sensitivity = 65),
         MotionPreset(MotionOverlayService.PRESET_BALANCED, "Seimbang", opacity = 80, size = 100, sensitivity = 100),
-        MotionPreset(MotionOverlayService.PRESET_RESPONSIVE, "Responsif", opacity = 95, size = 115, sensitivity = 145)
+        MotionPreset(MotionOverlayService.PRESET_RESPONSIVE, "Responsif", opacity = 95, size = 125, sensitivity = 145)
+    )
+
+    private val patternOptions = listOf(
+        MotionOverlayService.PATTERN_REGULAR to "Regular",
+        MotionOverlayService.PATTERN_DYNAMIC to "Dynamic"
+    )
+
+    private val densityOptions = listOf(
+        MotionOverlayService.DENSITY_LOW to "Sedikit",
+        MotionOverlayService.DENSITY_NORMAL to "Normal",
+        MotionOverlayService.DENSITY_HIGH to "Banyak"
+    )
+
+    private val shapeOptions = listOf(
+        MotionOverlayService.SHAPE_CIRCLE to "Bulat",
+        MotionOverlayService.SHAPE_SQUARE to "Kotak",
+        MotionOverlayService.SHAPE_TRIANGLE to "Segitiga",
+        MotionOverlayService.SHAPE_DIAMOND to "Wajik",
+        MotionOverlayService.SHAPE_STAR to "Bintang"
     )
 
     private val swatchOptions = listOf(
@@ -81,7 +103,11 @@ class MainActivity : Activity(), LocationListener {
     private var dotSize = 100
     private var dotSensitivity = 100
     private var selectedPreset = MotionOverlayService.PRESET_BALANCED
+    private var selectedPattern = MotionOverlayService.PATTERN_REGULAR
+    private var selectedDensity = MotionOverlayService.DENSITY_NORMAL
+    private var selectedShape = MotionOverlayService.SHAPE_CIRCLE
     private var smartPauseEnabled = true
+    private var autoStartEnabled = false
 
     private var locationManager: LocationManager? = null
     private var isLocationListening = false
@@ -94,6 +120,7 @@ class MainActivity : Activity(), LocationListener {
     private lateinit var batteryStatusText: TextView
     private lateinit var batteryActionBtn: TextView
     private lateinit var smartPauseSwitch: Switch
+    private lateinit var autoStartSwitch: Switch
 
     private lateinit var speedValueText: TextView
     private lateinit var speedHintText: TextView
@@ -108,6 +135,9 @@ class MainActivity : Activity(), LocationListener {
 
     private val swatchRings = mutableListOf<Pair<Int, View>>()
     private val presetButtons = mutableListOf<Pair<String, TextView>>()
+    private val patternButtons = mutableListOf<Pair<String, TextView>>()
+    private val densityButtons = mutableListOf<Pair<String, TextView>>()
+    private val shapeButtons = mutableListOf<Pair<String, TextView>>()
     private var isUpdatingProgrammatically = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -149,11 +179,11 @@ class MainActivity : Activity(), LocationListener {
         content.addView(buildSpeedCard())
         content.addView(spacer(14f))
 
-        // --- Settings Card (Preview + Preset + Swatch + 3 Sliders) ---
+        // --- Settings Card (Preview + Warna + Bentuk + Pola + Kerapatan + Preset + 3 Sliders) ---
         content.addView(buildSettingsCard())
         content.addView(spacer(14f))
 
-        // --- Smart Pause & Battery Optimization Card ---
+        // --- Smart Pause, Auto-Start & Battery Optimization Card ---
         content.addView(buildStabilityCard())
 
         // --- Spacer agar footer selalu nempel rapi di bawah ---
@@ -167,7 +197,6 @@ class MainActivity : Activity(), LocationListener {
         )
         content.addView(spacer(22f))
 
-        // --- Footer (hanya tampil di dalam aplikasi TenangdiJalan) ---
         val footer = TextView(this).apply {
             text = "Created by Maru"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -196,6 +225,9 @@ class MainActivity : Activity(), LocationListener {
         setupEdgeToEdge()
         content.requestApplyInsets()
         updatePresetHighlights()
+        updatePatternHighlights()
+        updateDensityHighlights()
+        updateShapeHighlights()
         updateSwatchHighlights()
         updatePreview()
         refreshStatusUI()
@@ -413,7 +445,7 @@ class MainActivity : Activity(), LocationListener {
             background = pillBg(Color.parseColor("#2F80ED"), Color.argb(80, 255, 255, 255))
             isClickable = true
             isFocusable = true
-            setOnClickListener { requestLocationPermission() }
+            setOnClickListener { requestLocationPermission(REQ_LOCATION_PERMISSION) }
         }
 
         row.addView(leftCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -425,7 +457,6 @@ class MainActivity : Activity(), LocationListener {
     private fun buildSettingsCard(): LinearLayout {
         val card = glassCard(paddingDp = 18f)
 
-        // Header baris pengaturan + Reset
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -456,7 +487,7 @@ class MainActivity : Activity(), LocationListener {
         previewView = DotPreviewView(this)
         card.addView(
             previewView,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(56f))
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(64f))
         )
         card.addView(spacer(16f))
 
@@ -502,8 +533,7 @@ class MainActivity : Activity(), LocationListener {
                     setStroke(dp(1f), Color.argb(65, 255, 255, 255))
                 }
             }
-            val innerLp = FrameLayout.LayoutParams(dp(26f), dp(26f), Gravity.CENTER)
-            ring.addView(innerDot, innerLp)
+            ring.addView(innerDot, FrameLayout.LayoutParams(dp(26f), dp(26f), Gravity.CENTER))
             swatchRings.add(colorValue to ring)
 
             val ringLp = LinearLayout.LayoutParams(dp(38f), dp(38f)).apply {
@@ -512,6 +542,61 @@ class MainActivity : Activity(), LocationListener {
             swatchRow.addView(ring, ringLp)
         }
         card.addView(swatchRow, matchWrap())
+        card.addView(divider())
+
+        // Bentuk Titik
+        addSegmentedRow(
+            parent = card,
+            title = "Bentuk titik",
+            options = shapeOptions,
+            targetList = shapeButtons,
+            textSizeSp = 11.5f
+        ) { id ->
+            selectedShape = id
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(MotionOverlayService.KEY_SHAPE, selectedShape)
+                .apply()
+            updateShapeHighlights()
+            updatePreview()
+            notifyStyleUpdated()
+        }
+        card.addView(divider())
+
+        // Pola Gerak (Regular vs Dynamic)
+        addSegmentedRow(
+            parent = card,
+            title = "Pola gerak",
+            options = patternOptions,
+            targetList = patternButtons,
+            textSizeSp = 13f
+        ) { id ->
+            selectedPattern = id
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(MotionOverlayService.KEY_PATTERN, selectedPattern)
+                .apply()
+            updatePatternHighlights()
+            notifyStyleUpdated()
+        }
+        card.addView(divider())
+
+        // Kerapatan Titik (More Dots)
+        addSegmentedRow(
+            parent = card,
+            title = "Kerapatan titik",
+            options = densityOptions,
+            targetList = densityButtons,
+            textSizeSp = 13f
+        ) { id ->
+            selectedDensity = id
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(MotionOverlayService.KEY_DENSITY, selectedDensity)
+                .apply()
+            updateDensityHighlights()
+            notifyStyleUpdated()
+        }
         card.addView(divider())
 
         // Preset Profil Kendaraan (Halus | Seimbang | Responsif)
@@ -534,36 +619,17 @@ class MainActivity : Activity(), LocationListener {
         card.addView(presetHeader, matchWrap())
         card.addView(spacer(10f))
 
-        val presetRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(999f)
-                setColor(Color.argb(24, 255, 255, 255))
-                setStroke(dp(1f), Color.argb(30, 255, 255, 255))
-            }
-        }
+        val presetRow = segmentedContainer()
         presetButtons.clear()
         for (preset in presetOptions) {
-            val btn = TextView(this).apply {
-                text = preset.label
-                gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setPadding(dp(8f), dp(9f), dp(8f), dp(9f))
-                isClickable = true
-                isFocusable = true
-                setOnClickListener { applyPreset(preset) }
-            }
+            val btn = segmentedItem(preset.label, 13f) { applyPreset(preset) }
             presetButtons.add(preset.id to btn)
             presetRow.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         }
         card.addView(presetRow, matchWrap())
         card.addView(divider())
 
-        // Slider 1: Transparansi (35% - 100%, 100% = solid penuh)
+        // Slider 1: Transparansi (35% - 100%)
         opacitySeekBar = addSliderRow(
             parent = card,
             title = "Transparansi",
@@ -578,12 +644,12 @@ class MainActivity : Activity(), LocationListener {
         )
         card.addView(divider())
 
-        // Slider 2: Ukuran titik (40% - 180%)
+        // Slider 2: Ukuran titik (40% - 230%)
         sizeSeekBar = addSliderRow(
             parent = card,
             title = "Ukuran titik",
             minValue = 40,
-            maxValue = 180,
+            maxValue = 230,
             initialValue = dotSize,
             formatValue = { v -> "$v%" },
             onValueChanged = { v ->
@@ -628,9 +694,7 @@ class MainActivity : Activity(), LocationListener {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val pauseCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        val pauseCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val pauseTitle = TextView(this).apply {
             text = "Smart Pause"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
@@ -661,14 +725,48 @@ class MainActivity : Activity(), LocationListener {
         card.addView(pauseRow, matchWrap())
         card.addView(divider())
 
-        // Row 2: Optimasi Baterai (HyperOS / MIUI)
+        // Row 2: Auto-Start di Kendaraan (Opt-in + Dialog konfirmasi baterai/izin)
+        val autoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val autoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val autoTitle = TextView(this).apply {
+            text = "Auto-Start di kendaraan"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        val autoHint = TextView(this).apply {
+            text = "Pantau gerak GPS saat standby (lebih boros baterai)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.argb(150, 220, 228, 242))
+        }
+        autoCol.addView(autoTitle)
+        autoCol.addView(autoHint)
+
+        autoStartSwitch = Switch(this).apply {
+            isChecked = autoStartEnabled
+            setOnCheckedChangeListener { _, isChecked ->
+                if (isUpdatingProgrammatically) return@setOnCheckedChangeListener
+                if (isChecked) {
+                    showAutoStartConfirmDialog()
+                } else {
+                    setAutoStartEnabled(false)
+                }
+            }
+        }
+        autoRow.addView(autoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        autoRow.addView(autoStartSwitch)
+        card.addView(autoRow, matchWrap())
+        card.addView(divider())
+
+        // Row 3: Optimasi Baterai (HyperOS / MIUI)
         val batteryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val batteryCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        val batteryCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val batteryTitle = TextView(this).apply {
             text = "Baterai latar belakang"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
@@ -698,6 +796,104 @@ class MainActivity : Activity(), LocationListener {
         card.addView(batteryRow, matchWrap())
 
         return card
+    }
+
+    private fun showAutoStartConfirmDialog() {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Aktifkan Auto-Start di kendaraan?")
+            .setMessage(
+                "Fitur ini memantau kecepatan GPS secara berkala saat overlay sedang standby/dijeda " +
+                    "agar otomatis aktif kembali begitu kendaraan bergerak (~10 km/h ke atas).\n\n" +
+                    "• Konsumsi baterai sedikit lebih tinggi.\n" +
+                    "• Membutuhkan izin lokasi.\n" +
+                    "• Akurasi bisa berkurang di terowongan atau KRL."
+            )
+            .setPositiveButton("Aktifkan") { _, _ ->
+                if (hasLocationPermission()) {
+                    setAutoStartEnabled(true)
+                } else {
+                    setAutoStartCheckedSilently(false)
+                    requestLocationPermission(REQ_LOCATION_AUTO_START)
+                }
+            }
+            .setNegativeButton("Batal") { _, _ ->
+                setAutoStartCheckedSilently(false)
+            }
+            .setOnCancelListener {
+                setAutoStartCheckedSilently(false)
+            }
+            .show()
+    }
+
+    private fun setAutoStartCheckedSilently(checked: Boolean) {
+        isUpdatingProgrammatically = true
+        autoStartSwitch.isChecked = checked
+        isUpdatingProgrammatically = false
+    }
+
+    private fun setAutoStartEnabled(enabled: Boolean) {
+        autoStartEnabled = enabled
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(MotionOverlayService.KEY_AUTO_START, enabled)
+            .apply()
+        setAutoStartCheckedSilently(enabled)
+        notifyStyleUpdated()
+    }
+
+    private fun addSegmentedRow(
+        parent: LinearLayout,
+        title: String,
+        options: List<Pair<String, String>>,
+        targetList: MutableList<Pair<String, TextView>>,
+        textSizeSp: Float,
+        onSelect: (String) -> Unit
+    ) {
+        val label = TextView(this).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        parent.addView(label, matchWrap())
+        parent.addView(spacer(10f))
+
+        val row = segmentedContainer()
+        targetList.clear()
+        for ((id, text) in options) {
+            val btn = segmentedItem(text, textSizeSp) { onSelect(id) }
+            targetList.add(id to btn)
+            row.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        parent.addView(row, matchWrap())
+    }
+
+    private fun segmentedContainer(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setColor(Color.argb(24, 255, 255, 255))
+                setStroke(dp(1f), Color.argb(30, 255, 255, 255))
+            }
+        }
+    }
+
+    private fun segmentedItem(label: String, textSizeSp: Float, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            maxLines = 1
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(4f), dp(9f), dp(4f), dp(9f))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun addSliderRow(
@@ -852,9 +1048,13 @@ class MainActivity : Activity(), LocationListener {
             checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun requestLocationPermission() {
+    private fun requestLocationPermission(requestCode: Int) {
         if (hasLocationPermission()) {
-            startSpeedUpdatesIfPermitted()
+            if (requestCode == REQ_LOCATION_AUTO_START) {
+                setAutoStartEnabled(true)
+            } else {
+                startSpeedUpdatesIfPermitted()
+            }
             return
         }
         requestPermissions(
@@ -862,7 +1062,7 @@ class MainActivity : Activity(), LocationListener {
                 Manifest.permission.ACCESS_FINE_LOCATION,
                 Manifest.permission.ACCESS_COARSE_LOCATION
             ),
-            REQ_LOCATION_PERMISSION
+            requestCode
         )
     }
 
@@ -996,6 +1196,14 @@ class MainActivity : Activity(), LocationListener {
             REQ_LOCATION_PERMISSION -> {
                 startSpeedUpdatesIfPermitted()
             }
+            REQ_LOCATION_AUTO_START -> {
+                if (hasLocationPermission()) {
+                    setAutoStartEnabled(true)
+                    startSpeedUpdatesIfPermitted()
+                } else {
+                    setAutoStartEnabled(false)
+                }
+            }
         }
     }
 
@@ -1018,7 +1226,11 @@ class MainActivity : Activity(), LocationListener {
         if (isRunning && MotionOverlayService.isPaused) {
             dotColor = Color.parseColor("#F2C94C")
             statusTitle.text = "Dijeda"
-            statusHint.text = "Ketuk Lanjutkan untuk menampilkan titik lagi"
+            statusHint.text = if (autoStartEnabled) {
+                "Auto-start memantau gerak kendaraan"
+            } else {
+                "Ketuk Lanjutkan untuk menampilkan titik lagi"
+            }
             toggleButton.text = "Lanjutkan Overlay"
             toggleButton.setTextColor(Color.WHITE)
             toggleButton.background = pillBg(
@@ -1068,11 +1280,18 @@ class MainActivity : Activity(), LocationListener {
         val legacy = prefs.getInt(KEY_INTENSITY, 100)
         selectedColor = prefs.getInt(KEY_COLOR, Color.WHITE)
         dotOpacity = prefs.getInt(MotionOverlayService.KEY_OPACITY, 80).coerceIn(35, 100)
-        dotSize = prefs.getInt(MotionOverlayService.KEY_SIZE, legacy).coerceIn(40, 180)
+        dotSize = prefs.getInt(MotionOverlayService.KEY_SIZE, legacy).coerceIn(40, 230)
         dotSensitivity = prefs.getInt(MotionOverlayService.KEY_SENSITIVITY, legacy).coerceIn(40, 180)
         selectedPreset = prefs.getString(MotionOverlayService.KEY_PRESET, MotionOverlayService.PRESET_BALANCED)
             ?: MotionOverlayService.PRESET_BALANCED
+        selectedPattern = prefs.getString(MotionOverlayService.KEY_PATTERN, MotionOverlayService.PATTERN_REGULAR)
+            ?: MotionOverlayService.PATTERN_REGULAR
+        selectedDensity = prefs.getString(MotionOverlayService.KEY_DENSITY, MotionOverlayService.DENSITY_NORMAL)
+            ?: MotionOverlayService.DENSITY_NORMAL
+        selectedShape = prefs.getString(MotionOverlayService.KEY_SHAPE, MotionOverlayService.SHAPE_CIRCLE)
+            ?: MotionOverlayService.SHAPE_CIRCLE
         smartPauseEnabled = prefs.getBoolean(MotionOverlayService.KEY_SMART_PAUSE, true)
+        autoStartEnabled = prefs.getBoolean(MotionOverlayService.KEY_AUTO_START, false)
     }
 
     private fun applyPreset(preset: MotionPreset) {
@@ -1124,13 +1343,22 @@ class MainActivity : Activity(), LocationListener {
 
     private fun resetPreferences() {
         selectedColor = Color.WHITE
+        selectedPattern = MotionOverlayService.PATTERN_REGULAR
+        selectedDensity = MotionOverlayService.DENSITY_NORMAL
+        selectedShape = MotionOverlayService.SHAPE_CIRCLE
         val defaultPreset = presetOptions.first { it.id == MotionOverlayService.PRESET_BALANCED }
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putInt(KEY_COLOR, selectedColor)
             .putInt(KEY_INTENSITY, 100)
+            .putString(MotionOverlayService.KEY_PATTERN, selectedPattern)
+            .putString(MotionOverlayService.KEY_DENSITY, selectedDensity)
+            .putString(MotionOverlayService.KEY_SHAPE, selectedShape)
             .apply()
         applyPreset(defaultPreset)
+        updatePatternHighlights()
+        updateDensityHighlights()
+        updateShapeHighlights()
         updateSwatchHighlights()
     }
 
@@ -1139,11 +1367,9 @@ class MainActivity : Activity(), LocationListener {
         sendBroadcast(intent)
     }
 
-    private fun updatePresetHighlights() {
-        val label = presetOptions.firstOrNull { it.id == selectedPreset }?.label ?: "Kustom"
-        presetStatusLabel.text = label
-        for ((id, btn) in presetButtons) {
-            if (id == selectedPreset) {
+    private fun highlightSegment(buttons: List<Pair<String, TextView>>, activeId: String) {
+        for ((id, btn) in buttons) {
+            if (id == activeId) {
                 btn.setTextColor(Color.WHITE)
                 btn.background = pillBg(Color.parseColor("#2F80ED"), Color.argb(80, 255, 255, 255))
             } else {
@@ -1152,6 +1378,16 @@ class MainActivity : Activity(), LocationListener {
             }
         }
     }
+
+    private fun updatePresetHighlights() {
+        val label = presetOptions.firstOrNull { it.id == selectedPreset }?.label ?: "Kustom"
+        presetStatusLabel.text = label
+        highlightSegment(presetButtons, selectedPreset)
+    }
+
+    private fun updatePatternHighlights() = highlightSegment(patternButtons, selectedPattern)
+    private fun updateDensityHighlights() = highlightSegment(densityButtons, selectedDensity)
+    private fun updateShapeHighlights() = highlightSegment(shapeButtons, selectedShape)
 
     private fun updateSwatchHighlights() {
         val name = swatchOptions.firstOrNull { it.second == selectedColor }?.first ?: "Kustom"
@@ -1170,7 +1406,7 @@ class MainActivity : Activity(), LocationListener {
     }
 
     private fun updatePreview() {
-        previewView.setStyle(selectedColor, dotOpacity, dotSize / 100f)
+        previewView.setStyle(selectedColor, dotOpacity, dotSize / 100f, selectedShape)
     }
 
     private fun glassCard(paddingDp: Float): LinearLayout {
@@ -1344,6 +1580,8 @@ class MainActivity : Activity(), LocationListener {
     private class DotPreviewView(context: Context) : View(context) {
         private val density = resources.displayMetrics.density
         private val clipPath = Path()
+        private val shapePath = Path()
+        private val shapeRect = RectF()
         private val rect = RectF()
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1358,15 +1596,56 @@ class MainActivity : Activity(), LocationListener {
         private var dotColor = Color.WHITE
         private var opacityPercent = 80
         private var sizeScale = 1f
+        private var shapeMode = MotionOverlayService.SHAPE_CIRCLE
 
         private val sampleXs = floatArrayOf(0.10f, 0.23f, 0.43f, 0.57f, 0.77f, 0.90f)
         private val sampleBaseDp = floatArrayOf(2.8f, 3.6f, 3.2f, 2.7f, 3.6f, 2.8f)
 
-        fun setStyle(color: Int, opacity: Int, size: Float) {
+        fun setStyle(color: Int, opacity: Int, size: Float, shape: String) {
             dotColor = color
             opacityPercent = opacity.coerceIn(35, 100)
-            sizeScale = size.coerceIn(0.4f, 1.8f)
+            sizeScale = size.coerceIn(0.4f, 2.3f)
+            shapeMode = shape
             invalidate()
+        }
+
+        private fun buildShapePath(radius: Float) {
+            shapePath.reset()
+            when (shapeMode) {
+                MotionOverlayService.SHAPE_SQUARE -> {
+                    val c = radius * 0.28f
+                    shapeRect.set(-radius, -radius, radius, radius)
+                    shapePath.addRoundRect(shapeRect, c, c, Path.Direction.CW)
+                }
+                MotionOverlayService.SHAPE_TRIANGLE -> {
+                    for (i in 0 until 3) {
+                        val a = Math.toRadians((i * 120 - 90).toDouble())
+                        val px = (cos(a) * radius * 1.18f).toFloat()
+                        val py = (sin(a) * radius * 1.18f).toFloat()
+                        if (i == 0) shapePath.moveTo(px, py) else shapePath.lineTo(px, py)
+                    }
+                    shapePath.close()
+                }
+                MotionOverlayService.SHAPE_DIAMOND -> {
+                    shapePath.moveTo(0f, -radius * 1.18f)
+                    shapePath.lineTo(radius * 0.92f, 0f)
+                    shapePath.lineTo(0f, radius * 1.18f)
+                    shapePath.lineTo(-radius * 0.92f, 0f)
+                    shapePath.close()
+                }
+                MotionOverlayService.SHAPE_STAR -> {
+                    val outer = radius * 1.24f
+                    val inner = radius * 0.54f
+                    for (i in 0 until 10) {
+                        val r = if (i % 2 == 0) outer else inner
+                        val a = Math.toRadians((i * 36 - 90).toDouble())
+                        val px = (cos(a) * r).toFloat()
+                        val py = (sin(a) * r).toFloat()
+                        if (i == 0) shapePath.moveTo(px, py) else shapePath.lineTo(px, py)
+                    }
+                    shapePath.close()
+                }
+            }
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1382,7 +1661,6 @@ class MainActivity : Activity(), LocationListener {
             canvas.save()
             canvas.clipPath(clipPath)
 
-            // 3 zona contoh: app gelap, app warna-warni, app terang
             bgPaint.color = Color.parseColor("#10141E")
             canvas.drawRect(0f, 0f, w / 3f, h, bgPaint)
             bgPaint.color = Color.parseColor("#2F69B0")
@@ -1405,14 +1683,32 @@ class MainActivity : Activity(), LocationListener {
             val shiftY = 0.6f * sizeScale * density
             val innerPad = 1.0f * sizeScale * density
             val outerPad = 2.2f * sizeScale * density
-            val maxRadius = h * 0.28f
+            val maxRadius = h * 0.30f
 
             for (i in sampleXs.indices) {
                 val radius = (sampleBaseDp[i] * sizeScale * density).coerceAtMost(maxRadius)
                 val x = sampleXs[i] * w
-                canvas.drawCircle(x, cy + shiftY, radius + outerPad, shadowOuter)
-                canvas.drawCircle(x, cy + shiftY, radius + innerPad, shadowInner)
-                canvas.drawCircle(x, cy, radius, paint)
+                if (shapeMode == MotionOverlayService.SHAPE_CIRCLE) {
+                    canvas.drawCircle(x, cy + shiftY, radius + outerPad, shadowOuter)
+                    canvas.drawCircle(x, cy + shiftY, radius + innerPad, shadowInner)
+                    canvas.drawCircle(x, cy, radius, paint)
+                } else {
+                    canvas.save()
+                    canvas.translate(x, cy)
+                    canvas.rotate((i - 2.5f) * 10f)
+
+                    canvas.save()
+                    canvas.translate(0f, shiftY)
+                    buildShapePath(radius + outerPad)
+                    canvas.drawPath(shapePath, shadowOuter)
+                    buildShapePath(radius + innerPad)
+                    canvas.drawPath(shapePath, shadowInner)
+                    canvas.restore()
+
+                    buildShapePath(radius)
+                    canvas.drawPath(shapePath, paint)
+                    canvas.restore()
+                }
             }
             canvas.restore()
 
