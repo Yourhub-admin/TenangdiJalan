@@ -9,8 +9,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
@@ -41,8 +39,8 @@ import android.widget.SeekBar
 import android.widget.Space
 import android.widget.Switch
 import android.widget.TextView
+import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
@@ -53,65 +51,80 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 internal class SmoothExtrudeState {
+    companion object {
+        const val MAX_SAMPLES = 48
+        const val LAYER_COUNT = 6
+    }
+
+    // Indeks 0 adalah titik histori terbaru di belakang posisi dot sekarang (0f, 0f)
+    val offX = FloatArray(MAX_SAMPLES)
+    val offY = FloatArray(MAX_SAMPLES)
+    val ageSec = FloatArray(MAX_SAMPLES)
+    var sampleCount: Int = 0
+    var timeSincePushSec: Float = 0f
+
+    var lastMoveDirX: Float = 0f
+    var lastMoveDirY: Float = 0f
+
     var smoothVx: Float = 0f
     var smoothVy: Float = 0f
     var velocityInitialized: Boolean = false
     var energy: Float = 0f
-    var lastDirX: Float = 0f
-    var lastDirY: Float = 0f
+
+    // 6 layer Path dibangun sekali per frame lalu dipakai ulang untuk semua dot di layar
+    val layerPaths = Array(LAYER_COUNT) { Path() }
+    var hasRenderablePath: Boolean = false
+    var effectiveTailLenPx: Float = 0f
 
     fun reset() {
+        sampleCount = 0
+        timeSincePushSec = 0f
+        lastMoveDirX = 0f
+        lastMoveDirY = 0f
         smoothVx = 0f
         smoothVy = 0f
         velocityInitialized = false
         energy = 0f
-        lastDirX = 0f
-        lastDirY = 0f
+        hasRenderablePath = false
+        effectiveTailLenPx = 0f
+        for (i in 0 until LAYER_COUNT) layerPaths[i].reset()
     }
 }
 
-// Engine extrude baru (reusable nanti untuk MotionOverlayService.kt tanpa ubah nama lama dulu)
+// Engine path-tracing ribbon tipis (shared internal untuk MainActivity & MotionOverlayService)
 internal object SmoothExtrudeRenderer {
-    private var cachedColorRgb = Int.MIN_VALUE
-    private var cachedGradient: LinearGradient? = null
-    private val localMatrix = Matrix()
-    private val tailPath = Path()
-
-    private fun ensureGradient(dotColorRgb: Int): LinearGradient {
-        val existing = cachedGradient
-        if (existing != null && cachedColorRgb == dotColorRgb) return existing
-        val r = Color.red(dotColorRgb)
-        val g = Color.green(dotColorRgb)
-        val b = Color.blue(dotColorRgb)
-        val grad = LinearGradient(
-            0f, 0f, -1f, 0f,
-            intArrayOf(
-                Color.argb(255, r, g, b),
-                Color.argb(165, r, g, b),
-                Color.argb(52, r, g, b),
-                Color.argb(0, r, g, b)
-            ),
-            floatArrayOf(0f, 0.34f, 0.70f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        cachedColorRgb = dotColorRgb
-        cachedGradient = grad
-        return grad
-    }
+    private val LEN_FRACS = floatArrayOf(1.00f, 0.82f, 0.64f, 0.46f, 0.30f, 0.16f)
+    private val WIDTH_FRACS = floatArrayOf(0.22f, 0.36f, 0.50f, 0.66f, 0.82f, 1.00f)
+    private val TARGET_CUM_ALPHA = floatArrayOf(0.12f, 0.26f, 0.42f, 0.60f, 0.80f, 1.00f)
 
     fun update(
         state: SmoothExtrudeState,
+        dxPx: Float,
+        dyPx: Float,
         vxPx: Float,
         vyPx: Float,
         dtSec: Float,
         density: Float,
         enabled: Boolean,
-        mode: String
+        mode: String,
+        intensityPercent: Int
     ) {
+        if (!enabled) {
+            state.reset()
+            return
+        }
+
         val dt = dtSec.coerceIn(0.001f, 0.05f)
         val safeDensity = density.coerceAtLeast(0.08f)
-        val speed = hypot(vxPx, vyPx)
+        val intensity = intensityPercent.coerceIn(
+            MotionOverlayService.MIN_EXTRUDE_INTENSITY,
+            MotionOverlayService.MAX_EXTRUDE_INTENSITY
+        ) / 100f
 
+        // Jangka histori sedikit lebih panjang di intensitas tinggi agar gerak pelan tetap terbaca
+        val maxAgeSec = 0.34f + 0.20f * intensity
+
+        val speed = hypot(vxPx, vyPx)
         if (!state.velocityInitialized) {
             state.smoothVx = vxPx
             state.smoothVy = vyPx
@@ -122,64 +135,190 @@ internal object SmoothExtrudeRenderer {
         val dvy = vyPx - state.smoothVy
         val impulseMag = hypot(dvx, dvy)
 
-        // Memori baseline ~360 ms agar akselerasi/rem lembut tetap terbaca
-        val baselineAlpha = 1f - exp(-dt * 2.8f)
+        // Memori baseline ~385 ms agar akselerasi/rem lembut tetap tertangkap
+        val baselineAlpha = 1f - exp(-dt * 2.6f)
         state.smoothVx += dvx * baselineAlpha
         state.smoothVy += dvy * baselineAlpha
 
-        // Haluskan arah gerak biar belokan terasa cair, bukan patah-patah
-        if (speed > 6f * safeDensity) {
-            val inv = 1f / speed
-            val nx = vxPx * inv
-            val ny = vyPx * inv
-            if (state.lastDirX == 0f && state.lastDirY == 0f) {
-                state.lastDirX = nx
-                state.lastDirY = ny
-            } else {
-                val dot = state.lastDirX * nx + state.lastDirY * ny
-                if (dot < -0.15f) {
-                    // Balik arah tajam: langsung align agar ekor tidak nongol di depan dot
-                    state.lastDirX = nx
-                    state.lastDirY = ny
-                    state.energy *= 0.45f
-                } else {
-                    val dirSmooth = 1f - exp(-dt * 24f)
-                    val bx = state.lastDirX + (nx - state.lastDirX) * dirSmooth
-                    val by = state.lastDirY + (ny - state.lastDirY) * dirSmooth
-                    val bLen = hypot(bx, by)
-                    if (bLen > 0.001f) {
-                        state.lastDirX = bx / bLen
-                        state.lastDirY = by / bLen
-                    }
-                }
-            }
-        } else if (state.lastDirX == 0f && state.lastDirY == 0f && impulseMag > 1f) {
-            val inv = 1f / impulseMag
-            state.lastDirX = dvx * inv
-            state.lastDirY = dvy * inv
-        }
-
         val rawEnergy = if (mode == MotionOverlayService.EXTRUDE_MODE_SPEED) {
-            val thresholdPx = 12f * safeDensity
-            val maxSpeedPx = 190f * safeDensity
+            val thresholdPx = 8f * safeDensity
+            val maxSpeedPx = 170f * safeDensity
             ((speed - thresholdPx) / (maxSpeedPx - thresholdPx)).coerceIn(0f, 1f)
         } else {
-            val impulseThresholdPx = 10f * safeDensity
-            val impulseMaxPx = 115f * safeDensity
+            val impulseThresholdPx = 9f * safeDensity
+            val impulseMaxPx = 110f * safeDensity
             ((impulseMag - impulseThresholdPx) / (impulseMaxPx - impulseThresholdPx)).coerceIn(0f, 1f)
         }
 
-        // Kurva ease-out (0.72) supaya gerak agak lambat tetap kelihatan jelas tanpa harus ngebut
-        val targetEnergy = if (enabled && rawEnergy > 0f) rawEnergy.pow(0.72f) else 0f
-
-        // Attack sigap, release halus (~180-250 ms) supaya tidak berkedip kayak bayangan 30fps
+        val targetEnergy = if (rawEnergy > 0f) rawEnergy.pow(0.68f) else 0f
         val attackRate = if (mode == MotionOverlayService.EXTRUDE_MODE_IMPULSE) 14f else 11f
-        val releaseRate = if (mode == MotionOverlayService.EXTRUDE_MODE_IMPULSE) 8.5f else 7.5f
+        val releaseRate = if (mode == MotionOverlayService.EXTRUDE_MODE_IMPULSE) 5.8f else 5.0f
         val rate = if (targetEnergy > state.energy) attackRate else releaseRate
 
         val smooth = 1f - exp(-dt * rate)
         state.energy += (targetEnergy - state.energy) * smooth
         if (state.energy < 0.008f) state.energy = 0f
+
+        // 1. Geser semua titik histori mengikuti kebalikan gerak dot frame ini (tanpa snap/flip)
+        for (i in 0 until state.sampleCount) {
+            state.offX[i] -= dxPx
+            state.offY[i] -= dyPx
+            state.ageSec[i] += dt
+        }
+        state.timeSincePushSec += dt
+
+        // 2. Rekam titik baru berbasis jarak/waktu/tikungan (>35 derajat langsung kunci apex)
+        val frameDist = hypot(dxPx, dyPx)
+        if (frameDist > 0.05f * safeDensity) {
+            val nx = dxPx / frameDist
+            val ny = dyPx / frameDist
+            val turned = (state.lastMoveDirX != 0f || state.lastMoveDirY != 0f) &&
+                (state.lastMoveDirX * nx + state.lastMoveDirY * ny < 0.82f)
+            state.lastMoveDirX = nx
+            state.lastMoveDirY = ny
+
+            val distToPrev = if (state.sampleCount > 0) {
+                hypot(-dxPx - state.offX[0], -dyPx - state.offY[0])
+            } else {
+                Float.MAX_VALUE
+            }
+            val shouldPush = state.sampleCount == 0 ||
+                turned ||
+                distToPrev >= 1.6f * safeDensity ||
+                state.timeSincePushSec >= 0.016f
+
+            if (shouldPush) {
+                val upper = minOf(state.sampleCount, SmoothExtrudeState.MAX_SAMPLES - 1)
+                for (i in upper downTo 1) {
+                    state.offX[i] = state.offX[i - 1]
+                    state.offY[i] = state.offY[i - 1]
+                    state.ageSec[i] = state.ageSec[i - 1]
+                }
+                state.offX[0] = -dxPx
+                state.offY[0] = -dyPx
+                state.ageSec[0] = dt
+                if (state.sampleCount < SmoothExtrudeState.MAX_SAMPLES) {
+                    state.sampleCount++
+                }
+                state.timeSincePushSec = 0f
+            }
+        }
+
+        // 3. Pangkas histori kadaluarsa (sisakan 1 node melewati maxAgeSec agar interpolasi halus)
+        while (state.sampleCount > 0 && state.ageSec[state.sampleCount - 1] > maxAgeSec) {
+            if (state.sampleCount >= 2 && state.ageSec[state.sampleCount - 2] <= maxAgeSec) break
+            state.sampleCount--
+        }
+        if (state.sampleCount == 1 && state.ageSec[0] > maxAgeSec) {
+            state.sampleCount = 0
+        }
+
+        if (state.sampleCount == 0 || state.energy <= 0.008f) {
+            state.hasRenderablePath = false
+            state.effectiveTailLenPx = 0f
+            return
+        }
+
+        // 4. Hitung total panjang lintasan valid sampai maxAgeSec
+        var totalArcLen = 0f
+        var px = 0f
+        var py = 0f
+        var pa = 0f
+        for (i in 0 until state.sampleCount) {
+            val rawX = state.offX[i]
+            val rawY = state.offY[i]
+            val rawA = state.ageSec[i]
+            val cx: Float
+            val cy: Float
+            val stopAfter: Boolean
+            if (rawA >= maxAgeSec) {
+                val denom = (rawA - pa).coerceAtLeast(0.0001f)
+                val f = ((maxAgeSec - pa) / denom).coerceIn(0f, 1f)
+                cx = px + (rawX - px) * f
+                cy = py + (rawY - py) * f
+                stopAfter = true
+            } else {
+                cx = rawX
+                cy = rawY
+                stopAfter = false
+            }
+            totalArcLen += hypot(cx - px, cy - py)
+            px = cx
+            py = cy
+            pa = rawA
+            if (stopAfter) break
+        }
+
+        val maxTailPx = (48f * safeDensity) * (0.36f + 0.64f * intensity)
+        val effectiveLen = minOf(totalArcLen, maxTailPx) * state.energy.pow(0.40f)
+        if (effectiveLen <= 0.5f * safeDensity) {
+            state.hasRenderablePath = false
+            state.effectiveTailLenPx = 0f
+            return
+        }
+
+        // 5. Bangun 6 layer Path sekali per frame (dari ujung terpanjang ke pangkal terdekat)
+        for (k in 0 until SmoothExtrudeState.LAYER_COUNT) {
+            buildTrimmedPath(
+                path = state.layerPaths[k],
+                state = state,
+                maxAgeSec = maxAgeSec,
+                targetLenPx = effectiveLen * LEN_FRACS[k]
+            )
+        }
+        state.effectiveTailLenPx = effectiveLen
+        state.hasRenderablePath = true
+    }
+
+    private fun buildTrimmedPath(
+        path: Path,
+        state: SmoothExtrudeState,
+        maxAgeSec: Float,
+        targetLenPx: Float
+    ) {
+        path.reset()
+        if (targetLenPx <= 0.05f || state.sampleCount == 0) return
+
+        path.moveTo(0f, 0f)
+        var px = 0f
+        var py = 0f
+        var pa = 0f
+        var accLen = 0f
+
+        for (i in 0 until state.sampleCount) {
+            val rawX = state.offX[i]
+            val rawY = state.offY[i]
+            val rawA = state.ageSec[i]
+            val cx: Float
+            val cy: Float
+            val stopAfter: Boolean
+            if (rawA >= maxAgeSec) {
+                val denom = (rawA - pa).coerceAtLeast(0.0001f)
+                val f = ((maxAgeSec - pa) / denom).coerceIn(0f, 1f)
+                cx = px + (rawX - px) * f
+                cy = py + (rawY - py) * f
+                stopAfter = true
+            } else {
+                cx = rawX
+                cy = rawY
+                stopAfter = false
+            }
+
+            val segLen = hypot(cx - px, cy - py)
+            if (segLen > 0.0001f) {
+                if (accLen + segLen >= targetLenPx) {
+                    val f = ((targetLenPx - accLen) / segLen).coerceIn(0f, 1f)
+                    path.lineTo(px + (cx - px) * f, py + (cy - py) * f)
+                    break
+                }
+                path.lineTo(cx, cy)
+                accLen += segLen
+            }
+            px = cx
+            py = cy
+            pa = rawA
+            if (stopAfter) break
+        }
     }
 
     fun draw(
@@ -196,8 +335,7 @@ internal object SmoothExtrudeRenderer {
         enabled: Boolean,
         intensityPercent: Int
     ) {
-        if (!enabled || state.energy <= 0.008f || dotAlphaInt < 3) return
-        if (state.lastDirX == 0f && state.lastDirY == 0f) return
+        if (!enabled || !state.hasRenderablePath || state.energy <= 0.008f || dotAlphaInt < 3) return
 
         val safeDensity = density.coerceAtLeast(0.08f)
         val intensity = intensityPercent.coerceIn(
@@ -205,52 +343,48 @@ internal object SmoothExtrudeRenderer {
             MotionOverlayService.MAX_EXTRUDE_INTENSITY
         ) / 100f
 
-        // Panjang lebih lega (slider 100% -> maks 44dp), tetap proporsional saat slider diturunkan
-        val maxTailPx = (44f * safeDensity) * (0.35f + 0.65f * intensity)
-        val tailLenPx = (state.energy * maxTailPx).coerceAtLeast(0f)
-        if (tailLenPx <= 0.6f * safeDensity) return
-
-        // Kurva kuadrat: saat dot Rintik mulai memudar, ekor tetap lembut mereda sebelum habis
         val life = dotLifeAlpha.coerceIn(0f, 1f)
         val fasterFade = life * life
 
-        // Alpha dinaikkan biar benar-benar terbaca (slider 100% -> maks 0.78x dot asli, cap 0.80x)
         val dotAlphaNorm = (dotAlphaInt / 255f).coerceIn(0f, 1f)
         val maxBaseRatio = 0.24f + 0.54f * intensity
-        val nearAlphaF = (dotAlphaNorm * maxBaseRatio * state.energy.pow(0.85f) * fasterFade)
+        val targetHeadAlpha = (dotAlphaNorm * maxBaseRatio * state.energy.pow(0.85f) * fasterFade)
             .coerceIn(0f, dotAlphaNorm * 0.80f)
-        val nearAlphaInt = (nearAlphaF * 255f).roundToInt().coerceIn(0, 255)
-        if (nearAlphaInt <= 1) return
+        if (targetHeadAlpha < 0.01f) return
 
-        // Tucked tepat di dalam tepi belakang dot (tanpa sudut nyembul & tanpa celah putus)
-        val startX = -dotRadiusPx * 0.50f
-        val tipX = startX - tailLenPx
-        val halfW = dotRadiusPx * (0.68f + 0.16f * intensity)
-        val midX = startX - tailLenPx * 0.42f
-        val midHalfW = halfW * 0.48f
+        // Ramping & presisi: total lebar stroke 42%-64% radius (~21%-32% diameter dot)
+        val headWidthPx = minOf(
+            dotRadiusPx * 0.72f,
+            maxOf(dotRadiusPx * (0.42f + 0.22f * intensity), 0.45f * safeDensity)
+        )
 
-        val gradient = ensureGradient(dotColorRgb)
-        localMatrix.reset()
-        localMatrix.setScale(tailLenPx, 1f)
-        localMatrix.postTranslate(startX, 0f)
-        gradient.setLocalMatrix(localMatrix)
+        val r = Color.red(dotColorRgb)
+        val g = Color.green(dotColorRgb)
+        val b = Color.blue(dotColorRgb)
 
-        tailPath.reset()
-        tailPath.moveTo(startX, -halfW)
-        tailPath.quadTo(midX, -midHalfW, tipX, 0f)
-        tailPath.quadTo(midX, midHalfW, startX, halfW)
-        tailPath.close()
-
-        val angleDeg = Math.toDegrees(atan2(state.lastDirY.toDouble(), state.lastDirX.toDouble())).toFloat()
-
-        paint.style = Paint.Style.FILL
-        paint.shader = gradient
-        paint.alpha = nearAlphaInt
+        paint.shader = null
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
 
         canvas.save()
         canvas.translate(dotX, dotY)
-        canvas.rotate(angleDeg)
-        canvas.drawPath(tailPath, paint)
+
+        var cumAlpha = 0f
+        for (k in 0 until SmoothExtrudeState.LAYER_COUNT) {
+            val desiredCum = TARGET_CUM_ALPHA[k] * targetHeadAlpha
+            val denom = (1f - cumAlpha).coerceAtLeast(0.001f)
+            val layerAlphaF = ((desiredCum - cumAlpha) / denom).coerceIn(0f, 1f)
+            cumAlpha = 1f - (1f - cumAlpha) * (1f - layerAlphaF)
+
+            val layerAlphaInt = (layerAlphaF * 255f).roundToInt().coerceIn(0, 255)
+            if (layerAlphaInt <= 0) continue
+
+            paint.strokeWidth = (headWidthPx * WIDTH_FRACS[k]).coerceAtLeast(0.4f)
+            paint.color = Color.argb(layerAlphaInt, r, g, b)
+            canvas.drawPath(state.layerPaths[k], paint)
+        }
+
         canvas.restore()
     }
 }
@@ -855,7 +989,7 @@ class MainActivity : Activity(), LocationListener {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
         extrudeCol.addView(TextView(this).apply {
-            text = "Jejak halus meruncing — tetap terlihat saat gerak pelan"
+            text = "Jejak tipis mengikuti alur gerak titik"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.argb(150, 220, 228, 242))
         })
@@ -1690,7 +1824,7 @@ class MainActivity : Activity(), LocationListener {
     }
 
     private class DotPreviewView(context: Context) : View(context) {
-        private val DEMO_DURATION_SEC = 3.6f
+        private val DEMO_DURATION_SEC = 3.8f
 
         private val density = resources.displayMetrics.density
         private val scaledDensity = resources.displayMetrics.scaledDensity
@@ -1715,7 +1849,11 @@ class MainActivity : Activity(), LocationListener {
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val shadowInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val shadowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val extrudePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val extrudePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
         private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
         private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) }
         private val descPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif", Typeface.NORMAL) }
@@ -1749,16 +1887,18 @@ class MainActivity : Activity(), LocationListener {
         private var isDemoRunning = false
         private var demoStartNs = 0L
         private var worldOffsetX = 0f
+        private var worldOffsetY = 0f
         private var smoothedPreviewVx = 0f
+        private var smoothedPreviewVy = 0f
         private var shapeAngle = 0f
         private var dynamicPhase = 0f
-        private var prevShiftTiles = 0f
+        private var prevShiftTilesX = 0f
+        private var prevShiftTilesY = 0f
 
         private var isHostActive = true
         private var frameTickActive = false
         private var lastFrameNs = 0L
 
-        // Satu loop VSync (60/90/120Hz) agar gerak, velocity, dan extrude selalu 1:1 tanpa stutter 30fps
         private val frameTicker = object : Runnable {
             override fun run() {
                 if (!frameTickActive) return
@@ -1771,61 +1911,77 @@ class MainActivity : Activity(), LocationListener {
                 lastFrameNs = nowNs
 
                 var dx = 0f
+                var dy = 0f
                 if (isDemoRunning) {
                     val elapsedSec = ((nowNs - demoStartNs) / 1_000_000_000.0).toFloat()
                     val t = (elapsedSec / DEMO_DURATION_SEC).coerceIn(0f, 1f)
-                    val shiftTiles = when {
-                        t < 0.42f -> {
-                            // Fase 1: geser pelan ke kiri (cek extrude tetap kelihatan di gerak lambat)
-                            val u = t / 0.42f
+                    val shiftTilesX = when {
+                        t < 0.36f -> {
+                            // Fase 1: geser pelan ke kiri
+                            val u = t / 0.36f
                             -0.22f * (u * u * (3f - 2f * u))
                         }
-                        t < 0.72f -> {
-                            // Fase 2: sapuan belok sedang-cepat ke kanan
-                            val u = (t - 0.42f) / 0.30f
-                            -0.22f + 0.60f * (u * u * (3f - 2f * u))
+                        t < 0.70f -> {
+                            // Fase 2: balik kanan lebih cepat sambil melengkung halus
+                            val u = (t - 0.36f) / 0.34f
+                            -0.22f + 0.58f * (u * u * (3f - 2f * u))
                         }
                         else -> {
-                            // Fase 3: kembali halus ke posisi awal
-                            val u = (t - 0.72f) / 0.28f
-                            0.38f - 0.38f * (u * u * (3f - 2f * u))
+                            // Fase 3: balik halus ke posisi awal
+                            val u = (t - 0.70f) / 0.30f
+                            0.36f - 0.36f * (u * u * (3f - 2f * u))
                         }
                     }
-                    val delta = shiftTiles - prevShiftTiles
-                    prevShiftTiles = shiftTiles
-                    dx = delta * tileW
-                    worldOffsetX = wrapMod(shiftTiles * tileW, tileW)
-                    shapeAngle = (shapeAngle + delta * 95f) % 360f
+                    // Kurva S vertikal ringan agar trace 2D dan reversal terlihat jelas
+                    val shiftTilesY = (0.08f * sin(t * 2.0 * PI) * sin(t * PI)).toFloat()
+
+                    val deltaX = shiftTilesX - prevShiftTilesX
+                    val deltaY = shiftTilesY - prevShiftTilesY
+                    prevShiftTilesX = shiftTilesX
+                    prevShiftTilesY = shiftTilesY
+                    dx = deltaX * tileW
+                    dy = deltaY * tileH
+                    worldOffsetX = wrapMod(shiftTilesX * tileW, tileW)
+                    worldOffsetY = wrapMod(shiftTilesY * tileH, tileH)
+                    shapeAngle = (shapeAngle + deltaX * 95f) % 360f
                     if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) {
                         dynamicPhase = 0.9f + t * 10f
                     }
                     if (t >= 1f) {
                         isDemoRunning = false
                         worldOffsetX = 0f
+                        worldOffsetY = 0f
+                        prevShiftTilesX = 0f
+                        prevShiftTilesY = 0f
                         shapeAngle = 0f
                         if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) dynamicPhase = 0.9f
                     }
                 }
 
                 val rawVx = if (isDemoRunning && dt > 0.001f) dx / dt else 0f
-                val vxSmooth = 1f - exp(-dt * 28f)
-                smoothedPreviewVx += (rawVx - smoothedPreviewVx) * vxSmooth
+                val rawVy = if (isDemoRunning && dt > 0.001f) dy / dt else 0f
+                val vSmooth = 1f - exp(-dt * 28f)
+                smoothedPreviewVx += (rawVx - smoothedPreviewVx) * vSmooth
+                smoothedPreviewVy += (rawVy - smoothedPreviewVy) * vSmooth
 
                 SmoothExtrudeRenderer.update(
                     state = previewExtrude,
+                    dxPx = dx,
+                    dyPx = dy,
                     vxPx = smoothedPreviewVx,
-                    vyPx = 0f,
+                    vyPx = smoothedPreviewVy,
                     dtSec = dt,
                     density = pxPerMiniDp,
                     enabled = extrudeEnabled,
-                    mode = extrudeMode
+                    mode = extrudeMode,
+                    intensityPercent = extrudeIntensity
                 )
 
                 if (patternMode == MotionOverlayService.PATTERN_RAINDROP) {
                     rintikEngine.step(
                         dtSec = dt,
                         dxPx = dx,
-                        dyPx = 0f,
+                        dyPx = dy,
                         vxPx = 0f,
                         vyPx = 0f,
                         timeScale = if (isDemoRunning) 0.88f else 1.0f,
@@ -1843,7 +1999,9 @@ class MainActivity : Activity(), LocationListener {
                     (patternMode == MotionOverlayService.PATTERN_RAINDROP ||
                         isDemoRunning ||
                         previewExtrude.energy > 0.008f ||
-                        abs(smoothedPreviewVx) > 0.5f)
+                        previewExtrude.hasRenderablePath ||
+                        abs(smoothedPreviewVx) > 0.5f ||
+                        abs(smoothedPreviewVy) > 0.5f)
                 if (keepGoing) {
                     postOnAnimation(this)
                 } else {
@@ -1874,7 +2032,8 @@ class MainActivity : Activity(), LocationListener {
                 windowVisibility == View.VISIBLE &&
                 (patternMode == MotionOverlayService.PATTERN_RAINDROP ||
                     isDemoRunning ||
-                    previewExtrude.energy > 0.008f)
+                    previewExtrude.energy > 0.008f ||
+                    previewExtrude.hasRenderablePath)
             if (shouldRun && !frameTickActive) {
                 frameTickActive = true
                 lastFrameNs = 0L
@@ -1905,6 +2064,7 @@ class MainActivity : Activity(), LocationListener {
             if (visibility != View.VISIBLE) {
                 isDemoRunning = false
                 smoothedPreviewVx = 0f
+                smoothedPreviewVy = 0f
                 previewExtrude.reset()
             }
             updateFrameTicker()
@@ -1943,6 +2103,7 @@ class MainActivity : Activity(), LocationListener {
             }
             if (!isDemoRunning) {
                 worldOffsetX = 0f
+                worldOffsetY = 0f
                 shapeAngle = 0f
                 dynamicPhase = if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) 0.9f else 0f
             }
@@ -1955,9 +2116,12 @@ class MainActivity : Activity(), LocationListener {
         fun triggerTurnPreview() {
             isDemoRunning = true
             demoStartNs = System.nanoTime()
-            prevShiftTiles = 0f
+            prevShiftTilesX = 0f
+            prevShiftTilesY = 0f
             worldOffsetX = 0f
+            worldOffsetY = 0f
             smoothedPreviewVx = 0f
+            smoothedPreviewVy = 0f
             shapeAngle = 0f
             previewExtrude.reset()
             rintikEngine.resetExtrudes()
@@ -2224,7 +2388,7 @@ class MainActivity : Activity(), LocationListener {
                 val isDynamic = patternMode == MotionOverlayService.PATTERN_DYNAMIC
                 val bleed = 12f * pxPerMiniDp * effScale.coerceAtMost(2.5f)
                 val baseOriginX = frameLeft - bleed + wrapMod(worldOffsetX, tileW) - tileW
-                val baseOriginY = frameTop - bleed - tileH
+                val baseOriginY = frameTop - bleed + wrapMod(worldOffsetY, tileH) - tileH
                 val txCount = ceil((usableW + bleed * 2f) / tileW).toInt() + 2
                 val tyCount = ceil((usableH + bleed * 2f) / tileH).toInt() + 2
 
