@@ -66,14 +66,20 @@ class MainActivity : Activity(), LocationListener {
     )
 
     private val presetOptions = listOf(
-        MotionPreset(MotionOverlayService.PRESET_SMOOTH, "Halus", opacity = 55, size = 75, sensitivity = 65),
-        MotionPreset(MotionOverlayService.PRESET_BALANCED, "Seimbang", opacity = 80, size = 100, sensitivity = 100),
-        MotionPreset(MotionOverlayService.PRESET_RESPONSIVE, "Responsif", opacity = 95, size = 125, sensitivity = 145)
+        MotionPreset(MotionOverlayService.PRESET_SMOOTH, "Halus", opacity = 55, size = 80, sensitivity = 65),
+        MotionPreset(MotionOverlayService.PRESET_BALANCED, "Seimbang", opacity = 80, size = 110, sensitivity = 100),
+        MotionPreset(MotionOverlayService.PRESET_RESPONSIVE, "Responsif", opacity = 95, size = 150, sensitivity = 145)
     )
 
     private val patternOptions = listOf(
         MotionOverlayService.PATTERN_REGULAR to "Regular",
         MotionOverlayService.PATTERN_DYNAMIC to "Dynamic"
+    )
+
+    private val areaOptions = listOf(
+        MotionOverlayService.AREA_SIDES to "Pinggir",
+        MotionOverlayService.AREA_NO_TOP to "Tanpa Atas",
+        MotionOverlayService.AREA_FULL to "Full Sisi"
     )
 
     private val densityOptions = listOf(
@@ -87,7 +93,6 @@ class MainActivity : Activity(), LocationListener {
         MotionOverlayService.SIDE_COUNT_TWO to "2 Baris",
         MotionOverlayService.SIDE_COUNT_AUTO to "Otomatis"
     )
-
 
     private val shapeOptions = listOf(
         MotionOverlayService.SHAPE_CIRCLE to "Bulat",
@@ -107,10 +112,11 @@ class MainActivity : Activity(), LocationListener {
 
     private var selectedColor = Color.WHITE
     private var dotOpacity = 80
-    private var dotSize = 100
+    private var dotSize = 110
     private var dotSensitivity = 100
     private var selectedPreset = MotionOverlayService.PRESET_BALANCED
     private var selectedPattern = MotionOverlayService.PATTERN_REGULAR
+    private var selectedAreaMode = MotionOverlayService.AREA_FULL
     private var selectedDensity = MotionOverlayService.DENSITY_NORMAL
     private var selectedSideCount = MotionOverlayService.SIDE_COUNT_AUTO
     private var selectedShape = MotionOverlayService.SHAPE_CIRCLE
@@ -144,6 +150,7 @@ class MainActivity : Activity(), LocationListener {
     private val swatchRings = mutableListOf<Pair<Int, View>>()
     private val presetButtons = mutableListOf<Pair<String, TextView>>()
     private val patternButtons = mutableListOf<Pair<String, TextView>>()
+    private val areaButtons = mutableListOf<Pair<String, TextView>>()
     private val densityButtons = mutableListOf<Pair<String, TextView>>()
     private val sideCountButtons = mutableListOf<Pair<String, TextView>>()
     private val shapeButtons = mutableListOf<Pair<String, TextView>>()
@@ -176,26 +183,16 @@ class MainActivity : Activity(), LocationListener {
 
         applySafePadding(content)
 
-        // --- Header ---
         content.addView(buildHeader())
         content.addView(spacer(20f))
-
-        // --- Status & Main Toggle Card ---
         content.addView(buildStatusCard())
         content.addView(spacer(14f))
-
-        // --- Speedometer Card ---
         content.addView(buildSpeedCard())
         content.addView(spacer(14f))
-
-        // --- Settings Card (Preview + Warna + Bentuk + Pola + Kerapatan + Jumlah Titik Sisi + Preset + 3 Sliders) ---
         content.addView(buildSettingsCard())
         content.addView(spacer(14f))
-
-        // --- Smart Pause, Auto-Start & Battery Optimization Card ---
         content.addView(buildStabilityCard())
 
-        // --- Spacer agar footer selalu nempel rapi di bawah ---
         content.addView(
             Space(this),
             LinearLayout.LayoutParams(
@@ -235,6 +232,7 @@ class MainActivity : Activity(), LocationListener {
         content.requestApplyInsets()
         updatePresetHighlights()
         updatePatternHighlights()
+        updateAreaHighlights()
         updateDensityHighlights()
         updateSideCountHighlights()
         updateShapeHighlights()
@@ -493,11 +491,10 @@ class MainActivity : Activity(), LocationListener {
         card.addView(topRow, matchWrap())
         card.addView(spacer(10f))
 
-        // Live preview 3 zona (Gelap | Berwarna | Terang)
         previewView = DotPreviewView(this)
         card.addView(
             previewView,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(64f))
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(76f))
         )
         card.addView(spacer(16f))
 
@@ -591,7 +588,25 @@ class MainActivity : Activity(), LocationListener {
         }
         card.addView(divider())
 
-        // Kerapatan Titik (Aliran & Baris Atas-Bawah)
+        // Area Dot (Pinggir / Tanpa Atas / Full Sisi)
+        addSegmentedRow(
+            parent = card,
+            title = "Area dot",
+            options = areaOptions,
+            targetList = areaButtons,
+            textSizeSp = 12.5f
+        ) { id ->
+            selectedAreaMode = id
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(MotionOverlayService.KEY_AREA_MODE, selectedAreaMode)
+                .apply()
+            updateAreaHighlights()
+            notifyStyleUpdated()
+        }
+        card.addView(divider())
+
+        // Kerapatan Titik
         addSegmentedRow(
             parent = card,
             title = "Kerapatan titik",
@@ -609,10 +624,10 @@ class MainActivity : Activity(), LocationListener {
         }
         card.addView(divider())
 
-        // Jumlah Titik Sisi (Terpisah dari Kerapatan)
+        // Baris Titik Sisi (1 Baris / 2 Baris / Otomatis zigzag)
         addSegmentedRow(
             parent = card,
-            title = "Jumlah titik sisi",
+            title = "Baris titik sisi",
             options = sideCountOptions,
             targetList = sideCountButtons,
             textSizeSp = 13f
@@ -627,7 +642,7 @@ class MainActivity : Activity(), LocationListener {
         }
         card.addView(divider())
 
-        // Preset Profil Kendaraan (Halus | Seimbang | Responsif)
+        // Preset Profil Kendaraan
         val presetHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -672,12 +687,12 @@ class MainActivity : Activity(), LocationListener {
         )
         card.addView(divider())
 
-        // Slider 2: Ukuran titik (40% - 230%)
+        // Slider 2: Ukuran titik (40% - 500%)
         sizeSeekBar = addSliderRow(
             parent = card,
             title = "Ukuran titik",
-            minValue = 40,
-            maxValue = 230,
+            minValue = MotionOverlayService.MIN_DOT_SIZE,
+            maxValue = MotionOverlayService.MAX_DOT_SIZE,
             initialValue = dotSize,
             formatValue = { v -> "$v%" },
             onValueChanged = { v ->
@@ -753,7 +768,7 @@ class MainActivity : Activity(), LocationListener {
         card.addView(pauseRow, matchWrap())
         card.addView(divider())
 
-        // Row 2: Auto-Start di Kendaraan (Opt-in + Dialog konfirmasi baterai/izin)
+        // Row 2: Auto-Start di Kendaraan
         val autoRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -789,7 +804,7 @@ class MainActivity : Activity(), LocationListener {
         card.addView(autoRow, matchWrap())
         card.addView(divider())
 
-        // Row 3: Optimasi Baterai (HyperOS / MIUI)
+        // Row 3: Optimasi Baterai
         val batteryRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1308,12 +1323,15 @@ class MainActivity : Activity(), LocationListener {
         val legacy = prefs.getInt(KEY_INTENSITY, 100)
         selectedColor = prefs.getInt(KEY_COLOR, Color.WHITE)
         dotOpacity = prefs.getInt(MotionOverlayService.KEY_OPACITY, 80).coerceIn(35, 100)
-        dotSize = prefs.getInt(MotionOverlayService.KEY_SIZE, legacy).coerceIn(40, 230)
+        dotSize = prefs.getInt(MotionOverlayService.KEY_SIZE, legacy)
+            .coerceIn(MotionOverlayService.MIN_DOT_SIZE, MotionOverlayService.MAX_DOT_SIZE)
         dotSensitivity = prefs.getInt(MotionOverlayService.KEY_SENSITIVITY, legacy).coerceIn(40, 180)
         selectedPreset = prefs.getString(MotionOverlayService.KEY_PRESET, MotionOverlayService.PRESET_BALANCED)
             ?: MotionOverlayService.PRESET_BALANCED
         selectedPattern = prefs.getString(MotionOverlayService.KEY_PATTERN, MotionOverlayService.PATTERN_REGULAR)
             ?: MotionOverlayService.PATTERN_REGULAR
+        selectedAreaMode = prefs.getString(MotionOverlayService.KEY_AREA_MODE, MotionOverlayService.AREA_FULL)
+            ?: MotionOverlayService.AREA_FULL
         selectedDensity = prefs.getString(MotionOverlayService.KEY_DENSITY, MotionOverlayService.DENSITY_NORMAL)
             ?: MotionOverlayService.DENSITY_NORMAL
         selectedSideCount = prefs.getString(MotionOverlayService.KEY_SIDE_COUNT, MotionOverlayService.SIDE_COUNT_AUTO)
@@ -1340,7 +1358,7 @@ class MainActivity : Activity(), LocationListener {
 
         isUpdatingProgrammatically = true
         opacitySeekBar.progress = dotOpacity - 35
-        sizeSeekBar.progress = dotSize - 40
+        sizeSeekBar.progress = dotSize - MotionOverlayService.MIN_DOT_SIZE
         sensitivitySeekBar.progress = dotSensitivity - 40
         isUpdatingProgrammatically = false
 
@@ -1374,6 +1392,7 @@ class MainActivity : Activity(), LocationListener {
     private fun resetPreferences() {
         selectedColor = Color.WHITE
         selectedPattern = MotionOverlayService.PATTERN_REGULAR
+        selectedAreaMode = MotionOverlayService.AREA_FULL
         selectedDensity = MotionOverlayService.DENSITY_NORMAL
         selectedSideCount = MotionOverlayService.SIDE_COUNT_AUTO
         selectedShape = MotionOverlayService.SHAPE_CIRCLE
@@ -1383,12 +1402,14 @@ class MainActivity : Activity(), LocationListener {
             .putInt(KEY_COLOR, selectedColor)
             .putInt(KEY_INTENSITY, 100)
             .putString(MotionOverlayService.KEY_PATTERN, selectedPattern)
+            .putString(MotionOverlayService.KEY_AREA_MODE, selectedAreaMode)
             .putString(MotionOverlayService.KEY_DENSITY, selectedDensity)
             .putString(MotionOverlayService.KEY_SIDE_COUNT, selectedSideCount)
             .putString(MotionOverlayService.KEY_SHAPE, selectedShape)
             .apply()
         applyPreset(defaultPreset)
         updatePatternHighlights()
+        updateAreaHighlights()
         updateDensityHighlights()
         updateSideCountHighlights()
         updateShapeHighlights()
@@ -1419,6 +1440,7 @@ class MainActivity : Activity(), LocationListener {
     }
 
     private fun updatePatternHighlights() = highlightSegment(patternButtons, selectedPattern)
+    private fun updateAreaHighlights() = highlightSegment(areaButtons, selectedAreaMode)
     private fun updateDensityHighlights() = highlightSegment(densityButtons, selectedDensity)
     private fun updateSideCountHighlights() = highlightSegment(sideCountButtons, selectedSideCount)
     private fun updateShapeHighlights() = highlightSegment(shapeButtons, selectedShape)
@@ -1629,16 +1651,20 @@ class MainActivity : Activity(), LocationListener {
 
         private var dotColor = Color.WHITE
         private var opacityPercent = 80
-        private var sizeScale = 1f
+        private var sizeScale = 1.1f
         private var shapeMode = MotionOverlayService.SHAPE_CIRCLE
 
         private val sampleXs = floatArrayOf(0.10f, 0.23f, 0.43f, 0.57f, 0.77f, 0.90f)
-        private val sampleBaseDp = floatArrayOf(2.8f, 3.6f, 3.2f, 2.7f, 3.6f, 2.8f)
+        private val sampleYs = floatArrayOf(0.39f, 0.62f, 0.37f, 0.64f, 0.41f, 0.60f)
+        private val sampleBaseDp = floatArrayOf(2.7f, 3.3f, 3.1f, 2.6f, 3.4f, 2.8f)
 
         fun setStyle(color: Int, opacity: Int, size: Float, shape: String) {
             dotColor = color
             opacityPercent = opacity.coerceIn(35, 100)
-            sizeScale = size.coerceIn(0.4f, 2.3f)
+            sizeScale = size.coerceIn(
+                MotionOverlayService.MIN_DOT_SIZE / 100f,
+                MotionOverlayService.MAX_DOT_SIZE / 100f
+            )
             shapeMode = shape
             invalidate()
         }
@@ -1713,22 +1739,23 @@ class MainActivity : Activity(), LocationListener {
             shadowInner.color = Color.argb((userAlpha * 0.48f).toInt(), shadowRgb, shadowRgb, shadowRgb)
             paint.color = Color.argb(userAlpha, r, g, b)
 
-            val cy = h * 0.5f
-            val shiftY = 0.6f * sizeScale * density
-            val innerPad = 1.0f * sizeScale * density
-            val outerPad = 2.2f * sizeScale * density
-            val maxRadius = h * 0.30f
+            val padScale = sizeScale.coerceAtMost(2.5f)
+            val shiftY = 0.6f * padScale * density
+            val innerPad = 1.0f * padScale * density
+            val outerPad = 2.2f * padScale * density
+            val maxRadius = h * 0.31f
 
             for (i in sampleXs.indices) {
                 val radius = (sampleBaseDp[i] * sizeScale * density).coerceAtMost(maxRadius)
                 val x = sampleXs[i] * w
+                val y = sampleYs[i] * h
                 if (shapeMode == MotionOverlayService.SHAPE_CIRCLE) {
-                    canvas.drawCircle(x, cy + shiftY, radius + outerPad, shadowOuter)
-                    canvas.drawCircle(x, cy + shiftY, radius + innerPad, shadowInner)
-                    canvas.drawCircle(x, cy, radius, paint)
+                    canvas.drawCircle(x, y + shiftY, radius + outerPad, shadowOuter)
+                    canvas.drawCircle(x, y + shiftY, radius + innerPad, shadowInner)
+                    canvas.drawCircle(x, y, radius, paint)
                 } else {
                     canvas.save()
-                    canvas.translate(x, cy)
+                    canvas.translate(x, y)
                     canvas.rotate((i - 2.5f) * 10f)
 
                     canvas.save()
