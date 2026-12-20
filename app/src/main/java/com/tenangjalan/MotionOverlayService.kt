@@ -1,1148 +1,1667 @@
 package com.tenangjalan
 
+import android.Manifest
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.app.Service
-import android.content.BroadcastReceiver
+import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
-import android.content.pm.ServiceInfo
-import android.content.res.Configuration
+import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PixelFormat
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Region
-import android.graphics.drawable.Icon
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
-import android.hardware.display.DisplayManager
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.IBinder
-import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
-import android.view.Display
-import android.view.Surface
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
-import android.view.WindowManager
+import android.view.WindowInsetsController
+import android.view.animation.LinearInterpolator
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Space
+import android.widget.Switch
+import android.widget.TextView
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
-import kotlin.math.exp
-import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-class MotionOverlayService : Service(), SensorEventListener, LocationListener {
+class MainActivity : Activity(), LocationListener {
 
     companion object {
-        const val KEY_OPACITY = "dot_opacity"
-        const val KEY_SIZE = "dot_size"
-        const val KEY_SENSITIVITY = "dot_sensitivity"
-        const val KEY_PRESET = "motion_preset"
-        const val KEY_PATTERN = "dot_pattern"
-        const val KEY_AREA_MODE = "dot_area_mode"
-        const val KEY_DENSITY = "dot_density"
-        const val KEY_SIDE_COUNT = "side_dot_count"
-        const val KEY_SHAPE = "dot_shape"
-        const val KEY_SMART_PAUSE = "smart_pause_enabled"
-        const val KEY_AUTO_START = "auto_start_vehicle"
-        const val KEY_SERVICE_ENABLED = "service_enabled"
-        const val KEY_PAUSED = "service_paused"
-
-        const val PRESET_SMOOTH = "halus"
-        const val PRESET_BALANCED = "seimbang"
-        const val PRESET_RESPONSIVE = "responsif"
-        const val PRESET_CUSTOM = "kustom"
-
-        const val PATTERN_REGULAR = "regular"
-        const val PATTERN_DYNAMIC = "dynamic"
-
-        const val AREA_SIDES = "pinggir"
-        const val AREA_NO_TOP = "tanpa_atas"
-        const val AREA_FULL = "full"
-
-        const val DENSITY_LOW = "sedikit"
-        const val DENSITY_NORMAL = "normal"
-        const val DENSITY_HIGH = "banyak"
-
-        const val SIDE_COUNT_ONE = "satu"
-        const val SIDE_COUNT_TWO = "dua"
-        const val SIDE_COUNT_AUTO = "otomatis"
-
-        const val SHAPE_CIRCLE = "circle"
-        const val SHAPE_SQUARE = "square"
-        const val SHAPE_TRIANGLE = "triangle"
-        const val SHAPE_DIAMOND = "diamond"
-        const val SHAPE_STAR = "star"
-
-        const val ACTION_TOGGLE_PAUSE = "com.tenangjalan.ACTION_TOGGLE_PAUSE"
-        const val ACTION_STOP_SERVICE = "com.tenangjalan.ACTION_STOP_SERVICE"
-
-        private const val NOTIF_CHANNEL_ID = "tenangjalan_channel"
-        private const val NOTIF_ID = 1
-        private const val AUTO_STOP_NOTIF_ID = 2
-        private const val REQ_PAUSE = 101
-        private const val REQ_STOP = 102
-
-        private const val SOFT_PAUSE_MS = 3L * 60L * 1000L
-        private const val AUTO_STOP_MS = 15L * 60L * 1000L
-        private const val SMART_CHECK_MS = 10_000L
-        private const val WAKE_EFF_THRESHOLD = 0.06f
-        private const val AUTO_START_SPEED_KMH = 10f
-
-        const val MIN_DOT_SIZE = 40
-        const val MAX_DOT_SIZE = 500
+        const val PREFS_NAME = "tenangjalan_prefs"
+        const val KEY_COLOR = "dot_color"
+        const val KEY_INTENSITY = "dot_intensity"
+        const val ACTION_UPDATE_STYLE = "com.tenangjalan.UPDATE_STYLE"
+        private const val REQ_NOTIF_PERMISSION = 101
+        private const val REQ_LOCATION_PERMISSION = 102
+        private const val REQ_LOCATION_AUTO_START = 103
 
         @Volatile
-        var isPaused: Boolean = false
+        var isRunning: Boolean = false
     }
 
-    private lateinit var windowManager: WindowManager
-    private lateinit var overlayView: InfiniteSheetDotsView
-    private lateinit var sensorManager: SensorManager
-    private var locationManager: LocationManager? = null
-    private var isGpsMonitoring = false
+    private data class MotionPreset(
+        val id: String,
+        val label: String,
+        val opacity: Int,
+        val size: Int,
+        val sensitivity: Int
+    )
 
-    private var accelSensor: Sensor? = null
-    private var gravitySensor: Sensor? = null
-    private var gyroSensor: Sensor? = null
-    private var usingFallbackAccel = false
-    private var currentSensorDelay = -1
+    private val presetOptions = listOf(
+        MotionPreset(MotionOverlayService.PRESET_SMOOTH, "Halus", opacity = 45, size = 80, sensitivity = 70),
+        MotionPreset(MotionOverlayService.PRESET_BALANCED, "Seimbang", opacity = 68, size = 100, sensitivity = 100),
+        MotionPreset(MotionOverlayService.PRESET_RESPONSIVE, "Responsif", opacity = 85, size = 130, sensitivity = 140)
+    )
 
-    // Vektor gravitasi (untuk ekstraksi fallback & proyeksi yaw gyroscope 3D)
-    private var gravX = 0f
-    private var gravY = 0f
-    private var gravZ = 0f
-    private var hasGravity = false
+    private val patternOptions = listOf(
+        MotionOverlayService.PATTERN_REGULAR to "Regular",
+        MotionOverlayService.PATTERN_DYNAMIC to "Dynamic",
+        MotionOverlayService.PATTERN_RAINDROP to "Rintik"
+    )
 
-    // Sinyal gyroscope yaw terhadap gravitasi (rad/s: + = belok kiri, - = belok kanan)
-    private var latestYaw = 0f
-    private var smoothedYaw = 0f
-    private var lastGyroMs = 0L
+    private val areaOptions = listOf(
+        MotionOverlayService.AREA_SIDES to "Pinggir",
+        MotionOverlayService.AREA_NO_TOP to "Tanpa Atas",
+        MotionOverlayService.AREA_FULL to "Full Sisi"
+    )
 
-    // State gerak satu lembaran kontinu (satuan piksel)
-    private var velXPx = 0f
-    private var velYPx = 0f
-    private var worldOffsetX = 0f
-    private var worldOffsetY = 0f
-    private var shapeAngle = 0f
-    private var dynamicPhase = 0f
-    private var quietXTime = 0f
-    private var quietYTime = 0f
-    private var motionEnergy = 0f
+    private val densityOptions = listOf(
+        MotionOverlayService.DENSITY_LOW to "Sedikit",
+        MotionOverlayService.DENSITY_NORMAL to "Normal",
+        MotionOverlayService.DENSITY_HIGH to "Banyak"
+    )
 
-    // Parameter fisika dinamis sesuai preset (dalam satuan dp/s & dp/s^2)
-    private var deadzoneX = 0.16f
-    private var deadzoneY = 0.34f
-    private var deadzoneYaw = 0.06f
-    private var gainXDp = 260f
-    private var gainYDp = 160f
-    private var yawGainDp = 880f
-    private var dampingX = 3.2f
-    private var dampingY = 3.2f
-    private var maxSpeedDp = 580f
+    private val spreadOptions = listOf(
+        MotionOverlayService.SIDE_COUNT_ONE to "Tipis",
+        MotionOverlayService.SIDE_COUNT_TWO to "Sedang",
+        MotionOverlayService.SIDE_COUNT_AUTO to "Lebar"
+    )
+
+    private val shapeOptions = listOf(
+        MotionOverlayService.SHAPE_CIRCLE to "Bulat",
+        MotionOverlayService.SHAPE_SQUARE to "Kotak",
+        MotionOverlayService.SHAPE_TRIANGLE to "Segitiga",
+        MotionOverlayService.SHAPE_DIAMOND to "Wajik",
+        MotionOverlayService.SHAPE_STAR to "Bintang"
+    )
+
+    private val swatchOptions = listOf(
+        "Putih" to Color.WHITE,
+        "Biru" to Color.parseColor("#2F80ED"),
+        "Emas" to Color.parseColor("#F2C94C"),
+        "Hijau" to Color.parseColor("#34C759"),
+        "Gelap" to Color.parseColor("#111318")
+    )
+
+    private var selectedColor = Color.WHITE
+    private var dotOpacity = 68
+    private var dotSize = 100
+    private var dotSensitivity = 100
+    private var selectedPreset = MotionOverlayService.PRESET_BALANCED
+    private var selectedPattern = MotionOverlayService.PATTERN_RAINDROP
+    private var selectedAreaMode = MotionOverlayService.AREA_NO_TOP
+    private var selectedDensity = MotionOverlayService.DENSITY_NORMAL
+    private var selectedSpreadMode = MotionOverlayService.SIDE_COUNT_TWO
+    private var selectedShape = MotionOverlayService.SHAPE_CIRCLE
     private var smartPauseEnabled = true
     private var autoStartEnabled = false
 
-    private var lastTimestampMs = 0L
-    private var lastMotionMs = 0L
-    private var isSettled = false
-    private var manualPaused = false
-    private var softPaused = false
-    private var stoppedExplicitly = false
+    private var locationManager: LocationManager? = null
+    private var isLocationListening = false
+    private var smoothedSpeedKmh = 0f
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var fadeAnimator: ValueAnimator? = null
+    private lateinit var statusDot: View
+    private lateinit var statusTitle: TextView
+    private lateinit var statusHint: TextView
+    private lateinit var toggleButton: TextView
+    private lateinit var batteryStatusText: TextView
+    private lateinit var batteryActionBtn: TextView
+    private lateinit var smartPauseSwitch: Switch
+    private lateinit var autoStartSwitch: Switch
 
-    private val smartPauseRunnable = object : Runnable {
-        override fun run() {
-            checkSmartPause()
-            mainHandler.postDelayed(this, SMART_CHECK_MS)
-        }
-    }
+    private lateinit var speedValueText: TextView
+    private lateinit var speedHintText: TextView
+    private lateinit var speedActionBtn: TextView
 
-    private var receiverRegistered = false
-    private val styleReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            loadTuningPreferences()
-            updateAutoStartMonitor()
-            if (::overlayView.isInitialized) {
-                val prevLayout = overlayView.getLayoutSignature()
-                overlayView.reloadPreferences()
-                if (prevLayout != overlayView.getLayoutSignature()) {
-                    worldOffsetX = 0f
-                    worldOffsetY = 0f
-                    quietXTime = 0f
-                    quietYTime = 0f
-                } else {
-                    worldOffsetX = wrapMod(worldOffsetX, overlayView.getTileW())
-                    worldOffsetY = wrapMod(worldOffsetY, overlayView.getTileH())
-                }
-                isSettled = false
-                if (!manualPaused && softPaused) {
-                    exitSoftPause()
-                } else {
-                    lastMotionMs = SystemClock.elapsedRealtime()
-                    overlayView.updateMotion(
-                        worldOffsetX,
-                        worldOffsetY,
-                        motionEnergy,
-                        shapeAngle,
-                        dynamicPhase
-                    )
-                }
-            }
-            updateNotification()
-        }
-    }
+    private lateinit var previewView: DotPreviewView
+    private lateinit var colorLabel: TextView
+    private lateinit var presetStatusLabel: TextView
+    private lateinit var opacitySeekBar: SeekBar
+    private lateinit var sizeSeekBar: SeekBar
+    private lateinit var sensitivitySeekBar: SeekBar
 
-    override fun onCreate() {
-        super.onCreate()
-        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-        manualPaused = prefs.getBoolean(KEY_PAUSED, false)
-        isPaused = manualPaused
+    private val swatchRings = mutableListOf<Pair<Int, View>>()
+    private val presetButtons = mutableListOf<Pair<String, TextView>>()
+    private val patternButtons = mutableListOf<Pair<String, TextView>>()
+    private val areaButtons = mutableListOf<Pair<String, TextView>>()
+    private val densityButtons = mutableListOf<Pair<String, TextView>>()
+    private val spreadButtons = mutableListOf<Pair<String, TextView>>()
+    private val shapeButtons = mutableListOf<Pair<String, TextView>>()
+    private var isUpdatingProgrammatically = false
 
-        ensureNotificationChannel()
-        startForeground(
-            NOTIF_ID,
-            buildForegroundNotification(),
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            } else {
-                0
-            }
-        )
-
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-        overlayView = InfiniteSheetDotsView(this)
-        loadTuningPreferences()
+        loadPreferences()
 
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
+        val root = FrameLayout(this)
+        root.addView(
+            AmbientBgView(this),
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            params.layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+
+        val scrollView = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
         }
 
-        windowManager.addView(overlayView, params)
-        overlayView.setFadeAlpha(if (manualPaused) 0f else 1f)
-
-        val filter = IntentFilter(MainActivity.ACTION_UPDATE_STYLE)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(styleReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(styleReceiver, filter)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20f), dp(24f), dp(20f), dp(24f))
         }
-        receiverRegistered = true
+        applySafePadding(content)
 
-        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        val linearSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
-        if (linearSensor != null) {
-            accelSensor = linearSensor
-            usingFallbackAccel = false
-        } else {
-            accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-            usingFallbackAccel = true
+        content.addView(buildHeader())
+        content.addView(spacer(20f))
+        content.addView(buildStatusCard())
+        content.addView(spacer(14f))
+        content.addView(buildSpeedCard())
+        content.addView(spacer(14f))
+        content.addView(buildSettingsCard())
+        content.addView(spacer(14f))
+        content.addView(buildStabilityCard())
+
+        content.addView(Space(this), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        content.addView(spacer(22f))
+
+        val footer = TextView(this).apply {
+            text = "Created by Maru"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.argb(115, 255, 255, 255))
+            letterSpacing = 0.04f
+            gravity = Gravity.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
-        gravitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
-        gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        content.addView(footer, matchWrap())
 
-        lastMotionMs = SystemClock.elapsedRealtime()
-        applySensorRate(
-            if (manualPaused) SensorManager.SENSOR_DELAY_NORMAL else SensorManager.SENSOR_DELAY_GAME
+        scrollView.addView(
+            content,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         )
-        updateAutoStartMonitor()
-        mainHandler.postDelayed(smartPauseRunnable, SMART_CHECK_MS)
-
-        MainActivity.isRunning = true
-        MotionTileService.requestSync(this)
+        root.addView(
+            scrollView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        setContentView(root)
+        setupEdgeToEdge()
+        content.requestApplyInsets()
+        updatePresetHighlights()
+        updatePatternHighlights()
+        updateAreaHighlights()
+        updateDensityHighlights()
+        updateSpreadHighlights()
+        updateShapeHighlights()
+        updateSwatchHighlights()
+        updatePreview()
+        refreshStatusUI()
+        refreshBatteryUI()
+        refreshSpeedUI()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-        when (intent?.action) {
-            ACTION_STOP_SERVICE -> {
-                stoppedExplicitly = true
-                prefs.edit()
-                    .putBoolean(KEY_SERVICE_ENABLED, false)
-                    .putBoolean(KEY_PAUSED, false)
-                    .apply()
-                stopForegroundCompat()
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_TOGGLE_PAUSE -> {
-                manualPaused = !manualPaused
-                isPaused = manualPaused
-                prefs.edit().putBoolean(KEY_PAUSED, manualPaused).apply()
-                if (manualPaused) {
-                    resetVelocity()
-                    applySensorRate(SensorManager.SENSOR_DELAY_NORMAL)
-                    animateFadeTo(0f)
-                } else {
-                    softPaused = false
-                    lastMotionMs = SystemClock.elapsedRealtime()
-                    lastTimestampMs = 0L
-                    isSettled = false
-                    applySensorRate(SensorManager.SENSOR_DELAY_GAME)
-                    animateFadeTo(1f)
+    override fun onResume() {
+        super.onResume()
+        refreshStatusUI()
+        refreshBatteryUI()
+        startSpeedUpdatesIfPermitted()
+        previewView.setHostActive(true)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopSpeedUpdates()
+        previewView.setHostActive(false)
+    }
+
+    private fun setupEdgeToEdge() {
+        try {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.setDecorFitsSystemWindows(false)
+                window.decorView.post {
+                    try {
+                        window.insetsController?.setSystemBarsAppearance(
+                            0,
+                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                        )
+                    } catch (_: Throwable) {
+                    }
                 }
-                updateAutoStartMonitor()
-                updateNotification()
-                MotionTileService.requestSync(this)
-                return START_STICKY
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility =
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
             }
-            null -> {
-                val enabled = prefs.getBoolean(KEY_SERVICE_ENABLED, false)
-                if (!enabled) {
-                    stopForegroundCompat()
-                    stopSelf()
-                    return START_NOT_STICKY
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun applySafePadding(target: View) {
+        target.setOnApplyWindowInsetsListener { view, insets ->
+            val top: Int; val bottom: Int; val left: Int; val right: Int
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                top = maxOf(bars.top + dp(14f), dp(24f))
+                bottom = maxOf(bars.bottom + dp(18f), dp(24f))
+                left = maxOf(bars.left + dp(20f), dp(20f))
+                right = maxOf(bars.right + dp(20f), dp(20f))
+            } else {
+                @Suppress("DEPRECATION")
+                top = maxOf(insets.systemWindowInsetTop + dp(14f), dp(24f))
+                @Suppress("DEPRECATION")
+                bottom = maxOf(insets.systemWindowInsetBottom + dp(18f), dp(24f))
+                @Suppress("DEPRECATION")
+                left = maxOf(insets.systemWindowInsetLeft + dp(20f), dp(20f))
+                @Suppress("DEPRECATION")
+                right = maxOf(insets.systemWindowInsetRight + dp(20f), dp(20f))
+            }
+            view.setPadding(left, top, right, bottom)
+            insets
+        }
+    }
+
+    private fun buildHeader(): LinearLayout {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TDotLogoView(this), LinearLayout.LayoutParams(dp(44f), dp(44f)))
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14f), 0, 0, 0)
+        }
+        textCol.addView(TextView(this).apply {
+            text = "TenangdiJalan"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            letterSpacing = -0.02f
+        })
+        textCol.addView(TextView(this).apply {
+            text = "Motion cues adaptif untuk perjalanan"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.argb(150, 226, 234, 246))
+        })
+        header.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        return header
+    }
+
+    private fun buildStatusCard(): LinearLayout {
+        val card = glassCard(18f)
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        statusDot = View(this)
+        statusRow.addView(statusDot, LinearLayout.LayoutParams(dp(10f), dp(10f)))
+
+        val statusCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10f), 0, 0, 0)
+        }
+        statusTitle = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+        statusHint = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.argb(155, 220, 228, 242))
+        }
+        statusCol.addView(statusTitle)
+        statusCol.addView(statusHint)
+        statusRow.addView(statusCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(statusRow, matchWrap())
+        card.addView(spacer(16f))
+
+        toggleButton = TextView(this).apply {
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            letterSpacing = 0.01f
+            setPadding(dp(20f), dp(14f), dp(20f), dp(14f))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { handleToggleClick() }
+        }
+        card.addView(toggleButton, matchWrap())
+        return card
+    }
+
+    private fun buildSpeedCard(): LinearLayout {
+        val card = glassCard(16f)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val leftCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        leftCol.addView(TextView(this).apply {
+            text = "KECEPATAN SAAT INI"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.argb(135, 220, 230, 245))
+            letterSpacing = 0.09f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+
+        val valueRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+        }
+        speedValueText = TextView(this).apply {
+            text = "0"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+        }
+        valueRow.addView(speedValueText)
+        valueRow.addView(TextView(this).apply {
+            text = " km/h"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(Color.argb(165, 220, 228, 242))
+            setPadding(0, 0, 0, dp(4f))
+        })
+        leftCol.addView(valueRow)
+
+        speedHintText = TextView(this).apply {
+            text = "Estimasi GPS saat layar aplikasi aktif"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.argb(130, 210, 220, 238))
+        }
+        leftCol.addView(speedHintText)
+
+        speedActionBtn = TextView(this).apply {
+            text = "Aktifkan GPS"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+            background = pillBg(Color.parseColor("#2F80ED"), Color.argb(80, 255, 255, 255))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { requestLocationPermission(REQ_LOCATION_PERMISSION) }
+        }
+        row.addView(leftCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(speedActionBtn)
+        card.addView(row, matchWrap())
+        return card
+    }
+
+    private fun buildSettingsCard(): LinearLayout {
+        val card = glassCard(18f)
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topRow.addView(TextView(this).apply {
+            text = "TAMPILAN & GERAK"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.argb(135, 220, 230, 245))
+            letterSpacing = 0.09f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        topRow.addView(TextView(this).apply {
+            text = "Reset"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.parseColor("#64A8FF"))
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(8f), dp(4f), 0, dp(4f))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { resetPreferences() }
+        })
+        card.addView(topRow, matchWrap())
+        card.addView(spacer(10f))
+
+        previewView = DotPreviewView(this).apply {
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { triggerTurnPreview() }
+        }
+        card.addView(previewView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(176f)))
+        card.addView(spacer(16f))
+
+        val colorHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        colorHeader.addView(TextView(this).apply {
+            text = "Warna titik"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        colorLabel = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.argb(175, 225, 234, 248))
+        }
+        colorHeader.addView(colorLabel)
+        card.addView(colorHeader, matchWrap())
+        card.addView(spacer(10f))
+
+        val swatchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        swatchRings.clear()
+        for ((index, pair) in swatchOptions.withIndex()) {
+            val colorValue = pair.second
+            val ring = FrameLayout(this).apply {
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    selectedColor = colorValue
+                    saveColorAndNotify()
                 }
-                manualPaused = prefs.getBoolean(KEY_PAUSED, false)
-                isPaused = manualPaused
-                loadTuningPreferences()
-                applySensorRate(
-                    if (manualPaused || softPaused) SensorManager.SENSOR_DELAY_NORMAL else SensorManager.SENSOR_DELAY_GAME
-                )
-                overlayView.setFadeAlpha(if (manualPaused || softPaused) 0f else 1f)
-                updateAutoStartMonitor()
-                updateNotification()
-                return START_STICKY
             }
-            else -> {
-                manualPaused = false
-                softPaused = false
-                isPaused = false
-                lastMotionMs = SystemClock.elapsedRealtime()
-                prefs.edit()
-                    .putBoolean(KEY_SERVICE_ENABLED, true)
-                    .putBoolean(KEY_PAUSED, false)
+            ring.addView(View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(colorValue)
+                    setStroke(dp(1f), Color.argb(65, 255, 255, 255))
+                }
+            }, FrameLayout.LayoutParams(dp(26f), dp(26f), Gravity.CENTER))
+            swatchRings.add(colorValue to ring)
+            val lp = LinearLayout.LayoutParams(dp(38f), dp(38f)).apply {
+                if (index < swatchOptions.lastIndex) rightMargin = dp(10f)
+            }
+            swatchRow.addView(ring, lp)
+        }
+        card.addView(swatchRow, matchWrap())
+        card.addView(divider())
+
+        addSegmentedRow(card, "Bentuk titik", shapeOptions, shapeButtons, 11.5f) { id ->
+            selectedShape = id
+            saveStringPref(MotionOverlayService.KEY_SHAPE, id)
+            updateShapeHighlights()
+            updatePreview()
+            notifyStyleUpdated()
+        }
+        card.addView(divider())
+
+        addSegmentedRow(card, "Pola gerak", patternOptions, patternButtons, 12.5f) { id ->
+            selectedPattern = id
+            saveStringPref(MotionOverlayService.KEY_PATTERN, id)
+            updatePatternHighlights()
+            updatePreview()
+            notifyStyleUpdated()
+        }
+        card.addView(divider())
+
+        addSegmentedRow(card, "Area dot", areaOptions, areaButtons, 12.5f) { id ->
+            selectedAreaMode = id
+            saveStringPref(MotionOverlayService.KEY_AREA_MODE, id)
+            updateAreaHighlights()
+            updatePreview()
+            notifyStyleUpdated()
+        }
+        card.addView(divider())
+
+        addSegmentedRow(card, "Jumlah rintik", densityOptions, densityButtons, 13f) { id ->
+            selectedDensity = id
+            saveStringPref(MotionOverlayService.KEY_DENSITY, id)
+            updateDensityHighlights()
+            updatePreview()
+            notifyStyleUpdated()
+        }
+        card.addView(divider())
+
+        addSegmentedRow(card, "Sebaran tepi", spreadOptions, spreadButtons, 13f) { id ->
+            selectedSpreadMode = id
+            saveStringPref(MotionOverlayService.KEY_SIDE_COUNT, id)
+            updateSpreadHighlights()
+            updatePreview()
+            notifyStyleUpdated()
+        }
+        card.addView(divider())
+
+        val presetHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        presetHeader.addView(TextView(this).apply {
+            text = "Profil kendaraan"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        presetStatusLabel = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.argb(175, 225, 234, 248))
+        }
+        presetHeader.addView(presetStatusLabel)
+        card.addView(presetHeader, matchWrap())
+        card.addView(spacer(10f))
+
+        val presetRow = segmentedContainer()
+        presetButtons.clear()
+        for (preset in presetOptions) {
+            val btn = segmentedItem(preset.label, 13f) { applyPreset(preset) }
+            presetButtons.add(preset.id to btn)
+            presetRow.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        card.addView(presetRow, matchWrap())
+        card.addView(divider())
+
+        opacitySeekBar = addSliderRow(
+            card, "Transparansi",
+            MotionOverlayService.MIN_OPACITY, MotionOverlayService.MAX_OPACITY, dotOpacity,
+            { v -> if (v == 100) "100% Solid" else "$v%" }
+        ) { v ->
+            dotOpacity = v
+            onManualSliderChanged(MotionOverlayService.KEY_OPACITY, v, true)
+        }
+        card.addView(divider())
+
+        sizeSeekBar = addSliderRow(
+            card, "Ukuran titik",
+            MotionOverlayService.MIN_DOT_SIZE, MotionOverlayService.MAX_DOT_SIZE, dotSize,
+            { v -> "$v%" }
+        ) { v ->
+            dotSize = v
+            onManualSliderChanged(MotionOverlayService.KEY_SIZE, v, true)
+        }
+        card.addView(divider())
+
+        sensitivitySeekBar = addSliderRow(
+            card, "Sensitivitas gerak", 40, 180, dotSensitivity, { v -> "$v%" }
+        ) { v ->
+            dotSensitivity = v
+            onManualSliderChanged(MotionOverlayService.KEY_SENSITIVITY, v, false)
+        }
+
+        return card
+    }
+
+    private fun buildStabilityCard(): LinearLayout {
+        val card = glassCard(18f)
+        card.addView(TextView(this).apply {
+            text = "DAYA & STABILITAS"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Color.argb(135, 220, 230, 245))
+            letterSpacing = 0.09f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, matchWrap())
+        card.addView(spacer(12f))
+
+        val pauseRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val pauseCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        pauseCol.addView(TextView(this).apply {
+            text = "Smart Pause"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        pauseCol.addView(TextView(this).apply {
+            text = "Jeda setelah 3 mnt diam, berhenti di 15 mnt"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.argb(150, 220, 228, 242))
+        })
+        smartPauseSwitch = Switch(this).apply {
+            isChecked = smartPauseEnabled
+            setOnCheckedChangeListener { _, isChecked ->
+                smartPauseEnabled = isChecked
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(MotionOverlayService.KEY_SMART_PAUSE, isChecked)
                     .apply()
-                loadTuningPreferences()
-                applySensorRate(SensorManager.SENSOR_DELAY_GAME)
-                updateAutoStartMonitor()
-                animateFadeTo(1f)
-                updateNotification()
-                MotionTileService.requestSync(this)
-                return START_STICKY
+                notifyStyleUpdated()
             }
+        }
+        pauseRow.addView(pauseCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        pauseRow.addView(smartPauseSwitch)
+        card.addView(pauseRow, matchWrap())
+        card.addView(divider())
+
+        val autoRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val autoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        autoCol.addView(TextView(this).apply {
+            text = "Auto-Start di kendaraan"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        autoCol.addView(TextView(this).apply {
+            text = "Pantau gerak GPS saat standby (lebih boros baterai)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.argb(150, 220, 228, 242))
+        })
+        autoStartSwitch = Switch(this).apply {
+            isChecked = autoStartEnabled
+            setOnCheckedChangeListener { _, isChecked ->
+                if (isUpdatingProgrammatically) return@setOnCheckedChangeListener
+                if (isChecked) showAutoStartConfirmDialog() else setAutoStartEnabled(false)
+            }
+        }
+        autoRow.addView(autoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        autoRow.addView(autoStartSwitch)
+        card.addView(autoRow, matchWrap())
+        card.addView(divider())
+
+        val batteryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val batteryCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        batteryCol.addView(TextView(this).apply {
+            text = "Baterai latar belakang"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        })
+        batteryStatusText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.argb(150, 220, 228, 242))
+        }
+        batteryCol.addView(batteryStatusText)
+        batteryActionBtn = TextView(this).apply {
+            text = "Atur"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Color.parseColor("#64A8FF"))
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
+            background = pillBg(Color.argb(30, 47, 128, 237), Color.argb(90, 100, 168, 255))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { openBatteryOptimizationSettings() }
+        }
+        batteryRow.addView(batteryCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        batteryRow.addView(batteryActionBtn)
+        card.addView(batteryRow, matchWrap())
+        return card
+    }
+
+    private fun saveStringPref(key: String, value: String) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(key, value).apply()
+    }
+
+    private fun showAutoStartConfirmDialog() {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Aktifkan Auto-Start di kendaraan?")
+            .setMessage(
+                "Fitur ini memantau kecepatan GPS secara berkala saat overlay sedang standby/dijeda " +
+                    "agar otomatis aktif kembali begitu kendaraan bergerak (~10 km/h ke atas).\n\n" +
+                    "• Konsumsi baterai sedikit lebih tinggi.\n" +
+                    "• Membutuhkan izin lokasi.\n" +
+                    "• Akurasi bisa berkurang di terowongan atau KRL."
+            )
+            .setPositiveButton("Aktifkan") { _, _ ->
+                if (hasLocationPermission()) setAutoStartEnabled(true)
+                else {
+                    setAutoStartCheckedSilently(false)
+                    requestLocationPermission(REQ_LOCATION_AUTO_START)
+                }
+            }
+            .setNegativeButton("Batal") { _, _ -> setAutoStartCheckedSilently(false) }
+            .setOnCancelListener { setAutoStartCheckedSilently(false) }
+            .show()
+    }
+
+    private fun setAutoStartCheckedSilently(checked: Boolean) {
+        isUpdatingProgrammatically = true
+        autoStartSwitch.isChecked = checked
+        isUpdatingProgrammatically = false
+    }
+
+    private fun setAutoStartEnabled(enabled: Boolean) {
+        autoStartEnabled = enabled
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(MotionOverlayService.KEY_AUTO_START, enabled)
+            .apply()
+        setAutoStartCheckedSilently(enabled)
+        notifyStyleUpdated()
+    }
+
+    private fun addSegmentedRow(
+        parent: LinearLayout,
+        title: String,
+        options: List<Pair<String, String>>,
+        targetList: MutableList<Pair<String, TextView>>,
+        textSizeSp: Float,
+        onSelect: (String) -> Unit
+    ) {
+        parent.addView(TextView(this).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, matchWrap())
+        parent.addView(spacer(10f))
+
+        val row = segmentedContainer()
+        targetList.clear()
+        for ((id, text) in options) {
+            val btn = segmentedItem(text, textSizeSp) { onSelect(id) }
+            targetList.add(id to btn)
+            row.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        parent.addView(row, matchWrap())
+    }
+
+    private fun segmentedContainer(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpF(999f)
+            setColor(Color.argb(24, 255, 255, 255))
+            setStroke(dp(1f), Color.argb(30, 255, 255, 255))
         }
     }
 
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        // Biarkan overlay tetap hidup meski aplikasi disapu dari Recents
+    private fun segmentedItem(label: String, textSizeSp: Float, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        gravity = Gravity.CENTER
+        maxLines = 1
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setPadding(dp(4f), dp(9f), dp(4f), dp(9f))
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onClick() }
     }
 
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        if (::overlayView.isInitialized) {
-            isSettled = false
-            overlayView.requestApplyInsets()
-            overlayView.invalidate()
+    private fun addSliderRow(
+        parent: LinearLayout,
+        title: String,
+        minValue: Int,
+        maxValue: Int,
+        initialValue: Int,
+        formatValue: (Int) -> String,
+        onValueChanged: (Int) -> Unit
+    ): SeekBar {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(TextView(this).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val valueView = TextView(this).apply {
+            text = formatValue(initialValue)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.argb(190, 225, 234, 248))
+            fontFeatureSettings = "tnum"
+        }
+        header.addView(valueView)
+        parent.addView(header, matchWrap())
+        parent.addView(spacer(4f))
+
+        val seekBar = SeekBar(this).apply {
+            max = maxValue - minValue
+            progress = (initialValue - minValue).coerceIn(0, max)
+            splitTrack = false
+            background = null
+            setPadding(dp(10f), 0, dp(10f), 0)
+            thumb = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setSize(dp(20f), dp(20f))
+                setColor(Color.WHITE)
+                setStroke(dp(1f), Color.argb(40, 0, 0, 0))
+            }
+            thumbOffset = dp(10f)
+            progressDrawable = buildTrackDrawable()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val value = minValue + progress
+                    valueView.text = formatValue(value)
+                    if (fromUser && !isUpdatingProgrammatically) onValueChanged(value)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        parent.addView(seekBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34f)))
+        return seekBar
+    }
+
+    private fun buildTrackDrawable(): LayerDrawable {
+        val bgTrack = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpF(2f)
+            setColor(Color.argb(52, 255, 255, 255))
+        }
+        val activeTrack = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpF(2f)
+            setColor(Color.parseColor("#2F80ED"))
+        }
+        return LayerDrawable(
+            arrayOf(bgTrack, ClipDrawable(activeTrack, Gravity.START, ClipDrawable.HORIZONTAL))
+        ).apply {
+            setId(0, android.R.id.background)
+            setId(1, android.R.id.progress)
+            setLayerHeight(0, dp(4f))
+            setLayerGravity(0, Gravity.CENTER_VERTICAL)
+            setLayerHeight(1, dp(4f))
+            setLayerGravity(1, Gravity.CENTER_VERTICAL)
         }
     }
 
-    private fun resetVelocity() {
-        velXPx = 0f
-        velYPx = 0f
-        latestYaw = 0f
-        smoothedYaw = 0f
-        motionEnergy = 0f
+    private fun handleToggleClick() {
+        if (isRunning) {
+            if (MotionOverlayService.isPaused) {
+                startForegroundService(Intent(this, MotionOverlayService::class.java).apply {
+                    action = MotionOverlayService.ACTION_TOGGLE_PAUSE
+                })
+            } else {
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(MotionOverlayService.KEY_SERVICE_ENABLED, false)
+                    .putBoolean(MotionOverlayService.KEY_PAUSED, false)
+                    .apply()
+                try {
+                    startService(Intent(this, MotionOverlayService::class.java).apply {
+                        action = MotionOverlayService.ACTION_STOP_SERVICE
+                    })
+                } catch (_: Throwable) {
+                    stopService(Intent(this, MotionOverlayService::class.java))
+                }
+                isRunning = false
+                MotionOverlayService.isPaused = false
+            }
+            refreshStatusUI()
+            toggleButton.postDelayed({ if (!isFinishing) refreshStatusUI() }, 250)
+            return
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            showOverlayPermissionDialog()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF_PERMISSION)
+            return
+        }
+        startOverlayService()
     }
 
-    private fun loadTuningPreferences() {
-        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-        smartPauseEnabled = prefs.getBoolean(KEY_SMART_PAUSE, true)
-        autoStartEnabled = prefs.getBoolean(KEY_AUTO_START, false)
-        when (prefs.getString(KEY_PRESET, PRESET_BALANCED)) {
-            PRESET_SMOOTH -> {
-                deadzoneX = 0.22f
-                deadzoneY = 0.42f
-                deadzoneYaw = 0.08f
-                gainXDp = 185f
-                gainYDp = 115f
-                yawGainDp = 640f
-                dampingX = 4.0f
-                dampingY = 4.0f
-                maxSpeedDp = 420f
+    private fun showOverlayPermissionDialog() {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Izin overlay diperlukan")
+            .setMessage("Izinkan TenangdiJalan tampil di atas aplikasi lain supaya titik gerak bisa muncul saat membuka aplikasi apa pun.")
+            .setPositiveButton("Buka Pengaturan") { _, _ ->
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             }
-            PRESET_RESPONSIVE -> {
-                deadzoneX = 0.12f
-                deadzoneY = 0.26f
-                deadzoneYaw = 0.05f
-                gainXDp = 350f
-                gainYDp = 215f
-                yawGainDp = 1120f
-                dampingX = 2.6f
-                dampingY = 2.6f
-                maxSpeedDp = 720f
-            }
-            else -> {
-                deadzoneX = 0.16f
-                deadzoneY = 0.34f
-                deadzoneYaw = 0.06f
-                gainXDp = 260f
-                gainYDp = 160f
-                yawGainDp = 880f
-                dampingX = 3.2f
-                dampingY = 3.2f
-                maxSpeedDp = 580f
-            }
+            .setNegativeButton("Nanti", null)
+            .show()
+    }
+
+    private fun hasLocationPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun requestLocationPermission(requestCode: Int) {
+        if (hasLocationPermission()) {
+            if (requestCode == REQ_LOCATION_AUTO_START) setAutoStartEnabled(true) else startSpeedUpdatesIfPermitted()
+            return
         }
+        requestPermissions(
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+            requestCode
+        )
     }
 
     @SuppressLint("MissingPermission")
-    private fun updateAutoStartMonitor() {
-        val shouldMonitor = autoStartEnabled && (softPaused || manualPaused)
-        if (!shouldMonitor) {
-            stopGpsMonitor()
-            return
-        }
-        if (isGpsMonitoring) return
+    private fun startSpeedUpdatesIfPermitted() {
+        if (!hasLocationPermission()) { refreshSpeedUI(); return }
         val lm = locationManager ?: return
+        if (isLocationListening) return
         try {
             if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 15_000L, 25f, this)
-                isGpsMonitoring = true
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 600L, 0f, this)
+                isLocationListening = true
+                speedHintText.text = "Mencari sinyal GPS…"
+            } else {
+                speedHintText.text = "Aktifkan GPS HP untuk membaca kecepatan"
             }
-        } catch (_: SecurityException) {
         } catch (_: Throwable) {
+            speedHintText.text = "GPS tidak tersedia pada perangkat ini"
         }
+        refreshSpeedUI()
     }
 
-    private fun stopGpsMonitor() {
-        if (!isGpsMonitoring) return
-        try {
-            locationManager?.removeUpdates(this)
-        } catch (_: Throwable) {
-        }
-        isGpsMonitoring = false
+    private fun stopSpeedUpdates() {
+        if (!isLocationListening) return
+        try { locationManager?.removeUpdates(this) } catch (_: Throwable) {}
+        isLocationListening = false
     }
 
     override fun onLocationChanged(location: Location) {
-        if (!autoStartEnabled || !location.hasSpeed()) return
-        if (location.hasAccuracy() && location.accuracy > 35f) return
-        val kmh = location.speed * 3.6f
-        if (kmh >= AUTO_START_SPEED_KMH && (softPaused || manualPaused)) {
-            manualPaused = false
-            isPaused = false
-            getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_PAUSED, false)
-                .apply()
-            exitSoftPause()
-            MotionTileService.requestSync(this)
-        }
+        if (!location.hasSpeed()) return
+        if (location.hasAccuracy() && location.accuracy > 25f) return
+        val rawKmh = (location.speed * 3.6f).coerceAtLeast(0f)
+        val filtered = if (rawKmh < 2.5f) 0f else rawKmh
+        smoothedSpeedKmh = if (filtered == 0f) 0f else smoothedSpeedKmh * 0.65f + filtered * 0.35f
+        speedValueText.text = smoothedSpeedKmh.roundToInt().toString()
+        speedHintText.text = "Estimasi GPS (±${location.accuracy.roundToInt()} m)"
     }
 
     @Deprecated("Deprecated in Java")
     override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-    override fun onProviderEnabled(provider: String) {}
-    override fun onProviderDisabled(provider: String) {}
+    override fun onProviderEnabled(provider: String) { startSpeedUpdatesIfPermitted() }
+    override fun onProviderDisabled(provider: String) {
+        smoothedSpeedKmh = 0f
+        speedValueText.text = "0"
+        speedHintText.text = "Aktifkan GPS HP untuk membaca kecepatan"
+    }
 
-    private fun applySensorRate(delay: Int) {
-        val sensor = accelSensor ?: return
-        if (currentSensorDelay == delay) return
-        sensorManager.unregisterListener(this)
-        sensorManager.registerListener(this, sensor, delay)
-
-        // Gyro + gravity hanya aktif saat mode jalan supaya baterai tetap irit saat pause/standby
-        if (delay == SensorManager.SENSOR_DELAY_GAME) {
-            val grav = gravitySensor
-            val gyro = gyroSensor
-            if (grav != null) {
-                sensorManager.registerListener(this, grav, delay)
-            }
-            if (gyro != null && (grav != null || usingFallbackAccel)) {
-                sensorManager.registerListener(this, gyro, delay)
-            }
+    private fun refreshSpeedUI() {
+        if (hasLocationPermission()) {
+            speedActionBtn.visibility = View.GONE
         } else {
-            latestYaw = 0f
-            smoothedYaw = 0f
-        }
-        currentSensorDelay = delay
-        lastTimestampMs = 0L
-    }
-
-    private fun checkSmartPause() {
-        if (!smartPauseEnabled || manualPaused) return
-        val idleMs = SystemClock.elapsedRealtime() - lastMotionMs
-        if (idleMs >= AUTO_STOP_MS && !autoStartEnabled) {
-            stoppedExplicitly = true
-            getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_SERVICE_ENABLED, false)
-                .putBoolean(KEY_PAUSED, false)
-                .apply()
-            postAutoStopNotification()
-            stopForegroundCompat()
-            stopSelf()
-        } else if (idleMs >= SOFT_PAUSE_MS && !softPaused) {
-            enterSoftPause()
+            speedActionBtn.visibility = View.VISIBLE
+            speedValueText.text = "--"
+            speedHintText.text = "Izin lokasi opsional untuk estimasi kecepatan"
         }
     }
 
-    private fun enterSoftPause() {
-        softPaused = true
-        resetVelocity()
-        applySensorRate(SensorManager.SENSOR_DELAY_NORMAL)
-        updateAutoStartMonitor()
-        animateFadeTo(0f)
-        updateNotification()
+    private fun isIgnoringBatteryOptimizations(): Boolean = try {
+        (getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
+    } catch (_: Throwable) {
+        false
     }
 
-    private fun exitSoftPause() {
-        softPaused = false
-        lastMotionMs = SystemClock.elapsedRealtime()
-        isSettled = false
-        applySensorRate(SensorManager.SENSOR_DELAY_GAME)
-        updateAutoStartMonitor()
-        animateFadeTo(1f)
-        updateNotification()
-    }
-
-    private fun animateFadeTo(target: Float) {
-        if (!::overlayView.isInitialized) return
-        fadeAnimator?.cancel()
-        val start = overlayView.getFadeAlpha()
-        if (abs(start - target) < 0.01f) {
-            overlayView.setFadeAlpha(target)
-            return
-        }
-        fadeAnimator = ValueAnimator.ofFloat(start, target).apply {
-            duration = if (target > start) 260L else 380L
-            addUpdateListener { anim ->
-                overlayView.setFadeAlpha(anim.animatedValue as Float)
-            }
-            start()
-        }
-    }
-
-    private fun getCurrentRotation(): Int {
-        return if (::overlayView.isInitialized && overlayView.display != null) {
-            overlayView.display.rotation
+    private fun refreshBatteryUI() {
+        if (isIgnoringBatteryOptimizations()) {
+            batteryStatusText.text = "Tanpa batasan — stabil di latar belakang"
+            batteryActionBtn.text = "Aman"
+            batteryActionBtn.setTextColor(Color.parseColor("#30D158"))
+            batteryActionBtn.background = pillBg(Color.argb(34, 48, 209, 88), Color.argb(90, 48, 209, 88))
         } else {
-            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-            dm.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+            batteryStatusText.text = "Disarankan: atur ke Tanpa batasan (HyperOS)"
+            batteryActionBtn.text = "Atur"
+            batteryActionBtn.setTextColor(Color.parseColor("#64A8FF"))
+            batteryActionBtn.background = pillBg(Color.argb(30, 47, 128, 237), Color.argb(90, 100, 168, 255))
         }
     }
 
-    private fun ensureNotificationChannel() {
-        val manager = getSystemService(NotificationManager::class.java)
-        val channel = NotificationChannel(
-            NOTIF_CHANNEL_ID,
-            "TenangdiJalan Overlay",
-            NotificationManager.IMPORTANCE_LOW
-        )
-        manager.createNotificationChannel(channel)
-    }
-
-    private fun buildForegroundNotification(): Notification {
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val pauseIntent = Intent(this, MotionOverlayService::class.java).apply {
-            action = ACTION_TOGGLE_PAUSE
-        }
-        val stopIntent = Intent(this, MotionOverlayService::class.java).apply {
-            action = ACTION_STOP_SERVICE
-        }
-        val pausePi = PendingIntent.getService(this, REQ_PAUSE, pauseIntent, flags)
-        val stopPi = PendingIntent.getService(this, REQ_STOP, stopIntent, flags)
-
-        val statusText = when {
-            manualPaused && autoStartEnabled -> "Dijeda — auto-start memantau kendaraan"
-            manualPaused -> "Dijeda sementara — tap Lanjutkan untuk aktif"
-            softPaused && autoStartEnabled -> "Standby auto-start (menunggu gerak)"
-            softPaused -> "Mode hemat daya (tidak ada gerak)"
-            else -> "Motion cues adaptif berjalan di layar"
-        }
-        val pauseLabel = if (manualPaused) "Lanjutkan" else "Jeda"
-        val noIcon: Icon? = null
-
-        return Notification.Builder(this, NOTIF_CHANNEL_ID)
-            .setContentTitle(if (manualPaused) "TenangdiJalan dijeda" else "TenangdiJalan aktif")
-            .setContentText(statusText)
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .setOngoing(true)
-            .addAction(Notification.Action.Builder(noIcon, pauseLabel, pausePi).build())
-            .addAction(Notification.Action.Builder(noIcon, "Matikan", stopPi).build())
-            .build()
-    }
-
-    private fun updateNotification() {
+    private fun openBatteryOptimizationSettings() {
         try {
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.notify(NOTIF_ID, buildForegroundNotification())
-        } catch (_: SecurityException) {
-        }
-    }
-
-    private fun postAutoStopNotification() {
-        try {
-            val manager = getSystemService(NotificationManager::class.java)
-            val notif = Notification.Builder(this, NOTIF_CHANNEL_ID)
-                .setContentTitle("TenangdiJalan dijeda otomatis")
-                .setContentText("Tidak ada pergerakan terdeteksi selama 15 menit.")
-                .setSmallIcon(android.R.drawable.ic_menu_compass)
-                .setAutoCancel(true)
-                .build()
-            manager.notify(AUTO_STOP_NOTIF_ID, notif)
-        } catch (_: SecurityException) {
-        }
-    }
-
-    private fun stopForegroundCompat() {
-        stopForeground(STOP_FOREGROUND_REMOVE)
-    }
-
-    override fun onSensorChanged(event: SensorEvent) {
-        if (manualPaused) return
-
-        // Update referensi gravitasi untuk proyeksi belokan gyroscope 3D
-        if (event.sensor.type == Sensor.TYPE_GRAVITY) {
-            gravX = event.values[0]
-            gravY = event.values[1]
-            gravZ = event.values[2]
-            hasGravity = true
-            return
-        }
-
-        // Update laju belok (yaw rate) terhadap sumbu gravitasi: + = belok kiri, - = belok kanan
-        if (event.sensor.type == Sensor.TYPE_GYROSCOPE) {
-            if (!hasGravity) return
-            val gLen = sqrt(gravX * gravX + gravY * gravY + gravZ * gravZ)
-            if (gLen > 4f) {
-                latestYaw =
-                    (event.values[0] * gravX + event.values[1] * gravY + event.values[2] * gravZ) / gLen
-                lastGyroMs = SystemClock.uptimeMillis()
-            }
-            return
-        }
-
-        // Step fisika hanya dijalankan pada tick akselerometer utama
-        if (event.sensor.type != accelSensor?.type) return
-
-        val now = SystemClock.uptimeMillis()
-        val dt = if (lastTimestampMs == 0L) {
-            0.016f
-        } else {
-            ((now - lastTimestampMs) / 1000f).coerceIn(0.001f, 0.05f)
-        }
-        lastTimestampMs = now
-
-        val rawAx: Float
-        val rawAy: Float
-        if (usingFallbackAccel) {
-            gravX = 0.90f * gravX + 0.10f * event.values[0]
-            gravY = 0.90f * gravY + 0.10f * event.values[1]
-            gravZ = 0.90f * gravZ + 0.10f * event.values[2]
-            hasGravity = true
-            rawAx = event.values[0] - gravX
-            rawAy = event.values[1] - gravY
-        } else {
-            rawAx = event.values[0]
-            rawAy = event.values[1]
-        }
-
-        val ax: Float
-        val ay: Float
-        when (getCurrentRotation()) {
-            Surface.ROTATION_90 -> {
-                ax = -rawAy
-                ay = rawAx
-            }
-            Surface.ROTATION_180 -> {
-                ax = -rawAx
-                ay = -rawAy
-            }
-            Surface.ROTATION_270 -> {
-                ax = rawAy
-                ay = -rawAx
-            }
-            else -> {
-                ax = rawAx
-                ay = rawAy
-            }
-        }
-
-        // Haluskan yaw agar kedutan tangan singkat teredam tapi belokan panjang tetap solid
-        val targetYaw = if (!softPaused && (now - lastGyroMs) < 300L) latestYaw else 0f
-        smoothedYaw += (1f - exp(-4.5f * dt)) * (targetYaw - smoothedYaw)
-
-        val effAx = when {
-            ax > deadzoneX -> ax - deadzoneX
-            ax < -deadzoneX -> ax + deadzoneX
-            else -> 0f
-        }
-        val effAy = when {
-            ay > deadzoneY -> ay - deadzoneY
-            ay < -deadzoneY -> ay + deadzoneY
-            else -> 0f
-        }
-        val effYaw = when {
-            smoothedYaw > deadzoneYaw -> smoothedYaw - deadzoneYaw
-            smoothedYaw < -deadzoneYaw -> smoothedYaw + deadzoneYaw
-            else -> 0f
-        }
-
-        val effMag = sqrt(effAx * effAx * 1.4f + effAy * effAy + effYaw * effYaw * 16f)
-        if (effMag > WAKE_EFF_THRESHOLD || abs(effYaw) > 0.03f) {
-            lastMotionMs = SystemClock.elapsedRealtime()
-            if (softPaused) {
-                exitSoftPause()
-            }
-        } else if (softPaused) {
-            return
-        }
-
-        val density = resources.displayMetrics.density
-        val sensScale = overlayView.getSensitivityScale()
-        val maxVelPx = maxSpeedDp * density * sensScale.coerceIn(0.6f, 1.8f)
-
-        val colSpacingX = overlayView.getColSpacingX()
-        val rowSpacingY = overlayView.getRowSpacingY()
-        val tileW = overlayView.getTileW()
-        val tileH = overlayView.getTileH()
-
-        // --- Horizontal: gabungan gaya lateral (effAx) + belokan berkelanjutan (effYaw) ---
-        var dxPx = 0f
-        if (effAx != 0f || effYaw != 0f) {
-            quietXTime = 0f
-            velXPx += ((-effAx) * gainXDp + effYaw * yawGainDp) * density * dt * sensScale
-            isSettled = false
-        } else {
-            quietXTime += dt
-        }
-        velXPx = (velXPx * exp(-dampingX * dt)).coerceIn(-maxVelPx, maxVelPx)
-        dxPx += velXPx * dt
-
-        val modX = wrapMod(worldOffsetX, colSpacingX)
-        val restDiffX = if (modX <= colSpacingX * 0.5f) -modX else colSpacingX - modX
-        if (effAx == 0f && effYaw == 0f && quietXTime > 1.2f) {
-            if (abs(restDiffX) > 0.5f) {
-                dxPx += restDiffX * (1f - exp(-2.2f * dt))
-                isSettled = false
-            } else {
-                dxPx += restDiffX
-            }
-        }
-        worldOffsetX = wrapMod(worldOffsetX + dxPx, tileW)
-
-        // --- Vertikal: pengereman / akselerasi ---
-        var dyPx = 0f
-        if (effAy != 0f) {
-            quietYTime = 0f
-            velYPx += (effAy * gainYDp) * density * dt * sensScale
-            isSettled = false
-        } else {
-            quietYTime += dt
-        }
-        velYPx = (velYPx * exp(-dampingY * dt)).coerceIn(-maxVelPx * 0.85f, maxVelPx * 0.85f)
-        dyPx += velYPx * dt
-
-        val modY = wrapMod(worldOffsetY, rowSpacingY)
-        val restDiffY = if (modY <= rowSpacingY * 0.5f) -modY else rowSpacingY - modY
-        if (effAy == 0f && quietYTime > 1.2f) {
-            if (abs(restDiffY) > 0.5f) {
-                dyPx += restDiffY * (1f - exp(-2.2f * dt))
-                isSettled = false
-            } else {
-                dyPx += restDiffY
-            }
-        }
-        worldOffsetY = wrapMod(worldOffsetY + dyPx, tileH)
-
-        // Rotasi halus bentuk sesuai kecepatan scroll lembar titik
-        val speedNormX = velXPx / (260f * density)
-        val speedNormY = velYPx / (260f * density)
-        val velRot = speedNormX * 85f + speedNormY * 36f
-        if (abs(velRot) > 0.25f) {
-            shapeAngle = (shapeAngle + velRot * dt) % 360f
-            dynamicPhase += dt * (1.2f + motionEnergy * 2.2f)
-        }
-
-        val targetEnergy = (effMag / 2.6f).coerceIn(0f, 1f)
-        val energySpeed = if (targetEnergy > motionEnergy) 14f else 7.5f
-        motionEnergy += (dt * energySpeed).coerceAtMost(1f) * (targetEnergy - motionEnergy)
-
-        val finalModX = wrapMod(worldOffsetX, colSpacingX)
-        val finalRestX = if (finalModX <= colSpacingX * 0.5f) finalModX else colSpacingX - finalModX
-        val finalModY = wrapMod(worldOffsetY, rowSpacingY)
-        val finalRestY = if (finalModY <= rowSpacingY * 0.5f) finalModY else rowSpacingY - finalModY
-
-        if (effAx == 0f && effAy == 0f && effYaw == 0f &&
-            abs(velXPx) < 2f * density && abs(velYPx) < 2f * density &&
-            finalRestX < 0.75f && finalRestY < 0.75f && motionEnergy < 0.006f
-        ) {
-            velXPx = 0f
-            velYPx = 0f
-            val snapX = if (finalModX <= colSpacingX * 0.5f) -finalModX else colSpacingX - finalModX
-            val snapY = if (finalModY <= rowSpacingY * 0.5f) -finalModY else rowSpacingY - finalModY
-            worldOffsetX = wrapMod(worldOffsetX + snapX, tileW)
-            worldOffsetY = wrapMod(worldOffsetY + snapY, tileH)
-            motionEnergy = 0f
-            if (!isSettled) {
-                isSettled = true
-                overlayView.updateMotion(worldOffsetX, worldOffsetY, 0f, shapeAngle, dynamicPhase)
-            }
-            return
-        }
-
-        overlayView.updateMotion(worldOffsetX, worldOffsetY, motionEnergy, shapeAngle, dynamicPhase)
-    }
-
-    private fun wrapMod(value: Float, mod: Float): Float {
-        if (mod <= 0f) return 0f
-        val m = value % mod
-        return if (m < 0f) m + mod else m
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
-
-    override fun onDestroy() {
-        super.onDestroy()
-        fadeAnimator?.cancel()
-        mainHandler.removeCallbacks(smartPauseRunnable)
-        stopGpsMonitor()
-        MainActivity.isRunning = false
-        isPaused = false
-        if (stoppedExplicitly) {
-            getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_SERVICE_ENABLED, false)
-                .putBoolean(KEY_PAUSED, false)
-                .apply()
-        }
-        MotionTileService.requestSync(this)
-        sensorManager.unregisterListener(this)
-        if (receiverRegistered) {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            })
+        } catch (_: Throwable) {
             try {
-                unregisterReceiver(styleReceiver)
-            } catch (_: IllegalArgumentException) {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Throwable) {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                })
             }
-            receiverRegistered = false
-        }
-        if (::overlayView.isInitialized && overlayView.isAttachedToWindow) {
-            windowManager.removeView(overlayView)
         }
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        when (requestCode) {
+            REQ_NOTIF_PERMISSION -> if (Settings.canDrawOverlays(this)) startOverlayService()
+            REQ_LOCATION_PERMISSION -> startSpeedUpdatesIfPermitted()
+            REQ_LOCATION_AUTO_START -> {
+                if (hasLocationPermission()) { setAutoStartEnabled(true); startSpeedUpdatesIfPermitted() }
+                else setAutoStartEnabled(false)
+            }
+        }
+    }
 
-    private class InfiniteSheetDotsView(context: Context) : View(context) {
+    private fun startOverlayService() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(MotionOverlayService.KEY_SERVICE_ENABLED, true)
+            .putBoolean(MotionOverlayService.KEY_PAUSED, false)
+            .apply()
+        startForegroundService(Intent(this, MotionOverlayService::class.java))
+        isRunning = true
+        MotionOverlayService.isPaused = false
+        refreshStatusUI()
+        toggleButton.postDelayed({ if (!isFinishing) refreshStatusUI() }, 300)
+    }
+
+    private fun refreshStatusUI() {
+        val hasOverlay = Settings.canDrawOverlays(this)
+        val dotColor: Int
+        if (isRunning && MotionOverlayService.isPaused) {
+            dotColor = Color.parseColor("#F2C94C")
+            statusTitle.text = "Dijeda"
+            statusHint.text = if (autoStartEnabled) "Auto-start memantau gerak kendaraan" else "Ketuk Lanjutkan untuk menampilkan titik lagi"
+            toggleButton.text = "Lanjutkan Overlay"
+            toggleButton.setTextColor(Color.WHITE)
+            toggleButton.background = pillBg(Color.parseColor("#2F80ED"), Color.argb(85, 255, 255, 255))
+        } else if (isRunning) {
+            dotColor = Color.parseColor("#30D158")
+            statusTitle.text = "Aktif"
+            statusHint.text = if (selectedPattern == MotionOverlayService.PATTERN_RAINDROP) {
+                "Rintik berirama berjalan di tepi layar"
+            } else {
+                "Rintik gerak berjalan di tepi layar"
+            }
+            toggleButton.text = "Hentikan Overlay"
+            toggleButton.setTextColor(Color.parseColor("#FF6961"))
+            toggleButton.background = pillBg(Color.argb(46, 255, 69, 58), Color.argb(100, 255, 105, 97))
+        } else if (!hasOverlay) {
+            dotColor = Color.parseColor("#F2C94C")
+            statusTitle.text = "Perlu izin overlay"
+            statusHint.text = "Ketuk tombol di bawah untuk mengaktifkan"
+            toggleButton.text = "Izinkan & Aktifkan"
+            toggleButton.setTextColor(Color.WHITE)
+            toggleButton.background = pillBg(Color.parseColor("#2F80ED"), Color.argb(85, 255, 255, 255))
+        } else {
+            dotColor = Color.argb(120, 255, 255, 255)
+            statusTitle.text = "Siap digunakan"
+            statusHint.text = "Ketuk saat mulai perjalanan"
+            toggleButton.text = "Aktifkan Overlay"
+            toggleButton.setTextColor(Color.WHITE)
+            toggleButton.background = pillBg(Color.parseColor("#2F80ED"), Color.argb(85, 255, 255, 255))
+        }
+        statusDot.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(dotColor) }
+    }
+
+    private fun loadPreferences() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val legacy = prefs.getInt(KEY_INTENSITY, 100)
+        selectedColor = prefs.getInt(KEY_COLOR, Color.WHITE)
+        dotOpacity = prefs.getInt(MotionOverlayService.KEY_OPACITY, 68)
+            .coerceIn(MotionOverlayService.MIN_OPACITY, MotionOverlayService.MAX_OPACITY)
+        dotSize = prefs.getInt(MotionOverlayService.KEY_SIZE, legacy)
+            .coerceIn(MotionOverlayService.MIN_DOT_SIZE, MotionOverlayService.MAX_DOT_SIZE)
+        dotSensitivity = prefs.getInt(MotionOverlayService.KEY_SENSITIVITY, legacy).coerceIn(40, 180)
+        selectedPreset = prefs.getString(MotionOverlayService.KEY_PRESET, MotionOverlayService.PRESET_BALANCED)
+            ?: MotionOverlayService.PRESET_BALANCED
+        selectedPattern = prefs.getString(MotionOverlayService.KEY_PATTERN, MotionOverlayService.PATTERN_RAINDROP)
+            ?: MotionOverlayService.PATTERN_RAINDROP
+        selectedAreaMode = prefs.getString(MotionOverlayService.KEY_AREA_MODE, MotionOverlayService.AREA_NO_TOP)
+            ?: MotionOverlayService.AREA_NO_TOP
+        selectedDensity = prefs.getString(MotionOverlayService.KEY_DENSITY, MotionOverlayService.DENSITY_NORMAL)
+            ?: MotionOverlayService.DENSITY_NORMAL
+        selectedSpreadMode = prefs.getString(MotionOverlayService.KEY_SIDE_COUNT, MotionOverlayService.SIDE_COUNT_TWO)
+            ?: MotionOverlayService.SIDE_COUNT_TWO
+        selectedShape = prefs.getString(MotionOverlayService.KEY_SHAPE, MotionOverlayService.SHAPE_CIRCLE)
+            ?: MotionOverlayService.SHAPE_CIRCLE
+        smartPauseEnabled = prefs.getBoolean(MotionOverlayService.KEY_SMART_PAUSE, true)
+        autoStartEnabled = prefs.getBoolean(MotionOverlayService.KEY_AUTO_START, false)
+    }
+
+    private fun applyPreset(preset: MotionPreset) {
+        selectedPreset = preset.id
+        dotOpacity = preset.opacity
+        dotSize = preset.size
+        dotSensitivity = preset.sensitivity
+
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(MotionOverlayService.KEY_PRESET, selectedPreset)
+            .putInt(MotionOverlayService.KEY_OPACITY, dotOpacity)
+            .putInt(MotionOverlayService.KEY_SIZE, dotSize)
+            .putInt(MotionOverlayService.KEY_SENSITIVITY, dotSensitivity)
+            .apply()
+
+        isUpdatingProgrammatically = true
+        opacitySeekBar.progress = dotOpacity - MotionOverlayService.MIN_OPACITY
+        sizeSeekBar.progress = dotSize - MotionOverlayService.MIN_DOT_SIZE
+        sensitivitySeekBar.progress = dotSensitivity - 40
+        isUpdatingProgrammatically = false
+
+        updatePresetHighlights()
+        updatePreview()
+        notifyStyleUpdated()
+    }
+
+    private fun onManualSliderChanged(key: String, value: Int, refreshPreview: Boolean) {
+        selectedPreset = MotionOverlayService.PRESET_CUSTOM
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(key, value)
+            .putString(MotionOverlayService.KEY_PRESET, selectedPreset)
+            .apply()
+        updatePresetHighlights()
+        if (refreshPreview) updatePreview()
+        notifyStyleUpdated()
+    }
+
+    private fun saveColorAndNotify() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putInt(KEY_COLOR, selectedColor).apply()
+        updateSwatchHighlights()
+        updatePreview()
+        notifyStyleUpdated()
+    }
+
+    private fun resetPreferences() {
+        selectedColor = Color.WHITE
+        selectedPattern = MotionOverlayService.PATTERN_RAINDROP
+        selectedAreaMode = MotionOverlayService.AREA_NO_TOP
+        selectedDensity = MotionOverlayService.DENSITY_NORMAL
+        selectedSpreadMode = MotionOverlayService.SIDE_COUNT_TWO
+        selectedShape = MotionOverlayService.SHAPE_CIRCLE
+        val defaultPreset = presetOptions.first { it.id == MotionOverlayService.PRESET_BALANCED }
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_COLOR, selectedColor)
+            .putInt(KEY_INTENSITY, 100)
+            .putString(MotionOverlayService.KEY_PATTERN, selectedPattern)
+            .putString(MotionOverlayService.KEY_AREA_MODE, selectedAreaMode)
+            .putString(MotionOverlayService.KEY_DENSITY, selectedDensity)
+            .putString(MotionOverlayService.KEY_SIDE_COUNT, selectedSpreadMode)
+            .putString(MotionOverlayService.KEY_SHAPE, selectedShape)
+            .apply()
+        applyPreset(defaultPreset)
+        updatePatternHighlights()
+        updateAreaHighlights()
+        updateDensityHighlights()
+        updateSpreadHighlights()
+        updateShapeHighlights()
+        updateSwatchHighlights()
+    }
+
+    private fun notifyStyleUpdated() {
+        sendBroadcast(Intent(ACTION_UPDATE_STYLE).apply { setPackage(packageName) })
+    }
+
+    private fun highlightSegment(buttons: List<Pair<String, TextView>>, activeId: String) {
+        for ((id, btn) in buttons) {
+            if (id == activeId) {
+                btn.setTextColor(Color.WHITE)
+                btn.background = pillBg(Color.parseColor("#2F80ED"), Color.argb(80, 255, 255, 255))
+            } else {
+                btn.setTextColor(Color.argb(175, 220, 230, 245))
+                btn.background = null
+            }
+        }
+    }
+
+    private fun updatePresetHighlights() {
+        presetStatusLabel.text = presetOptions.firstOrNull { it.id == selectedPreset }?.label ?: "Kustom"
+        highlightSegment(presetButtons, selectedPreset)
+    }
+
+    private fun updatePatternHighlights() {
+        highlightSegment(patternButtons, selectedPattern)
+        refreshStatusUI()
+    }
+    private fun updateAreaHighlights() = highlightSegment(areaButtons, selectedAreaMode)
+    private fun updateDensityHighlights() = highlightSegment(densityButtons, selectedDensity)
+    private fun updateSpreadHighlights() = highlightSegment(spreadButtons, selectedSpreadMode)
+    private fun updateShapeHighlights() = highlightSegment(shapeButtons, selectedShape)
+
+    private fun updateSwatchHighlights() {
+        colorLabel.text = swatchOptions.firstOrNull { it.second == selectedColor }?.first ?: "Kustom"
+        for ((colorValue, ring) in swatchRings) {
+            ring.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(
+                    dp(if (colorValue == selectedColor) 2f else 1f),
+                    if (colorValue == selectedColor) Color.WHITE else Color.argb(30, 255, 255, 255)
+                )
+            }
+        }
+    }
+
+    private fun updatePreview() {
+        previewView.setStyle(
+            color = selectedColor,
+            opacity = dotOpacity,
+            size = dotSize / 100f,
+            shape = selectedShape,
+            areaMode = selectedAreaMode,
+            densityMode = selectedDensity,
+            spreadMode = selectedSpreadMode,
+            patternMode = selectedPattern
+        )
+    }
+
+    private fun glassCard(paddingDp: Float): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        val pad = dp(paddingDp)
+        setPadding(pad, pad, pad, pad)
+        background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(Color.argb(28, 255, 255, 255), Color.argb(14, 210, 224, 255))
+        ).apply {
+            cornerRadius = dpF(24f)
+            setStroke(dp(1f), Color.argb(46, 255, 255, 255))
+        }
+    }
+
+    private fun pillBg(fillColor: Int, strokeColor: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dpF(999f)
+        setColor(fillColor)
+        setStroke(dp(1f), strokeColor)
+    }
+
+    private fun divider(): View = View(this).apply {
+        setBackgroundColor(Color.argb(24, 255, 255, 255))
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1f)).apply {
+            topMargin = dp(12f)
+            bottomMargin = dp(12f)
+        }
+    }
+
+    private fun spacer(heightDp: Float): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(heightDp))
+    }
+
+    private fun matchWrap(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+
+    private fun dp(value: Float): Int = (value * resources.displayMetrics.density).roundToInt()
+    private fun dpF(value: Float): Float = value * resources.displayMetrics.density
+
+    private class AmbientBgView(context: Context) : View(context) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var topGlow: RadialGradient? = null
+        private var bottomGlow: RadialGradient? = null
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w <= 0 || h <= 0) return
+            topGlow = RadialGradient(w * 0.18f, h * 0.08f, w * 0.85f, Color.argb(58, 47, 128, 237), Color.TRANSPARENT, Shader.TileMode.CLAMP)
+            bottomGlow = RadialGradient(w * 0.90f, h * 0.88f, w * 0.78f, Color.argb(38, 120, 155, 220), Color.TRANSPARENT, Shader.TileMode.CLAMP)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            bgPaint.color = Color.parseColor("#0B0E14")
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+            topGlow?.let { glowPaint.shader = it; canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), glowPaint) }
+            bottomGlow?.let { glowPaint.shader = it; canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), glowPaint) }
+        }
+    }
+
+    private class TDotLogoView(context: Context) : View(context) {
         private val density = resources.displayMetrics.density
+        private val rect = RectF()
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1f * density
+            color = Color.argb(46, 255, 255, 255)
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = Color.WHITE }
+        private var glowShader: RadialGradient? = null
 
-        private var safeLeft = dp(8f)
-        private var safeTop = dp(38f)
-        private var safeRight = dp(8f)
-        private var safeBottom = dp(20f)
+        private val logoDots = arrayOf(
+            floatArrayOf(0.18f, 0.25f, 0.042f), floatArrayOf(0.34f, 0.25f, 0.055f),
+            floatArrayOf(0.50f, 0.25f, 0.063f), floatArrayOf(0.66f, 0.25f, 0.055f),
+            floatArrayOf(0.82f, 0.25f, 0.042f), floatArrayOf(0.30f, 0.40f, 0.040f),
+            floatArrayOf(0.50f, 0.40f, 0.049f), floatArrayOf(0.70f, 0.40f, 0.040f),
+            floatArrayOf(0.41f, 0.55f, 0.040f), floatArrayOf(0.59f, 0.55f, 0.040f),
+            floatArrayOf(0.50f, 0.69f, 0.039f), floatArrayOf(0.50f, 0.81f, 0.026f)
+        )
 
-        // Batas layar luar (bezel penuh di kiri/kanan/bawah; aman di bawah status bar di atas)
-        private var frameLeft = 0f
-        private var frameTop = dp(38f)
-        private var frameRight = 0f
-        private var frameBottom = 0f
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w <= 0 || h <= 0) return
+            glowShader = RadialGradient(w * 0.5f, h * 0.40f, w * 0.55f, Color.argb(66, 47, 128, 237), Color.TRANSPARENT, Shader.TileMode.CLAMP)
+        }
 
-        private var isLandscape = false
-        private var usableW = 0f
-        private var usableH = 0f
-        private var sideBandW = dp(68f)
-        private var horizBandH = dp(74f)
-        private var innerGrowBandPx = dp(17f)
-        private var sterileCornerRadius = dp(30f)
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat(); val h = height.toFloat()
+            val half = strokePaint.strokeWidth / 2f; val corner = 12f * density
+            rect.set(half, half, w - half, h - half)
+            bgPaint.shader = null; bgPaint.color = Color.parseColor("#0B0E14")
+            canvas.drawRoundRect(rect, corner, corner, bgPaint)
+            glowShader?.let { bgPaint.shader = it; canvas.drawRoundRect(rect, corner, corner, bgPaint) }
+            bgPaint.shader = null
+            canvas.drawRoundRect(rect, corner, corner, strokePaint)
+            val s = minOf(w, h)
+            for (d in logoDots) canvas.drawCircle(d[0] * w, d[1] * h, d[2] * s, dotPaint)
+        }
+    }
 
-        // Metrik satu lembaran matriks titik kontinu tanpa batas (world-space lattice)
-        private var colSpacingX = dp(56f)
-        private var rowSpacingY = dp(44f)
-        private var originX = 0f
-        private var originY = 0f
-        private var useStagger = true
-        private var periodCols = 2
-        private var periodRows = 2
-        private var tileW = dp(112f)
-        private var tileH = dp(88f)
+    private class DotPreviewView(context: Context) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val scaledDensity = resources.displayMetrics.scaledDensity
 
+        private val cardRect = RectF()
+        private val bezelRect = RectF()
+        private val screenClipPath = Path()
+        private val islandRect = RectF()
         private val sterileRect = RectF()
         private val sterilePath = Path()
-
-        // State gerak lembaran
-        private var worldOffsetX = 0f
-        private var worldOffsetY = 0f
-        private var energy = 0f
-        private var shapeAngle = 0f
-        private var dynamicPhase = 0f
-        private var fadeAlpha = 1f
-
-        // Preferensi pengguna
-        private var dotColor = Color.WHITE
-        private var isDarkDot = false
-        private var sizeScale = 1f
-        private var sensitivityScale = 1f
-        private var opacityPercent = 80
-        private var patternMode = PATTERN_REGULAR
-        private var areaMode = AREA_FULL
-        private var densityMode = DENSITY_NORMAL
-        private var sideCountMode = SIDE_COUNT_AUTO
-        private var shapeMode = SHAPE_CIRCLE
-
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val shadowInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val shadowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val pillRect = RectF()
+        private val pillClipPath = Path()
         private val shapePath = Path()
         private val shapeRect = RectF()
+        private val ctaRect = RectF()
 
-        init {
-            setOnApplyWindowInsetsListener { _, insets ->
-                val padExtra = dp(6f)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val sys = insets.getInsetsIgnoringVisibility(
-                        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
-                    )
-                    safeLeft = maxOf(sys.left.toFloat() + padExtra, dp(6f))
-                    safeTop = maxOf(sys.top.toFloat() + padExtra, dp(16f))
-                    safeRight = maxOf(sys.right.toFloat() + padExtra, dp(6f))
-                    safeBottom = maxOf(sys.bottom.toFloat(), dp(8f))
-                } else {
-                    @Suppress("DEPRECATION")
-                    val topBase = insets.systemWindowInsetTop
-                    @Suppress("DEPRECATION")
-                    val bottomBase = insets.systemWindowInsetBottom
-                    @Suppress("DEPRECATION")
-                    val leftBase = insets.systemWindowInsetLeft
-                    @Suppress("DEPRECATION")
-                    val rightBase = insets.systemWindowInsetRight
-                    val cutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) insets.displayCutout else null
-                    safeLeft = maxOf(maxOf(leftBase, cutout?.safeInsetLeft ?: 0).toFloat() + padExtra, dp(6f))
-                    safeTop = maxOf(maxOf(topBase, cutout?.safeInsetTop ?: 0).toFloat() + padExtra, dp(16f))
-                    safeRight = maxOf(maxOf(rightBase, cutout?.safeInsetRight ?: 0).toFloat() + padExtra, dp(6f))
-                    safeBottom = maxOf(maxOf(bottomBase, cutout?.safeInsetBottom ?: 0).toFloat(), dp(8f))
-                }
-                updateGridMetrics(width, height)
-                insets
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1f * density }
+        private val sterileBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 0.85f * density; color = Color.argb(72, 255, 255, 255)
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val shadowInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val shadowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
+        private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif-medium", Typeface.BOLD) }
+        private val descPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.create("sans-serif", Typeface.NORMAL) }
+
+        private var frameLeft = 0f; private var frameTop = 0f; private var frameRight = 0f; private var frameBottom = 0f
+        private var usableW = 0f; private var usableH = 0f
+        private var pxPerMiniDp = 0.22f
+        private var sideBandW = 0f; private var horizBandH = 0f
+        private var innerGrowBandPx = 0f; private var sterileCornerRadius = 0f
+        private var tileW = 1f; private var tileH = 1f
+        private var lastDensityBuilt = ""
+        private var drops: List<RaindropLayout.DropPoint> = emptyList()
+        private val rintikEngine = RintikEngine(20261220L)
+        private val evalOut = FloatArray(2)
+        private val offsetOut = FloatArray(2)
+
+        private var dotColor = Color.WHITE
+        private var opacityPercent = 68
+        private var sizeScale = 1f
+        private var shapeMode = MotionOverlayService.SHAPE_CIRCLE
+        private var areaMode = MotionOverlayService.AREA_NO_TOP
+        private var densityMode = MotionOverlayService.DENSITY_NORMAL
+        private var spreadMode = MotionOverlayService.SIDE_COUNT_TWO
+        private var patternMode = MotionOverlayService.PATTERN_RAINDROP
+
+        private var demoAnimator: ValueAnimator? = null
+        private var isDemoRunning = false
+        private var worldOffsetX = 0f
+        private var pendingDemoDx = 0f
+        private var shapeAngle = 0f
+        private var dynamicPhase = 0f
+        private var prevShiftTiles = 0f
+
+        private var isHostActive = true
+        private var rintikTickActive = false
+        private var lastRintikMs = 0L
+
+        private val rintikTicker = object : Runnable {
+            override fun run() {
+                if (!rintikTickActive) return
+                val now = SystemClock.uptimeMillis()
+                val dt = if (lastRintikMs == 0L) 0.033f else ((now - lastRintikMs) / 1000f).coerceIn(0.004f, 0.1f)
+                lastRintikMs = now
+
+                val dx = pendingDemoDx
+                pendingDemoDx = 0f
+                rintikEngine.step(
+                    dtSec = dt,
+                    dxPx = dx,
+                    dyPx = 0f,
+                    timeScale = if (isDemoRunning) 0.88f else 1.0f,
+                    targetCalmDim = 1.0f
+                )
+                invalidate()
+                postDelayed(this, if (isDemoRunning) 16L else 33L)
             }
-            reloadPreferences()
+        }
+
+        private val swatchBgColors = intArrayOf(
+            Color.parseColor("#10141E"),
+            Color.parseColor("#2F69B0"),
+            Color.parseColor("#E6ECF4")
+        )
+
+        private fun dp(v: Float): Float = v * density
+        private fun sp(v: Float): Float = v * scaledDensity
+        private fun wrapMod(v: Float, m: Float): Float = if (m <= 0f) 0f else ((v % m) + m) % m
+
+        fun setHostActive(active: Boolean) {
+            isHostActive = active
+            updateRintikTicker()
+        }
+
+        private fun updateRintikTicker() {
+            val shouldRun = isHostActive &&
+                isAttachedToWindow &&
+                windowVisibility == View.VISIBLE &&
+                patternMode == MotionOverlayService.PATTERN_RAINDROP
+            if (shouldRun && !rintikTickActive) {
+                rintikTickActive = true
+                lastRintikMs = SystemClock.uptimeMillis()
+                removeCallbacks(rintikTicker)
+                post(rintikTicker)
+            } else if (!shouldRun && rintikTickActive) {
+                rintikTickActive = false
+                removeCallbacks(rintikTicker)
+                pendingDemoDx = 0f
+            }
         }
 
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
-            requestApplyInsets()
+            updateRintikTicker()
+        }
+
+        override fun onDetachedFromWindow() {
+            super.onDetachedFromWindow()
+            demoAnimator?.cancel()
+            rintikTickActive = false
+            removeCallbacks(rintikTicker)
+        }
+
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            updateRintikTicker()
+        }
+
+        fun setStyle(
+            color: Int, opacity: Int, size: Float, shape: String,
+            areaMode: String, densityMode: String, spreadMode: String, patternMode: String
+        ) {
+            this.dotColor = color
+            this.opacityPercent = opacity.coerceIn(MotionOverlayService.MIN_OPACITY, MotionOverlayService.MAX_OPACITY)
+            this.sizeScale = size.coerceIn(MotionOverlayService.MIN_DOT_SIZE / 100f, MotionOverlayService.MAX_DOT_SIZE / 100f)
+            this.shapeMode = shape
+            this.areaMode = areaMode
+            this.densityMode = densityMode
+            this.spreadMode = spreadMode
+            this.patternMode = patternMode
+            if (!isDemoRunning) {
+                worldOffsetX = 0f
+                shapeAngle = 0f
+                dynamicPhase = if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) 0.9f else 0f
+            }
+            rintikEngine.updateSizeScale(this.sizeScale)
+            updateMiniMetrics(width, height)
+            updateRintikTicker()
+            invalidate()
+        }
+
+        fun triggerTurnPreview() {
+            demoAnimator?.cancel()
+            isDemoRunning = true
+            prevShiftTiles = 0f
+            worldOffsetX = 0f
+            pendingDemoDx = 0f
+            shapeAngle = 0f
+            demoAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 2800L
+                interpolator = LinearInterpolator()
+                addUpdateListener { anim ->
+                    val t = anim.animatedValue as Float
+                    val shiftTiles = when {
+                        t < 0.44f -> { val u = t / 0.44f; -1.2f * (u * u * (3f - 2f * u)) }
+                        t < 0.56f -> -1.2f
+                        else -> { val u = (t - 0.56f) / 0.44f; -1.2f + 1.2f * (u * u * (3f - 2f * u)) }
+                    }
+                    val delta = shiftTiles - prevShiftTiles
+                    prevShiftTiles = shiftTiles
+                    val dx = delta * tileW
+                    worldOffsetX = wrapMod(shiftTiles * tileW, tileW)
+                    pendingDemoDx += dx
+                    shapeAngle = (shapeAngle + delta * 95f) % 360f
+                    if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) dynamicPhase = 0.9f + t * 10f
+                    if (patternMode != MotionOverlayService.PATTERN_RAINDROP) invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        isDemoRunning = false
+                        worldOffsetX = 0f
+                        pendingDemoDx = 0f
+                        shapeAngle = 0f
+                        dynamicPhase = if (patternMode == MotionOverlayService.PATTERN_DYNAMIC) 0.9f else 0f
+                        invalidate()
+                    }
+                    override fun onAnimationCancel(animation: Animator) {
+                        isDemoRunning = false
+                        pendingDemoDx = 0f
+                    }
+                })
+                start()
+            }
         }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
-            updateGridMetrics(w, h)
+            updateMiniMetrics(w, h)
         }
 
-        private fun updateGridMetrics(w: Int, h: Int) {
+        private fun updateMiniMetrics(w: Int, h: Int) {
             if (w <= 0 || h <= 0) return
-            isLandscape = w > h
 
-            frameLeft = if (isLandscape) safeLeft else 0f
-            frameRight = if (isLandscape) (w - safeRight) else w.toFloat()
-            frameTop = safeTop
-            frameBottom = h.toFloat()
+            val padV = dp(11f); val padL = dp(14f)
+            val phoneH = (h - padV * 2f).coerceAtLeast(dp(80f))
+            val phoneW = minOf(w * 0.34f, phoneH * 0.63f).coerceAtLeast(dp(64f))
+            bezelRect.set(padL, padV, padL + phoneW, padV + phoneH)
 
-            usableW = (frameRight - frameLeft).coerceAtLeast(dp(120f))
-            usableH = (frameBottom - frameTop).coerceAtLeast(dp(160f))
+            val bezelSide = dp(2.5f); val bezelTop = dp(9.5f); val bezelBottom = dp(2.5f)
+            frameLeft = bezelRect.left + bezelSide
+            frameRight = bezelRect.right - bezelSide
+            frameTop = bezelRect.top + bezelTop
+            frameBottom = bezelRect.bottom - bezelBottom
 
-            // Lebarkan sedikit area pinggir saat ukuran titik besar (220% - 500%)
-            val extraSizeFactor = (sizeScale - 2.2f).coerceAtLeast(0f)
-            val autoBandBonus = if (sideCountMode == SIDE_COUNT_AUTO) dp(4f) else 0f
+            val islandW = phoneW * 0.28f; val islandH = dp(4.2f)
+            val islandTop = bezelRect.top + (bezelTop - islandH) * 0.5f + dp(0.4f)
+            islandRect.set(bezelRect.centerX() - islandW * 0.5f, islandTop, bezelRect.centerX() + islandW * 0.5f, islandTop + islandH)
 
-            if (isLandscape) {
-                val baseSide = (usableW * 0.105f).coerceIn(dp(50f), dp(76f)) + autoBandBonus
-                val baseHoriz = (usableH * 0.18f).coerceIn(dp(48f), dp(72f)) + autoBandBonus
-                sideBandW = (baseSide + extraSizeFactor * dp(5.5f)).coerceAtMost(usableW * 0.24f)
-                horizBandH = (baseHoriz + extraSizeFactor * dp(4.0f)).coerceAtMost(usableH * 0.27f)
-                sterileCornerRadius = dp(24f)
-            } else {
-                val baseSide = (usableW * 0.165f).coerceIn(dp(54f), dp(80f)) + autoBandBonus
-                val baseHoriz = (usableH * 0.095f).coerceIn(dp(60f), dp(86f)) + autoBandBonus
-                sideBandW = (baseSide + extraSizeFactor * dp(6.5f)).coerceAtMost(usableW * 0.25f)
-                horizBandH = (baseHoriz + extraSizeFactor * dp(4.5f)).coerceAtMost(usableH * 0.19f)
-                sterileCornerRadius = dp(30f)
-            }
+            usableW = (frameRight - frameLeft).coerceAtLeast(dp(40f))
+            usableH = (frameBottom - frameTop).coerceAtLeast(dp(60f))
 
-            // Definisikan Layar Steril sesuai pilihan Area dot:
-            // - Pinggir: kiri/kanan penuh atas-bawah (tengah atas & bawah kosong)
-            // - Tanpa Atas: kiri, kanan, dan bawah (tengah atas kosong)
-            // - Full Sisi: bingkai penuh 4 sisi seperti skema lstr.jpg
-            val offscreenPad = dp(500f)
-            val sLeft = minOf(frameLeft + sideBandW, (frameLeft + frameRight) * 0.5f - dp(20f))
-            val sRight = maxOf(frameRight - sideBandW, (frameLeft + frameRight) * 0.5f + dp(20f))
+            pxPerMiniDp = (usableW / 400f).coerceAtLeast(0.1f)
+            tileW = RaindropLayout.TILE_W_DP * pxPerMiniDp
+            tileH = RaindropLayout.TILE_H_DP * pxPerMiniDp
+
+            val (sidePx, horizPx) = RaindropLayout.computeBandsPx(
+                usableW, usableH, false, spreadMode, sizeScale, pxPerMiniDp
+            )
+            sideBandW = sidePx
+            horizBandH = horizPx
+
+            val offscreenPad = dp(120f)
             val sTop = when (areaMode) {
-                AREA_SIDES, AREA_NO_TOP -> frameTop - offscreenPad
-                else -> minOf(frameTop + horizBandH, (frameTop + frameBottom) * 0.5f - dp(20f))
+                MotionOverlayService.AREA_SIDES, MotionOverlayService.AREA_NO_TOP -> frameTop - offscreenPad
+                else -> frameTop + horizBandH
             }
             val sBottom = when (areaMode) {
-                AREA_SIDES -> frameBottom + offscreenPad
-                else -> maxOf(frameBottom - horizBandH, (frameTop + frameBottom) * 0.5f + dp(20f))
+                MotionOverlayService.AREA_SIDES -> frameBottom + offscreenPad
+                else -> frameBottom - horizBandH
             }
-            sterileRect.set(sLeft, sTop, sRight, sBottom)
-            val maxCorner = minOf(sterileRect.width(), sterileRect.height()) * 0.4f
-            sterileCornerRadius = minOf(sterileCornerRadius, maxCorner)
+            sterileRect.set(frameLeft + sideBandW, sTop, frameRight - sideBandW, sBottom)
+            sterileCornerRadius = minOf(28f * pxPerMiniDp, minOf(sterileRect.width(), sterileRect.height()) * 0.4f)
             sterilePath.reset()
-            sterilePath.addRoundRect(
-                sterileRect,
-                sterileCornerRadius,
-                sterileCornerRadius,
-                Path.Direction.CW
+            sterilePath.addRoundRect(sterileRect, sterileCornerRadius, sterileCornerRadius, Path.Direction.CW)
+            innerGrowBandPx = minOf(sideBandW, horizBandH) * 0.28f
+
+            if (lastDensityBuilt != densityMode) {
+                drops = RaindropLayout.generateTile(densityMode)
+                lastDensityBuilt = densityMode
+            }
+            rintikEngine.configure(
+                frameLeft = frameLeft,
+                frameTop = frameTop,
+                frameRight = frameRight,
+                frameBottom = frameBottom,
+                sideBandW = sideBandW,
+                horizBandH = horizBandH,
+                sterileLeft = sterileRect.left,
+                sterileTop = sterileRect.top,
+                sterileRight = sterileRect.right,
+                sterileBottom = sterileRect.bottom,
+                areaMode = areaMode,
+                densityMode = densityMode,
+                sizeScale = sizeScale,
+                pxPerDp = pxPerMiniDp
             )
-
-            innerGrowBandPx = minOf(sideBandW, horizBandH) * 0.24f
-
-            // Konfigurasi satu lembaran matriks titik simetris kiri-kanan
-            when (sideCountMode) {
-                SIDE_COUNT_ONE -> {
-                    useStagger = false
-                    periodCols = 4
-                    periodRows = 4
-                    val centerSpan = (usableW - sideBandW).coerceAtLeast(dp(40f))
-                    val numCols = maxOf(2, (centerSpan / sideBandW).roundToInt())
-                    colSpacingX = centerSpan / numCols
-                    originX = frameLeft + sideBandW * 0.5f
-                }
-                SIDE_COUNT_TWO -> {
-                    useStagger = false
-                    periodCols = 4
-                    periodRows = 4
-                    val outerOff = sideBandW * 0.25f
-                    val outerSpan = (usableW - 2f * outerOff).coerceAtLeast(dp(40f))
-                    val numCols = maxOf(4, (outerSpan / (sideBandW * 0.48f)).roundToInt())
-                    colSpacingX = outerSpan / numCols
-                    originX = frameLeft + outerOff
-                }
-                else -> {
-                    // Otomatis: hexagonal / brick staggered polka-dot sheet (seperti skema lstr.jpg)
-                    useStagger = true
-                    periodCols = 2
-                    periodRows = 2
-                    val outerOff = sideBandW * 0.24f
-                    val outerSpan = (usableW - 2f * outerOff).coerceAtLeast(dp(40f))
-                    val numCols = maxOf(3, (outerSpan / (sideBandW * 0.88f)).roundToInt())
-                    colSpacingX = outerSpan / numCols
-                    originX = frameLeft + outerOff
-                }
-            }
-
-            // Kerapatan vertikal antar baris (Otomatis selalu genap agar simetri sudut rapi)
-            val desiredRow = when (densityMode) {
-                DENSITY_LOW -> dp(68f)
-                DENSITY_HIGH -> dp(32f)
-                else -> dp(44f)
-            }
-            val topOriginOff = if (useStagger) horizBandH * 0.28f else horizBandH * 0.36f
-            val vSpan = (usableH - 2f * topOriginOff).coerceAtLeast(dp(80f))
-            val rawRows = maxOf(4f, vSpan / desiredRow)
-            val numRows = if (useStagger) {
-                maxOf(4, (rawRows / 2f).roundToInt() * 2)
-            } else {
-                maxOf(4, rawRows.roundToInt())
-            }
-            rowSpacingY = vSpan / numRows
-            originY = frameTop + topOriginOff
-
-            tileW = colSpacingX * periodCols
-            tileH = rowSpacingY * periodRows
         }
-
-        private fun dp(value: Float): Float = value * density
 
         private fun distanceToSterile(px: Float, py: Float): Float {
-            val cx = sterileRect.centerX()
-            val cy = sterileRect.centerY()
-            val hx = sterileRect.width() * 0.5f
-            val hy = sterileRect.height() * 0.5f
-            val cr = sterileCornerRadius
-
-            val dx = abs(px - cx) - (hx - cr)
-            val dy = abs(py - cy) - (hy - cr)
-            val outsideX = maxOf(dx, 0f)
-            val outsideY = maxOf(dy, 0f)
-            val outsideDist = sqrt(outsideX * outsideX + outsideY * outsideY)
-            val insideDist = minOf(maxOf(dx, dy), 0f)
-            return outsideDist + insideDist - cr
-        }
-
-        fun getSensitivityScale(): Float = sensitivityScale
-        fun getColSpacingX(): Float = colSpacingX.coerceAtLeast(1f)
-        fun getRowSpacingY(): Float = rowSpacingY.coerceAtLeast(1f)
-        fun getTileW(): Float = tileW.coerceAtLeast(1f)
-        fun getTileH(): Float = tileH.coerceAtLeast(1f)
-        fun getLayoutSignature(): String = "$areaMode|$sideCountMode|$densityMode"
-        fun getFadeAlpha(): Float = fadeAlpha
-
-        fun setFadeAlpha(alpha: Float) {
-            fadeAlpha = alpha.coerceIn(0f, 1f)
-            invalidate()
-        }
-
-        fun reloadPreferences() {
-            val prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-            val legacy = prefs.getInt(MainActivity.KEY_INTENSITY, 100)
-            dotColor = prefs.getInt(MainActivity.KEY_COLOR, Color.WHITE)
-            sizeScale = prefs.getInt(KEY_SIZE, legacy).coerceIn(MIN_DOT_SIZE, MAX_DOT_SIZE) / 100f
-            sensitivityScale = prefs.getInt(KEY_SENSITIVITY, legacy).coerceIn(40, 180) / 100f
-            opacityPercent = prefs.getInt(KEY_OPACITY, 80).coerceIn(35, 100)
-            patternMode = prefs.getString(KEY_PATTERN, PATTERN_REGULAR) ?: PATTERN_REGULAR
-            areaMode = prefs.getString(KEY_AREA_MODE, AREA_FULL) ?: AREA_FULL
-            densityMode = prefs.getString(KEY_DENSITY, DENSITY_NORMAL) ?: DENSITY_NORMAL
-            sideCountMode = prefs.getString(KEY_SIDE_COUNT, SIDE_COUNT_AUTO) ?: SIDE_COUNT_AUTO
-            shapeMode = prefs.getString(KEY_SHAPE, SHAPE_CIRCLE) ?: SHAPE_CIRCLE
-            isDarkDot = Color.luminance(dotColor) < 0.35f
-            updateGridMetrics(width, height)
-            invalidate()
-        }
-
-        fun updateMotion(
-            offsetX: Float,
-            offsetY: Float,
-            motionEnergy: Float,
-            angle: Float,
-            phase: Float
-        ) {
-            worldOffsetX = offsetX
-            worldOffsetY = offsetY
-            energy = motionEnergy
-            shapeAngle = angle
-            dynamicPhase = phase
-            invalidate()
+            val dx = abs(px - sterileRect.centerX()) - (sterileRect.width() * 0.5f - sterileCornerRadius)
+            val dy = abs(py - sterileRect.centerY()) - (sterileRect.height() * 0.5f - sterileCornerRadius)
+            val ox = maxOf(dx, 0f); val oy = maxOf(dy, 0f)
+            return sqrt(ox * ox + oy * oy) + minOf(maxOf(dx, dy), 0f) - sterileCornerRadius
         }
 
         private fun buildShapePath(radius: Float) {
             shapePath.reset()
             when (shapeMode) {
-                SHAPE_SQUARE -> {
+                MotionOverlayService.SHAPE_SQUARE -> {
                     val c = radius * 0.28f
                     shapeRect.set(-radius, -radius, radius, radius)
                     shapePath.addRoundRect(shapeRect, c, c, Path.Direction.CW)
                 }
-                SHAPE_TRIANGLE -> {
+                MotionOverlayService.SHAPE_TRIANGLE -> {
                     for (i in 0 until 3) {
                         val a = Math.toRadians((i * 120 - 90).toDouble())
                         val px = (cos(a) * radius * 1.18f).toFloat()
@@ -1151,21 +1670,17 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                     }
                     shapePath.close()
                 }
-                SHAPE_DIAMOND -> {
-                    shapePath.moveTo(0f, -radius * 1.18f)
-                    shapePath.lineTo(radius * 0.92f, 0f)
-                    shapePath.lineTo(0f, radius * 1.18f)
-                    shapePath.lineTo(-radius * 0.92f, 0f)
+                MotionOverlayService.SHAPE_DIAMOND -> {
+                    shapePath.moveTo(0f, -radius * 1.18f); shapePath.lineTo(radius * 0.92f, 0f)
+                    shapePath.lineTo(0f, radius * 1.18f); shapePath.lineTo(-radius * 0.92f, 0f)
                     shapePath.close()
                 }
-                SHAPE_STAR -> {
-                    val outer = radius * 1.24f
-                    val inner = radius * 0.54f
+                MotionOverlayService.SHAPE_STAR -> {
+                    val outer = radius * 1.24f; val inner = radius * 0.54f
                     for (i in 0 until 10) {
                         val r = if (i % 2 == 0) outer else inner
                         val a = Math.toRadians((i * 36 - 90).toDouble())
-                        val px = (cos(a) * r).toFloat()
-                        val py = (sin(a) * r).toFloat()
+                        val px = (cos(a) * r).toFloat(); val py = (sin(a) * r).toFloat()
                         if (i == 0) shapePath.moveTo(px, py) else shapePath.lineTo(px, py)
                     }
                     shapePath.close()
@@ -1173,187 +1688,266 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             }
         }
 
-        private fun drawCueDot(
-            canvas: Canvas,
-            x: Float,
-            y: Float,
-            baseDp: Float,
-            sizeJitter: Float,
-            userAlpha: Int,
-            r: Int,
-            g: Int,
-            b: Int,
-            shadowRgb: Int,
-            shadowShiftY: Float,
-            innerPad: Float,
-            outerPad: Float,
-            dotSeed: Int
-        ) {
-            val sdf = distanceToSterile(x, y)
-            if (sdf <= 0f) return // Layar steril: mutlak tanpa dot
-
-            val dynScale = if (patternMode == PATTERN_DYNAMIC) {
-                0.86f + 0.24f * sin(dynamicPhase + dotSeed * 1.37f)
-            } else {
-                1f
-            }
-
-            // Ukuran normal penuh di bezel luar (tanpa mengecil)
-            val boostRadius = dp(energy * 2.4f) * sizeScale.coerceAtMost(2.2f)
-            val fullRadius = dp(baseDp) * sizeScale * sizeJitter * dynScale + boostRadius
-            if (fullRadius < dp(0.4f)) return
-
-            // Hanya mengecil/membesar saat mendekati batas Layar Steril
-            val shapeReach = if (shapeMode == SHAPE_CIRCLE) 1.0f else 1.24f
-            val growDist = maxOf(innerGrowBandPx, fullRadius * shapeReach * 1.25f)
-            val tNorm = (sdf / growDist).coerceIn(0f, 1f)
-            val smoothScale = tNorm * tNorm * (3f - 2f * tNorm)
-            val roundFitScale = (sdf / (fullRadius * shapeReach)).coerceIn(0f, 1f)
-            val sterileScale = minOf(smoothScale, roundFitScale)
-            if (sterileScale <= 0.02f) return
-
-            val radius = fullRadius * sterileScale
-            if (radius < dp(0.4f)) return
-
-            val alphaFactor = if (sterileScale < 0.35f) (sterileScale / 0.35f) else 1f
-            val dotAlpha = (userAlpha * alphaFactor).roundToInt().coerceIn(0, 255)
-            if (dotAlpha < 4) return
-
-            val shadowScale = sterileScale.coerceIn(0.2f, 1f)
-            shadowOuterPaint.color = Color.argb((dotAlpha * 0.24f).toInt(), shadowRgb, shadowRgb, shadowRgb)
-            shadowInnerPaint.color = Color.argb((dotAlpha * 0.48f).toInt(), shadowRgb, shadowRgb, shadowRgb)
-            paint.color = Color.argb(dotAlpha, r, g, b)
-
-            val padInner = innerPad * shadowScale
-            val padOuter = outerPad * shadowScale
-            val shiftY = shadowShiftY * shadowScale
-
-            if (shapeMode == SHAPE_CIRCLE) {
-                canvas.drawCircle(x, y + shiftY, radius + padOuter, shadowOuterPaint)
-                canvas.drawCircle(x, y + shiftY, radius + padInner, shadowInnerPaint)
-                canvas.drawCircle(x, y, radius, paint)
+        private fun drawSingleShape(canvas: Canvas, x: Float, y: Float, r: Float, rot: Float, shY: Float, pIn: Float, pOut: Float) {
+            if (shapeMode == MotionOverlayService.SHAPE_CIRCLE) {
+                canvas.drawCircle(x, y + shY, r + pOut, shadowOuterPaint)
+                canvas.drawCircle(x, y + shY, r + pIn, shadowInnerPaint)
+                canvas.drawCircle(x, y, r, dotPaint)
                 return
             }
-
-            val rot = shapeAngle + if (patternMode == PATTERN_DYNAMIC) dotSeed * 18f else 0f
             canvas.save()
-            canvas.translate(x, y)
-            canvas.rotate(rot)
-
-            canvas.save()
-            canvas.translate(0f, shiftY)
-            buildShapePath(radius + padOuter)
-            canvas.drawPath(shapePath, shadowOuterPaint)
-            buildShapePath(radius + padInner)
-            canvas.drawPath(shapePath, shadowInnerPaint)
+            canvas.translate(x, y); canvas.rotate(rot)
+            canvas.save(); canvas.translate(0f, shY)
+            buildShapePath(r + pOut); canvas.drawPath(shapePath, shadowOuterPaint)
+            buildShapePath(r + pIn); canvas.drawPath(shapePath, shadowInnerPaint)
             canvas.restore()
-
-            buildShapePath(radius)
-            canvas.drawPath(shapePath, paint)
+            buildShapePath(r); canvas.drawPath(shapePath, dotPaint)
             canvas.restore()
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (usableW <= 0f || usableH <= 0f || fadeAlpha <= 0.005f) return
+            val w = width.toFloat(); val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
 
-            val baseAlpha = (opacityPercent / 100f * 255f).roundToInt().coerceIn(89, 255)
-            val userAlpha = (baseAlpha * fadeAlpha).roundToInt().coerceIn(0, 255)
-            if (userAlpha < 2) return
+            val cardCorner = dp(18f)
+            cardRect.set(0f, 0f, w, h)
+            bgPaint.color = Color.argb(115, 10, 14, 22)
+            canvas.drawRoundRect(cardRect, cardCorner, cardCorner, bgPaint)
 
-            val shadowRgb = if (isDarkDot) 255 else 0
-            val rColor = Color.red(dotColor)
-            val gColor = Color.green(dotColor)
-            val bColor = Color.blue(dotColor)
+            val bezelCorner = dp(14f)
+            bgPaint.color = Color.parseColor("#0A0D13")
+            canvas.drawRoundRect(bezelRect, bezelCorner, bezelCorner, bgPaint)
 
-            val padScale = sizeScale.coerceAtMost(2.5f)
-            val shadowShiftY = dp(0.6f) * padScale
-            val innerPad = dp(1.0f) * padScale
-            val outerPad = dp(2.2f) * padScale
-            val isDynamic = patternMode == PATTERN_DYNAMIC
-            val bleedMargin = dp(28f) * sizeScale.coerceAtMost(3f)
+            screenClipPath.reset()
+            screenClipPath.addRoundRect(
+                bezelRect.left + dp(2.5f), bezelRect.top + dp(2.5f),
+                bezelRect.right - dp(2.5f), bezelRect.bottom - dp(2.5f),
+                dp(11f), dp(11f), Path.Direction.CW
+            )
+            canvas.save()
+            canvas.clipPath(screenClipPath)
 
-            val innerLeft = sterileRect.left + sterileCornerRadius
-            val innerRight = sterileRect.right - sterileCornerRadius
-            val innerTop = sterileRect.top + sterileCornerRadius
-            val innerBottom = sterileRect.bottom - sterileCornerRadius
-            val hasInnerReject = innerLeft < innerRight && innerTop < innerBottom
+            bgPaint.color = swatchBgColors[0]
+            canvas.drawRect(bezelRect.left, bezelRect.top, bezelRect.right, frameTop, bgPaint)
+            val bandH = usableH / 3f
+            for (i in 0 until 3) {
+                bgPaint.color = swatchBgColors[i]
+                val bTop = frameTop + i * bandH
+                canvas.drawRect(bezelRect.left, bTop, bezelRect.right, if (i == 2) bezelRect.bottom else bTop + bandH, bgPaint)
+            }
 
-            val baseOriginX = originX + worldOffsetX
-            val baseOriginY = originY + worldOffsetY
-            val cStart = floor((frameLeft - bleedMargin - baseOriginX) / colSpacingX).toInt() - 1
-            val cEnd = ceil((frameRight + bleedMargin - baseOriginX) / colSpacingX).toInt() + 1
-            val rStart = floor((frameTop - bleedMargin - baseOriginY) / rowSpacingY).toInt() - 1
-            val rEnd = ceil((frameBottom + bleedMargin - baseOriginY) / rowSpacingY).toInt() + 1
+            val userAlpha = (opacityPercent / 100f * 255f).roundToInt().coerceIn(64, 255)
+            val shadowRgb = if (Color.luminance(dotColor) < 0.35f) 255 else 0
+            val rCol = Color.red(dotColor); val gCol = Color.green(dotColor); val bCol = Color.blue(dotColor)
 
-            val organicAmp = minOf(horizBandH * 0.20f, rowSpacingY * 0.34f)
-            val midBlendWidth = dp(32f)
+            val effScale = RaindropLayout.effectiveScale(sizeScale)
+            val baseMiniPx = RaindropLayout.BASE_DOT_DP * pxPerMiniDp * effScale
+            val padScale = effScale.coerceAtMost(1.6f)
+            val shapeReach = if (shapeMode == MotionOverlayService.SHAPE_CIRCLE) 1.0f else 1.24f
+
+            val innerL = sterileRect.left + sterileCornerRadius; val innerR = sterileRect.right - sterileCornerRadius
+            val innerT = sterileRect.top + sterileCornerRadius; val innerB = sterileRect.bottom - sterileCornerRadius
+            val hasInner = innerL < innerR && innerT < innerB
 
             canvas.save()
-            // Clip luar tepat di bezel layar (atas aman di bawah status bar / cutout)
             canvas.clipRect(frameLeft, frameTop, frameRight, frameBottom)
-            // Pagar keras: nol piksel diizinkan masuk ke Layar Steril
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                canvas.clipOutPath(sterilePath)
-            } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) canvas.clipOutPath(sterilePath)
+            else {
                 @Suppress("DEPRECATION")
                 canvas.clipPath(sterilePath, Region.Op.DIFFERENCE)
             }
 
-            // Render satu lembaran matriks titik kontinu tanpa batas
-            for (r in rStart..rEnd) {
-                val rowClass = ((r % periodRows) + periodRows) % periodRows
-                val rowShiftX = if (useStagger && (rowClass and 1) == 1) colSpacingX * 0.5f else 0f
-                val baseY = baseOriginY + r * rowSpacingY
+            if (patternMode == MotionOverlayService.PATTERN_RAINDROP) {
+                val clusters = rintikEngine.clusters
+                for (ci in clusters.indices) {
+                    val c = clusters[ci]
+                    if (c.resting || c.members.isEmpty()) continue
+                    val mainFullR = baseMiniPx * c.members[0].sizeFactor
 
-                for (c in cStart..cEnd) {
-                    val colClass = ((c % periodCols) + periodCols) % periodCols
-                    val seed = rowClass * 31 + colClass * 17 + 5
+                    for (mi in c.members.indices) {
+                        val m = c.members[mi]
+                        if (!RintikEngine.evaluateMember(c.ageSec, m, evalOut)) continue
+                        val lifeA = evalOut[0]
+                        val lifeS = evalOut[1]
 
-                    var drawX = baseOriginX + c * colSpacingX + rowShiftX
-                    var drawY = baseY
+                        val memberFullR = baseMiniPx * m.sizeFactor
+                        RintikEngine.computeMemberOffset(m, mainFullR, memberFullR, pxPerMiniDp, offsetOut)
+                        val dx = c.xPx + offsetOut[0]
+                        val dy = c.yPx + offsetOut[1]
 
-                    // Jika mode 1/2 Baris dan dot tengah aktif, beri sedikit alun organik khusus di zona tengah atas/bawah
-                    if (!useStagger && areaMode != AREA_SIDES) {
-                        val minMidDist = minOf(
-                            drawX - (frameLeft + sideBandW),
-                            (frameRight - sideBandW) - drawX
+                        if (hasInner && dx > innerL && dx < innerR && dy > innerT && dy < innerB) continue
+                        val sdf = distanceToSterile(dx, dy)
+                        if (sdf <= 0f) continue
+
+                        val rBeforeEdge = memberFullR * lifeS
+                        val growDist = maxOf(innerGrowBandPx, rBeforeEdge * shapeReach * 1.15f)
+                        val tN = (sdf / growDist).coerceIn(0f, 1f)
+                        val sterileS = minOf(tN * tN * (3f - 2f * tN), (sdf / (rBeforeEdge * shapeReach)).coerceIn(0f, 1f))
+                        if (sterileS <= 0.04f) continue
+
+                        val r = (rBeforeEdge * sterileS).coerceAtLeast(0.45f)
+                        val edgeA = if (sterileS < 0.35f) sterileS / 0.35f else 1f
+                        val dotA = (userAlpha * m.alphaWeight * lifeA * edgeA).roundToInt().coerceIn(0, 255)
+                        if (dotA < 4) continue
+
+                        val shS = (sterileS * lifeS).coerceIn(0.2f, 1f)
+                        shadowOuterPaint.color = Color.argb((dotA * 0.16f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+                        shadowInnerPaint.color = Color.argb((dotA * 0.30f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+                        dotPaint.color = Color.argb(dotA, rCol, gCol, bCol)
+                        val rot = shapeAngle + (m.seed % 360) * 0.25f
+                        drawSingleShape(
+                            canvas, dx, dy, r, rot,
+                            0.5f * pxPerMiniDp * padScale * shS,
+                            0.7f * pxPerMiniDp * padScale * shS,
+                            1.5f * pxPerMiniDp * padScale * shS
                         )
-                        if (minMidDist > 0f) {
-                            val tMid = (minMidDist / midBlendWidth).coerceIn(0f, 1f)
-                            val inMidX = tMid * tMid * (3f - 2f * tMid)
-                            drawY += inMidX * organicAmp * sin(colClass * 1.9f + rowClass * 2.3f)
+                    }
+                }
+            } else {
+                val isDynamic = patternMode == MotionOverlayService.PATTERN_DYNAMIC
+                val bleed = 12f * pxPerMiniDp * effScale.coerceAtMost(2.5f)
+                val baseOriginX = frameLeft - bleed + wrapMod(worldOffsetX, tileW) - tileW
+                val baseOriginY = frameTop - bleed - tileH
+                val txCount = ceil((usableW + bleed * 2f) / tileW).toInt() + 2
+                val tyCount = ceil((usableH + bleed * 2f) / tileH).toInt() + 2
+
+                for (ty in 0 until tyCount) {
+                    val tileY = baseOriginY + ty * tileH
+                    for (tx in 0 until txCount) {
+                        val tileX = baseOriginX + tx * tileW
+                        for (i in drops.indices) {
+                            val p = drops[i]
+                            var dx = tileX + p.u * tileW
+                            var dy = tileY + p.v * tileH
+                            if (isDynamic) {
+                                dx += 2.4f * pxPerMiniDp * sin(dynamicPhase * 0.85f + p.seed * 1.13f)
+                                dy += 2.4f * pxPerMiniDp * cos(dynamicPhase * 0.8f + p.seed * 1.47f)
+                            }
+                            if (dx < frameLeft - bleed || dx > frameRight + bleed || dy < frameTop - bleed || dy > frameBottom + bleed) continue
+                            if (hasInner && dx > innerL && dx < innerR && dy > innerT && dy < innerB) continue
+
+                            val sdf = distanceToSterile(dx, dy)
+                            if (sdf <= 0f) continue
+
+                            val dynS = if (isDynamic) (0.90f + 0.20f * sin(dynamicPhase + p.seed * 1.37f)) else 1f
+                            val fullR = baseMiniPx * p.sizeFactor * dynS
+                            val growDist = maxOf(innerGrowBandPx, fullR * shapeReach * 1.15f)
+                            val tN = (sdf / growDist).coerceIn(0f, 1f)
+                            val sterileS = minOf(tN * tN * (3f - 2f * tN), (sdf / (fullR * shapeReach)).coerceIn(0f, 1f))
+                            if (sterileS <= 0.04f) continue
+
+                            val r = (fullR * sterileS).coerceAtLeast(0.5f)
+                            val edgeA = if (sterileS < 0.35f) sterileS / 0.35f else 1f
+                            val dotA = (userAlpha * p.alphaFactor * edgeA).roundToInt().coerceIn(0, 255)
+                            if (dotA < 4) continue
+
+                            val shS = sterileS.coerceIn(0.2f, 1f)
+                            shadowOuterPaint.color = Color.argb((dotA * 0.16f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+                            shadowInnerPaint.color = Color.argb((dotA * 0.30f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+                            dotPaint.color = Color.argb(dotA, rCol, gCol, bCol)
+                            val rot = shapeAngle + (p.seed % 360) * 0.25f + if (isDynamic) p.seed * 6f else 0f
+                            drawSingleShape(canvas, dx, dy, r, rot, 0.5f * pxPerMiniDp * padScale * shS, 0.7f * pxPerMiniDp * padScale * shS, 1.5f * pxPerMiniDp * padScale * shS)
                         }
                     }
-
-                    if (isDynamic) {
-                        drawX += dp(3.5f) * sin(dynamicPhase * 0.9f + seed * 1.13f)
-                        drawY += dp(3.5f) * cos(dynamicPhase * 0.85f + seed * 1.47f)
-                    }
-
-                    // Lewati cepat titik yang berada jauh di dalam Layar Steril
-                    if (hasInnerReject &&
-                        drawX > innerLeft && drawX < innerRight &&
-                        drawY > innerTop && drawY < innerBottom
-                    ) {
-                        continue
-                    }
-
-                    val sizeJitter = if (useStagger) {
-                        1f
-                    } else {
-                        0.92f + 0.12f * sin(seed * 1.7f)
-                    }
-
-                    drawCueDot(
-                        canvas, drawX, drawY, 3.1f, sizeJitter,
-                        userAlpha, rColor, gColor, bColor, shadowRgb,
-                        shadowShiftY, innerPad, outerPad, seed
-                    )
                 }
             }
-
             canvas.restore()
+
+            canvas.save()
+            canvas.clipRect(frameLeft, frameTop, frameRight, frameBottom)
+            canvas.drawPath(sterilePath, sterileBorderPaint)
+            canvas.restore()
+
+            labelPaint.color = Color.argb(145, 255, 255, 255)
+            labelPaint.textSize = sp(7.2f)
+            labelPaint.letterSpacing = 0.14f
+            labelPaint.textAlign = Paint.Align.CENTER
+            canvas.drawText("STERIL", bezelRect.centerX(), frameTop + usableH * 0.5f - (labelPaint.descent() + labelPaint.ascent()) * 0.5f, labelPaint)
+
+            bgPaint.color = Color.argb(230, 8, 11, 16)
+            canvas.drawRoundRect(islandRect, islandRect.height() * 0.5f, islandRect.height() * 0.5f, bgPaint)
+            canvas.restore()
+
+            borderPaint.color = Color.argb(85, 255, 255, 255)
+            canvas.drawRoundRect(bezelRect, bezelCorner, bezelCorner, borderPaint)
+
+            val infoLeft = bezelRect.right + dp(16f)
+            val infoRight = w - dp(14f)
+            val infoW = infoRight - infoLeft
+            if (infoW > dp(60f)) {
+                val (areaName, line1, line2) = when {
+                    patternMode == MotionOverlayService.PATTERN_RAINDROP -> Triple(
+                        when (areaMode) {
+                            MotionOverlayService.AREA_SIDES -> "Rintik · Pinggir"
+                            MotionOverlayService.AREA_NO_TOP -> "Rintik · Tanpa Atas"
+                            else -> "Rintik · Full"
+                        },
+                        "Muncul-hilang 3–6 dtk",
+                        "cluster 1–3 pindah posisi"
+                    )
+                    areaMode == MotionOverlayService.AREA_SIDES -> Triple("Pinggir", "Rintik kiri & kanan", "atas–bawah tengah bersih")
+                    areaMode == MotionOverlayService.AREA_NO_TOP -> Triple("Tanpa Atas", "Rintik kiri, kanan & bawah", "area atas dikosongkan")
+                    else -> Triple("Full Sisi", "Rintik halus 4 sisi", "mengelilingi layar steril")
+                }
+                var cy = bezelRect.top + dp(12f)
+                labelPaint.textAlign = Paint.Align.LEFT; labelPaint.letterSpacing = 0.09f
+                labelPaint.textSize = sp(9.5f); labelPaint.color = Color.argb(135, 210, 224, 245)
+                canvas.drawText("PREVIEW LIVE", infoLeft, cy, labelPaint)
+
+                cy += dp(20f)
+                titlePaint.textAlign = Paint.Align.LEFT; titlePaint.textSize = sp(14.5f); titlePaint.color = Color.WHITE
+                canvas.drawText(areaName, infoLeft, cy, titlePaint)
+
+                cy += dp(16f)
+                descPaint.textAlign = Paint.Align.LEFT; descPaint.textSize = sp(10.5f); descPaint.color = Color.argb(165, 220, 230, 245)
+                canvas.drawText(line1, infoLeft, cy, descPaint)
+                cy += dp(13.5f)
+                canvas.drawText(line2, infoLeft, cy, descPaint)
+
+                val pillGap = dp(6f); val pillW = (infoW - pillGap * 2f) / 3f; val pillH = dp(34f)
+                val pillTop = cy + dp(14f); val pillCorner = dp(9f)
+                val pillRadius = (dp(2.4f) * effScale).coerceIn(dp(1.7f), pillH * 0.27f)
+
+                shadowOuterPaint.color = Color.argb((userAlpha * 0.16f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+                shadowInnerPaint.color = Color.argb((userAlpha * 0.30f).toInt(), shadowRgb, shadowRgb, shadowRgb)
+                dotPaint.color = Color.argb(userAlpha, rCol, gCol, bCol)
+
+                for (i in 0 until 3) {
+                    val pl = infoLeft + i * (pillW + pillGap)
+                    pillRect.set(pl, pillTop, pl + pillW, pillTop + pillH)
+                    pillClipPath.reset()
+                    pillClipPath.addRoundRect(pillRect, pillCorner, pillCorner, Path.Direction.CW)
+                    canvas.save()
+                    canvas.clipPath(pillClipPath)
+                    bgPaint.color = swatchBgColors[i]
+                    canvas.drawRect(pillRect, bgPaint)
+                    drawSingleShape(canvas, pillRect.centerX(), pillRect.centerY(), pillRadius, shapeAngle, dp(0.5f) * padScale, dp(0.7f) * padScale, dp(1.5f) * padScale)
+                    canvas.restore()
+                    borderPaint.color = Color.argb(46, 255, 255, 255)
+                    canvas.drawRoundRect(pillRect, pillCorner, pillCorner, borderPaint)
+                }
+
+                val ctaH = dp(24f); val ctaBottom = bezelRect.bottom - dp(2f)
+                ctaRect.set(infoLeft, ctaBottom - ctaH, infoRight, ctaBottom)
+                bgPaint.color = if (isDemoRunning) Color.parseColor("#2F80ED") else Color.argb(30, 47, 128, 237)
+                borderPaint.color = if (isDemoRunning) Color.argb(120, 255, 255, 255) else Color.argb(95, 100, 168, 255)
+                canvas.drawRoundRect(ctaRect, ctaH * 0.5f, ctaH * 0.5f, bgPaint)
+                canvas.drawRoundRect(ctaRect, ctaH * 0.5f, ctaH * 0.5f, borderPaint)
+
+                labelPaint.textAlign = Paint.Align.CENTER; labelPaint.letterSpacing = 0.01f
+                labelPaint.textSize = sp(10f)
+                labelPaint.color = if (isDemoRunning) Color.WHITE else Color.parseColor("#8BC0FF")
+                canvas.drawText(
+                    if (isDemoRunning) "Simulasi belok aktif…" else "Ketuk untuk tes belok",
+                    ctaRect.centerX(), ctaRect.centerY() - (labelPaint.descent() + labelPaint.ascent()) * 0.5f, labelPaint
+                )
+            }
+
+            val half = borderPaint.strokeWidth / 2f
+            cardRect.set(half, half, w - half, h - half)
+            borderPaint.color = Color.argb(46, 255, 255, 255)
+            canvas.drawRoundRect(cardRect, cardCorner, cardCorner, borderPaint)
         }
     }
 }
