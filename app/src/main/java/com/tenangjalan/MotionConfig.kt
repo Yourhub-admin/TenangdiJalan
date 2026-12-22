@@ -21,13 +21,14 @@ import kotlin.random.Random
 object MotionConfig {
     const val PREFS_NAME = "tenangjalan_prefs"
     private const val KEY_SCHEMA_VERSION = "schema_version"
-    private const val CURRENT_SCHEMA_VERSION = 2
+    private const val CURRENT_SCHEMA_VERSION = 3
 
     const val ACTION_UPDATE_STYLE = "com.tenangjalan.UPDATE_STYLE"
     const val ACTION_TOGGLE_PAUSE = "com.tenangjalan.ACTION_TOGGLE_PAUSE"
     const val ACTION_STOP_SERVICE = "com.tenangjalan.ACTION_STOP_SERVICE"
+    const val ACTION_TRIP_HISTORY_UPDATED = "com.tenangjalan.TRIP_HISTORY_UPDATED"
 
-    // SharedPreferences Keys
+    // SharedPreferences Keys (v1–v2)
     const val KEY_COLOR = "dot_color"
     const val KEY_DOT_HUE = "dot_hue"
     const val KEY_DOT_SAT = "dot_sat"
@@ -50,9 +51,18 @@ object MotionConfig {
     const val KEY_EXTRUDE_THICKNESS = "extrude_thickness"
     const val KEY_EXTRUDE_INTENSITY = "extrude_intensity"
     const val KEY_SMART_PAUSE = "smart_pause_enabled"
-    const val KEY_AUTO_START = "auto_start_vehicle"
+    const val KEY_AUTO_START = "auto_start_vehicle" // Legacy v2, disatukan di bawah GPS Master v3
     const val KEY_SERVICE_ENABLED = "service_enabled"
     const val KEY_PAUSED = "service_paused"
+
+    // SharedPreferences Keys (v3 — Fase 2)
+    const val KEY_GPS_MASTER_ENABLED = "gps_master_enabled"
+    const val KEY_EDGE_PILL_ENABLED = "edge_pill_enabled"
+    const val KEY_EDGE_PILL_SIDE = "edge_pill_side"
+    const val KEY_EDGE_PILL_Y_PERCENT = "edge_pill_y_percent"
+    const val KEY_SMOOTHNESS_ENABLED = "smoothness_enabled"
+    const val KEY_PREVIEW_THEME = "preview_theme"
+    const val KEY_PREVIEW_DARK = "preview_dark"
 
     // Profil kendaraan (3+1)
     const val PRESET_STOP_GO = "stop_n_go"
@@ -85,6 +95,42 @@ object MotionConfig {
     const val EXTRUDE_MODE_SPEED = "speed"
     const val EXTRUDE_STYLE_SOLID = "solid"
     const val EXTRUDE_STYLE_DASHED = "dashed"
+
+    // Edge Pill ("Stealth Speed")
+    const val EDGE_PILL_LEFT = "kiri"
+    const val EDGE_PILL_RIGHT = "kanan"
+    const val MIN_EDGE_PILL_Y = 10
+    const val MAX_EDGE_PILL_Y = 85
+    const val DEFAULT_EDGE_PILL_Y = 28
+
+    // Live Preview Background Themes
+    const val PREVIEW_THEME_MIDNIGHT = "midnight_slate"
+    const val PREVIEW_THEME_OBSIDIAN = "obsidian_teal"
+    const val PREVIEW_LIGHT_START = 0xFFF4F6FA.toInt()
+    const val PREVIEW_LIGHT_END = 0xFFE6ECF5.toInt()
+
+    // Adaptive GPS Polling & Tunnel Handling (single source of truth)
+    const val GPS_MAX_ACCURACY_M = 28f
+    const val GPS_EMA_ALPHA = 0.35f
+    const val GPS_TUNNEL_HOLD_MS = 12_000L
+    const val GPS_SIGNAL_STALE_MS = 8_000L
+    const val GPS_POLL_ACTIVE_MS = 1_500L
+    const val GPS_POLL_ACTIVE_DIST_M = 5f
+    const val GPS_POLL_IDLE_MS = 10_000L
+    const val GPS_POLL_IDLE_DIST_M = 18f
+    const val GPS_POLL_STANDBY_MS = 18_000L
+    const val GPS_POLL_STANDBY_DIST_M = 30f
+    const val GPS_IDLE_DOWNSHIFT_MS = 45_000L
+    const val GPS_AUTO_START_KMH = 10f
+
+    // Smoothness Score Hysteresis & Storage Rules
+    const val SMOOTH_START_SPEED_KMH = 30f
+    const val SMOOTH_START_HOLD_MS = 4_000L
+    const val SMOOTH_STOP_SPEED_KMH = 5f
+    const val SMOOTH_STOP_HOLD_MS = 6L * 60L * 1000L
+    const val SMOOTH_MIN_DURATION_MS = 3L * 60L * 1000L
+    const val SMOOTH_MIN_DISTANCE_M = 1_000f
+    const val SMOOTH_MAX_HISTORY = 40
 
     // Bounds & Defaults
     const val MIN_OPACITY = 25
@@ -119,6 +165,31 @@ object MotionConfig {
     const val MIN_EXTRUDE_INTENSITY = 10
     const val MAX_EXTRUDE_INTENSITY = 100
     const val DEFAULT_EXTRUDE_INTENSITY = 60
+
+    data class PreviewThemePalette(
+        val id: String,
+        val label: String,
+        val startColor: Int,
+        val endColor: Int
+    )
+
+    val previewThemes: List<PreviewThemePalette> = listOf(
+        PreviewThemePalette(
+            id = PREVIEW_THEME_MIDNIGHT,
+            label = "Midnight Slate",
+            startColor = 0xFF0A0F1C.toInt(),
+            endColor = 0xFF131F36.toInt()
+        ),
+        PreviewThemePalette(
+            id = PREVIEW_THEME_OBSIDIAN,
+            label = "Obsidian Teal",
+            startColor = 0xFF090E12.toInt(),
+            endColor = 0xFF102029.toInt()
+        )
+    )
+
+    fun previewThemeById(id: String): PreviewThemePalette =
+        previewThemes.firstOrNull { it.id == id } ?: previewThemes.first()
 
     data class VehicleProfileTuning(
         val id: String,
@@ -276,7 +347,15 @@ object MotionConfig {
         val extrudeThickness: Int,
         val extrudeIntensity: Int,
         val smartPauseEnabled: Boolean,
-        val autoStartEnabled: Boolean
+        val autoStartEnabled: Boolean,
+        // Fase 2 (default aman agar file lama tetap compile sebelum di-patch)
+        val gpsMasterEnabled: Boolean = false,
+        val edgePillEnabled: Boolean = true,
+        val edgePillSide: String = EDGE_PILL_RIGHT,
+        val edgePillYPercent: Int = DEFAULT_EDGE_PILL_Y,
+        val smoothnessEnabled: Boolean = true,
+        val previewTheme: String = PREVIEW_THEME_MIDNIGHT,
+        val previewDark: Boolean = true
     ) {
         val color: Int get() = dotColor
         val basePhysics: String get() = preset
@@ -286,7 +365,7 @@ object MotionConfig {
     }
 
     /**
-     * Load konfigurasi dengan migrasi otomatis sekali jalan dari schema v1.2.0 -> v2.
+     * Load konfigurasi dengan migrasi otomatis v1.2.0 -> v2 -> v3.
      */
     fun loadSettings(context: Context): MotionSettings {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -390,7 +469,19 @@ object MotionConfig {
         val extrudeIntensity = prefs.getInt(KEY_EXTRUDE_INTENSITY, DEFAULT_EXTRUDE_INTENSITY)
             .coerceIn(MIN_EXTRUDE_INTENSITY, MAX_EXTRUDE_INTENSITY)
         val smartPause = prefs.getBoolean(KEY_SMART_PAUSE, true)
-        val autoStart = prefs.getBoolean(KEY_AUTO_START, false)
+
+        // Fase 2: default offline-first (GPS Master OFF) agar tidak memicu izin mendadak pas upgrade
+        val gpsMaster = prefs.getBoolean(KEY_GPS_MASTER_ENABLED, false)
+        val autoStart = gpsMaster
+        val edgePillEnabled = prefs.getBoolean(KEY_EDGE_PILL_ENABLED, true)
+        val rawPillSide = prefs.getString(KEY_EDGE_PILL_SIDE, EDGE_PILL_RIGHT) ?: EDGE_PILL_RIGHT
+        val edgePillSide = if (rawPillSide == EDGE_PILL_LEFT) EDGE_PILL_LEFT else EDGE_PILL_RIGHT
+        val edgePillY = prefs.getInt(KEY_EDGE_PILL_Y_PERCENT, DEFAULT_EDGE_PILL_Y)
+            .coerceIn(MIN_EDGE_PILL_Y, MAX_EDGE_PILL_Y)
+        val smoothnessEnabled = prefs.getBoolean(KEY_SMOOTHNESS_ENABLED, true)
+        val rawPreviewTheme = prefs.getString(KEY_PREVIEW_THEME, PREVIEW_THEME_MIDNIGHT) ?: PREVIEW_THEME_MIDNIGHT
+        val previewTheme = if (rawPreviewTheme == PREVIEW_THEME_OBSIDIAN) PREVIEW_THEME_OBSIDIAN else PREVIEW_THEME_MIDNIGHT
+        val previewDark = prefs.getBoolean(KEY_PREVIEW_DARK, true)
 
         if (schema < CURRENT_SCHEMA_VERSION) {
             editor.putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
@@ -400,6 +491,14 @@ object MotionConfig {
             editor.putString(KEY_EXTRUDE_STYLE, extrudeStyle)
             editor.putInt(KEY_EXTRUDE_LENGTH, extrudeLength)
             editor.putInt(KEY_EXTRUDE_THICKNESS, extrudeThickness)
+            if (!prefs.contains(KEY_GPS_MASTER_ENABLED)) editor.putBoolean(KEY_GPS_MASTER_ENABLED, gpsMaster)
+            if (!prefs.contains(KEY_EDGE_PILL_ENABLED)) editor.putBoolean(KEY_EDGE_PILL_ENABLED, edgePillEnabled)
+            if (!prefs.contains(KEY_EDGE_PILL_SIDE)) editor.putString(KEY_EDGE_PILL_SIDE, edgePillSide)
+            if (!prefs.contains(KEY_EDGE_PILL_Y_PERCENT)) editor.putInt(KEY_EDGE_PILL_Y_PERCENT, edgePillY)
+            if (!prefs.contains(KEY_SMOOTHNESS_ENABLED)) editor.putBoolean(KEY_SMOOTHNESS_ENABLED, smoothnessEnabled)
+            if (!prefs.contains(KEY_PREVIEW_THEME)) editor.putString(KEY_PREVIEW_THEME, previewTheme)
+            if (!prefs.contains(KEY_PREVIEW_DARK)) editor.putBoolean(KEY_PREVIEW_DARK, previewDark)
+            editor.putBoolean(KEY_AUTO_START, autoStart)
             dirty = true
         }
         if (dirty) editor.apply()
@@ -425,7 +524,14 @@ object MotionConfig {
             extrudeThickness = extrudeThickness,
             extrudeIntensity = extrudeIntensity,
             smartPauseEnabled = smartPause,
-            autoStartEnabled = autoStart
+            autoStartEnabled = autoStart,
+            gpsMasterEnabled = gpsMaster,
+            edgePillEnabled = edgePillEnabled,
+            edgePillSide = edgePillSide,
+            edgePillYPercent = edgePillY,
+            smoothnessEnabled = smoothnessEnabled,
+            previewTheme = previewTheme,
+            previewDark = previewDark
         )
     }
 
