@@ -678,15 +678,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         isPaused = manualPaused
 
         ensureNotificationChannel()
-        startForeground(
-            NOTIF_ID,
-            buildForegroundNotification(),
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIF_ID,
+                buildForegroundNotification(),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            } else {
-                0
-            }
-        )
+            )
+        } else {
+            startForeground(NOTIF_ID, buildForegroundNotification())
+        }
 
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
@@ -952,7 +952,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val maxVelPx = physics.maxSpeedDp * density * sensScale.coerceIn(0.6f, 1.8f)
 
         if (effAx != 0f || effYaw != 0f) {
-            velXPx += ((-effAx) * physics.gainXDp + effYaw * physics.yawGainDp) * density * dt * sensScale
+            velXPx += ((-effAx) * physics.gainXDp + effYaw * physics.yawGainDp) *
+                physics.lateralGainScale * density * dt * sensScale
             isSettled = false
         }
         velXPx = (velXPx * exp(-physics.dampingX * dt)).coerceIn(-maxVelPx, maxVelPx)
@@ -960,7 +961,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         worldOffsetX = wrapMod(worldOffsetX + dxPx, overlayView.getTileW())
 
         if (effAy != 0f) {
-            velYPx += (effAy * physics.gainYDp) * density * dt * sensScale
+            velYPx += (effAy * physics.gainYDp) *
+                physics.longitudinalGainScale * density * dt * sensScale
             isSettled = false
         }
         velYPx = (velYPx * exp(-physics.dampingY * dt)).coerceIn(-maxVelPx * 0.85f, maxVelPx * 0.85f)
