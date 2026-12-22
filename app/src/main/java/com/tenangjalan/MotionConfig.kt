@@ -1,17 +1,22 @@
 package com.tenangjalan
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.random.Random
 
 object MotionConfig {
     const val PREFS_NAME = "tenangjalan_prefs"
@@ -55,11 +60,11 @@ object MotionConfig {
     const val PRESET_RAIL = "rail"
     const val PRESET_CUSTOM = "kustom"
 
-    // Pola gerak (Regular dihapus)
+    // Pola gerak
     const val PATTERN_DYNAMIC = "dynamic"
     const val PATTERN_RAINDROP = "rintik"
 
-    // Area dot (Tanpa Atas dihapus)
+    // Area dot
     const val AREA_SIDES = "pinggir"
     const val AREA_FULL = "full"
 
@@ -97,6 +102,11 @@ object MotionConfig {
     const val MIN_SPREAD = 0
     const val MAX_SPREAD = 100
     const val DEFAULT_SPREAD = 50
+
+    // Aliases kompatibilitas untuk MotionOverlayService
+    const val MIN_SPREAD_PERCENT = MIN_SPREAD
+    const val MAX_SPREAD_PERCENT = MAX_SPREAD
+    const val DEFAULT_SPREAD_PERCENT = DEFAULT_SPREAD
 
     const val MIN_EXTRUDE_LENGTH = 20
     const val MAX_EXTRUDE_LENGTH = 150
@@ -141,7 +151,10 @@ object MotionConfig {
         val extrudeLength: Int,
         val extrudeThickness: Int,
         val extrudeIntensity: Int
-    )
+    ) {
+        val accelSmoothRate: Float get() = accelSmoothingRate
+        val raindropTimeScale: Float get() = rintikTimeScale
+    }
 
     val vehicleProfiles: List<VehicleProfileTuning> = listOf(
         VehicleProfileTuning(
@@ -264,18 +277,28 @@ object MotionConfig {
         val extrudeIntensity: Int,
         val smartPauseEnabled: Boolean,
         val autoStartEnabled: Boolean
-    )
+    ) {
+        val color: Int get() = dotColor
+        val basePhysics: String get() = preset
+        val patternMode: String get() = pattern
+        val densityMode: String get() = density
+        val shapeMode: String get() = shape
+    }
 
     /**
      * Load konfigurasi dengan migrasi otomatis sekali jalan dari schema v1.2.0 -> v2.
      */
     fun loadSettings(context: Context): MotionSettings {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return loadAndMigrate(prefs)
+    }
+
+    fun loadAndMigrate(prefs: SharedPreferences): MotionSettings {
         val schema = prefs.getInt(KEY_SCHEMA_VERSION, 1)
         val editor = prefs.edit()
         var dirty = false
 
-        val legacyIntensity = prefs.getInt(KEY_INTENSITY, 100)
+        val legacyIntensity = prefs.getInt(KEY_INTENSITY, DEFAULT_DOT_SIZE)
         val dotColor = prefs.getInt(KEY_COLOR, Color.WHITE)
 
         val hsv = FloatArray(3)
@@ -336,7 +359,7 @@ object MotionConfig {
             PRESET_STOP_GO, PRESET_CAR_MOTO, PRESET_RAIL, PRESET_CUSTOM -> rawPreset
             "halus" -> PRESET_STOP_GO
             "seimbang" -> PRESET_CAR_MOTO
-            "responsif" -> PRESET_CUSTOM // Jaga angka slider user lama tanpa overwrite diam-diam
+            "responsif" -> PRESET_CUSTOM
             else -> PRESET_CAR_MOTO
         }
         if (rawPreset != preset) {
@@ -406,8 +429,11 @@ object MotionConfig {
         )
     }
 
+    fun spreadFraction(spreadPercent: Int): Float =
+        spreadPercent.coerceIn(MIN_SPREAD, MAX_SPREAD) / 100f
+
     fun spreadDensityMultiplier(spreadPercent: Int): Float {
-        val t = (spreadPercent.coerceIn(MIN_SPREAD, MAX_SPREAD)) / 100f
+        val t = spreadFraction(spreadPercent)
         return 0.95f + t * 1.30f
     }
 
@@ -426,7 +452,7 @@ object MotionConfig {
         sizeScale: Float,
         pxPerDp: Float
     ): Pair<Float, Float> {
-        val t = (spreadPercent.coerceIn(MIN_SPREAD, MAX_SPREAD)) / 100f
+        val t = spreadFraction(spreadPercent)
         val eff = effectiveScale(sizeScale)
         val extraDp = (eff - 1.5f).coerceAtLeast(0f) * 3.5f
 
@@ -525,12 +551,110 @@ object MotionConfig {
     }
 }
 
+internal object ShapeRenderer {
+    fun buildShapePath(shapeMode: String, radius: Float, outPath: Path, outRect: RectF) {
+        MotionConfig.buildShapePathInto(outPath, outRect, shapeMode, radius)
+    }
+}
+
+internal object RaindropLayout {
+    const val TILE_W_DP = 360f
+    const val TILE_H_DP = 360f
+    const val BASE_DOT_DP = 4.2f
+
+    data class DropPoint(
+        val u: Float,
+        val v: Float,
+        val sizeFactor: Float,
+        val alphaFactor: Float,
+        val seed: Int
+    )
+
+    fun spreadDensityMultiplier(spreadPercent: Int): Float =
+        MotionConfig.spreadDensityMultiplier(spreadPercent)
+
+    fun effectiveScale(sizeScale: Float): Float =
+        MotionConfig.effectiveScale(sizeScale)
+
+    fun computeBandsPx(
+        usableW: Float,
+        usableH: Float,
+        isLandscape: Boolean,
+        spreadPercent: Int,
+        sizeScale: Float,
+        pxPerDp: Float
+    ): Pair<Float, Float> = MotionConfig.computeBandsPx(
+        usableW = usableW,
+        usableH = usableH,
+        isLandscape = isLandscape,
+        spreadPercent = spreadPercent,
+        sizeScale = sizeScale,
+        pxPerDp = pxPerDp
+    )
+
+    /**
+     * Tile seamless dengan jarak minimum toroidal agar tidak menumpuk saat wrapping.
+     */
+    fun generateTile(densityMode: String): List<DropPoint> {
+        val (targetCount, minDist, seedBase) = when (densityMode) {
+            MotionConfig.DENSITY_LOW -> Triple(14, 0.16f, 101L)
+            MotionConfig.DENSITY_HIGH -> Triple(34, 0.105f, 303L)
+            else -> Triple(22, 0.13f, 202L)
+        }
+        val rng = Random(seedBase)
+        val result = ArrayList<DropPoint>(targetCount)
+        val minDistSq = minDist * minDist
+
+        for (i in 0 until targetCount) {
+            var bestU = rng.nextFloat()
+            var bestV = rng.nextFloat()
+            var bestMinSq = -1f
+
+            for (attempt in 0 until 24) {
+                val u = rng.nextFloat()
+                val v = rng.nextFloat()
+                var nearestSq = Float.MAX_VALUE
+                for (existing in result) {
+                    var dx = abs(u - existing.u)
+                    if (dx > 0.5f) dx = 1f - dx
+                    var dy = abs(v - existing.v)
+                    if (dy > 0.5f) dy = 1f - dy
+                    val dSq = dx * dx + dy * dy
+                    if (dSq < nearestSq) nearestSq = dSq
+                }
+                if (result.isEmpty() || nearestSq >= minDistSq) {
+                    bestU = u
+                    bestV = v
+                    break
+                }
+                if (nearestSq > bestMinSq) {
+                    bestMinSq = nearestSq
+                    bestU = u
+                    bestV = v
+                }
+            }
+
+            result.add(
+                DropPoint(
+                    u = bestU,
+                    v = bestV,
+                    sizeFactor = 0.72f + rng.nextFloat() * 0.58f,
+                    alphaFactor = 0.68f + rng.nextFloat() * 0.32f,
+                    seed = rng.nextInt(1, 10_000)
+                )
+            )
+        }
+        return result
+    }
+}
+
 /**
  * True O(1) ring buffer untuk histori jejak 120Hz tanpa alokasi objek per frame.
  */
 internal class SmoothExtrudeState {
     companion object {
-        const val MAX_SAMPLES = 56
+        const val MAX_SAMPLES = 64
+        const val SAMPLE_MASK = MAX_SAMPLES - 1
         const val LAYER_COUNT = 6
         const val MAX_STAMPS = 22
     }
@@ -557,24 +681,20 @@ internal class SmoothExtrudeState {
     val stampX = FloatArray(MAX_STAMPS)
     val stampY = FloatArray(MAX_STAMPS)
     val stampFrac = FloatArray(MAX_STAMPS)
+    val stampAngleDeg = FloatArray(MAX_STAMPS)
     var stampCount: Int = 0
 
     var hasRenderablePath: Boolean = false
     var effectiveTailLenPx: Float = 0f
 
-    fun slotAt(logicalIndex: Int): Int {
-        var idx = head - logicalIndex
-        if (idx < 0) idx += MAX_SAMPLES
-        return idx
-    }
+    fun slotAt(logicalIndex: Int): Int = (head - logicalIndex) and SAMPLE_MASK
 
     fun pushFront(offX: Float, offY: Float, age: Float) {
         if (count == 0) {
             head = 0
             count = 1
         } else {
-            head++
-            if (head >= MAX_SAMPLES) head = 0
+            head = (head + 1) and SAMPLE_MASK
             if (count < MAX_SAMPLES) count++
         }
         bufOffX[head] = offX
@@ -614,8 +734,10 @@ internal object SmoothExtrudeRenderer {
         density: Float,
         enabled: Boolean,
         mode: String,
-        lengthPercent: Int,
-        intensityPercent: Int
+        style: String = MotionConfig.EXTRUDE_STYLE_SOLID,
+        intensityPercent: Int = MotionConfig.DEFAULT_EXTRUDE_INTENSITY,
+        lengthPercent: Int = MotionConfig.DEFAULT_EXTRUDE_LENGTH,
+        thicknessPercent: Int = MotionConfig.DEFAULT_EXTRUDE_THICKNESS
     ) {
         if (!enabled) {
             state.reset()
@@ -633,6 +755,11 @@ internal object SmoothExtrudeRenderer {
             MotionConfig.MAX_EXTRUDE_LENGTH
         ) - MotionConfig.MIN_EXTRUDE_LENGTH).toFloat() /
             (MotionConfig.MAX_EXTRUDE_LENGTH - MotionConfig.MIN_EXTRUDE_LENGTH).toFloat()).coerceIn(0f, 1f)
+        val thicknessNorm = ((thicknessPercent.coerceIn(
+            MotionConfig.MIN_EXTRUDE_THICKNESS,
+            MotionConfig.MAX_EXTRUDE_THICKNESS
+        ) - MotionConfig.MIN_EXTRUDE_THICKNESS).toFloat() /
+            (MotionConfig.MAX_EXTRUDE_THICKNESS - MotionConfig.MIN_EXTRUDE_THICKNESS).toFloat()).coerceIn(0f, 1f)
 
         val maxAgeSec = 0.24f + 0.38f * lengthNorm
 
@@ -761,21 +888,32 @@ internal object SmoothExtrudeRenderer {
             return
         }
 
-        // 5. Bangun 6 layer Path untuk mode Solid
-        for (k in 0 until SmoothExtrudeState.LAYER_COUNT) {
-            buildTrimmedPath(
-                path = state.layerPaths[k],
-                state = state,
-                maxAgeSec = maxAgeSec,
-                targetLenPx = effectiveLen * LEN_FRACS[k]
-            )
-        }
-
-        // 6. Bangun sample merata sepanjang lintasan untuk mode Putus-Putus (shape-matched)
-        buildStamps(state = state, maxAgeSec = maxAgeSec, targetLenPx = effectiveLen)
-
         state.effectiveTailLenPx = effectiveLen
         state.hasRenderablePath = true
+
+        // 5. Bangun hanya geometri sesuai style aktif agar hemat kerja di 120Hz
+        if (style == MotionConfig.EXTRUDE_STYLE_DASHED) {
+            for (k in 0 until SmoothExtrudeState.LAYER_COUNT) {
+                state.layerPaths[k].reset()
+            }
+            buildStamps(
+                state = state,
+                maxAgeSec = maxAgeSec,
+                targetLenPx = effectiveLen,
+                safeDensity = safeDensity,
+                thicknessNorm = thicknessNorm
+            )
+        } else {
+            state.stampCount = 0
+            for (k in 0 until SmoothExtrudeState.LAYER_COUNT) {
+                buildTrimmedPath(
+                    path = state.layerPaths[k],
+                    state = state,
+                    maxAgeSec = maxAgeSec,
+                    targetLenPx = effectiveLen * LEN_FRACS[k]
+                )
+            }
+        }
     }
 
     private fun buildTrimmedPath(
@@ -833,13 +971,16 @@ internal object SmoothExtrudeRenderer {
     private fun buildStamps(
         state: SmoothExtrudeState,
         maxAgeSec: Float,
-        targetLenPx: Float
+        targetLenPx: Float,
+        safeDensity: Float,
+        thicknessNorm: Float
     ) {
         state.stampCount = 0
         if (targetLenPx <= 0.5f || state.count == 0) return
 
-        val stepLen = (targetLenPx / SmoothExtrudeState.MAX_STAMPS.toFloat()).coerceAtLeast(0.5f)
-        var nextDist = stepLen
+        val minStep = (1.6f + 0.8f * thicknessNorm) * safeDensity
+        val stepLen = maxOf(targetLenPx / SmoothExtrudeState.MAX_STAMPS.toFloat(), minStep)
+        var nextDist = stepLen * 0.7f
         var accLen = 0f
         var px = 0f
         var py = 0f
@@ -867,14 +1008,14 @@ internal object SmoothExtrudeRenderer {
 
             val segLen = hypot(cx - px, cy - py)
             if (segLen > 0.0001f) {
-                while (accLen + segLen >= nextDist && state.stampCount < SmoothExtrudeState.MAX_STAMPS) {
+                while (accLen + segLen >= nextDist && nextDist <= targetLenPx && state.stampCount < SmoothExtrudeState.MAX_STAMPS) {
                     val f = ((nextDist - accLen) / segLen).coerceIn(0f, 1f)
-                    val sx = px + (cx - px) * f
-                    val sy = py + (cy - py) * f
                     val idx = state.stampCount
-                    state.stampX[idx] = sx
-                    state.stampY[idx] = sy
+                    state.stampX[idx] = px + (cx - px) * f
+                    state.stampY[idx] = py + (cy - py) * f
                     state.stampFrac[idx] = (nextDist / targetLenPx).coerceIn(0f, 1f)
+                    state.stampAngleDeg[idx] =
+                        Math.toDegrees(atan2((py - cy).toDouble(), (px - cx).toDouble())).toFloat() + 90f
                     state.stampCount++
                     nextDist += stepLen
                 }
@@ -890,22 +1031,22 @@ internal object SmoothExtrudeRenderer {
     fun draw(
         canvas: Canvas,
         paint: Paint,
+        state: SmoothExtrudeState,
+        shapeMode: String,
         shapePath: Path,
         shapeRect: RectF,
-        state: SmoothExtrudeState,
         dotX: Float,
         dotY: Float,
         dotRadiusPx: Float,
         dotColorRgb: Int,
         dotAlphaInt: Int,
         dotLifeAlpha: Float,
+        dotRotDeg: Float,
         density: Float,
-        shapeMode: String,
-        shapeRotDeg: Float,
         enabled: Boolean,
         style: String,
-        thicknessPercent: Int,
-        intensityPercent: Int
+        intensityPercent: Int,
+        thicknessPercent: Int
     ) {
         if (!enabled || !state.hasRenderablePath || state.energy <= 0.008f || dotAlphaInt < 3) return
 
@@ -965,8 +1106,13 @@ internal object SmoothExtrudeRenderer {
                 } else {
                     canvas.save()
                     canvas.translate(drawX, drawY)
-                    canvas.rotate(shapeRotDeg)
-                    MotionConfig.buildShapePathInto(shapePath, shapeRect, shapeMode, miniR)
+                    val rot = if (shapeMode == MotionConfig.SHAPE_SQUARE || shapeMode == MotionConfig.SHAPE_STAR) {
+                        dotRotDeg * 0.6f + i * 10f
+                    } else {
+                        state.stampAngleDeg[i]
+                    }
+                    canvas.rotate(rot)
+                    ShapeRenderer.buildShapePath(shapeMode, miniR, shapePath, shapeRect)
                     canvas.drawPath(shapePath, paint)
                     canvas.restore()
                 }
