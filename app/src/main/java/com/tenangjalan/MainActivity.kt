@@ -1,552 +1,1361 @@
 package com.tenangjalan
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
-import kotlin.math.atan2
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.widget.Button
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.cos
-import kotlin.math.exp
-import kotlin.math.hypot
-import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-internal object ShapeRenderer {
-    fun buildShapePath(shapeMode: String, radius: Float, outPath: Path, outRect: RectF) {
-        outPath.reset()
-        when (shapeMode) {
-            MotionConfig.SHAPE_SQUARE -> {
-                val c = radius * 0.28f
-                outRect.set(-radius, -radius, radius, radius)
-                outPath.addRoundRect(outRect, c, c, Path.Direction.CW)
-            }
-            MotionConfig.SHAPE_TRIANGLE -> {
-                for (i in 0 until 3) {
-                    val a = Math.toRadians((i * 120 - 90).toDouble())
-                    val px = (cos(a) * radius * 1.18f).toFloat()
-                    val py = (sin(a) * radius * 1.18f).toFloat()
-                    if (i == 0) outPath.moveTo(px, py) else outPath.lineTo(px, py)
-                }
-                outPath.close()
-            }
-            MotionConfig.SHAPE_DIAMOND -> {
-                outPath.moveTo(0f, -radius * 1.18f)
-                outPath.lineTo(radius * 0.92f, 0f)
-                outPath.lineTo(0f, radius * 1.18f)
-                outPath.lineTo(-radius * 0.92f, 0f)
-                outPath.close()
-            }
-            MotionConfig.SHAPE_STAR -> {
-                val outer = radius * 1.24f
-                val inner = radius * 0.54f
-                for (i in 0 until 10) {
-                    val r = if (i % 2 == 0) outer else inner
-                    val a = Math.toRadians((i * 36 - 90).toDouble())
-                    val px = (cos(a) * r).toFloat()
-                    val py = (sin(a) * r).toFloat()
-                    if (i == 0) outPath.moveTo(px, py) else outPath.lineTo(px, py)
-                }
-                outPath.close()
-            }
-        }
-    }
-}
+class MainActivity : Activity() {
 
-internal class SmoothExtrudeState {
     companion object {
-        const val MAX_SAMPLES = 64
-        const val SAMPLE_MASK = MAX_SAMPLES - 1
-        const val LAYER_COUNT = 6
-        const val MAX_STAMPS = 18
+        const val PREFS_NAME = MotionConfig.PREFS_NAME
+        const val ACTION_UPDATE_STYLE = MotionConfig.ACTION_UPDATE_STYLE
+        const val KEY_SERVICE_ENABLED = MotionConfig.KEY_SERVICE_ENABLED
+        const val KEY_PAUSED = MotionConfig.KEY_PAUSED
+        const val KEY_COLOR = MotionConfig.KEY_COLOR
+        const val KEY_OPACITY = MotionConfig.KEY_OPACITY
+        const val KEY_SIZE = MotionConfig.KEY_SIZE
+        const val KEY_SENSITIVITY = MotionConfig.KEY_SENSITIVITY
+        const val KEY_PRESET = MotionConfig.KEY_PRESET
+        const val KEY_PATTERN = MotionConfig.KEY_PATTERN
+        const val KEY_AREA_MODE = MotionConfig.KEY_AREA_MODE
+        const val KEY_DENSITY = MotionConfig.KEY_DENSITY
+        const val KEY_SPREAD_PERCENT = MotionConfig.KEY_SPREAD_PERCENT
+        const val KEY_SHAPE = MotionConfig.KEY_SHAPE
+        const val KEY_SMART_PAUSE = MotionConfig.KEY_SMART_PAUSE
+        const val KEY_AUTO_START = MotionConfig.KEY_AUTO_START
+
+        private const val ACTION_START_SERVICE = "com.tenangjalan.ACTION_START_SERVICE"
+        private const val REQ_NOTIF = 1002
+        private const val REQ_LOCATION = 1003
+
+        // Palette UI dark minimalist agar warna dot (termasuk putih) langsung kontras
+        private const val COL_BG = 0xFF0B111A.toInt()
+        private const val COL_CARD = 0xFF131C2B.toInt()
+        private const val COL_CARD_STROKE = 0xFF233147.toInt()
+        private const val COL_TEXT_PRIMARY = 0xFFF1F5F9.toInt()
+        private const val COL_TEXT_MUTED = 0xFF94A3B8.toInt()
+        private const val COL_ACCENT = 0xFF38BDF8.toInt()
+        private const val COL_ACCENT_SOFT = 0xFF16324A.toInt()
+        private const val COL_GREEN = 0xFF34D399.toInt()
+        private const val COL_AMBER = 0xFFFBBF24.toInt()
+        private const val COL_RED = 0xFFF87171.toInt()
+        private const val COL_CHIP_IDLE = 0xFF1B273A.toInt()
+
+        @Volatile
+        var isRunning: Boolean = false
+
+        @Volatile
+        var isPaused: Boolean = false
     }
 
-    // Ring buffer O(1): head = sample terbaru; index logis i = (head - i) and SAMPLE_MASK
-    val offX = FloatArray(MAX_SAMPLES)
-    val offY = FloatArray(MAX_SAMPLES)
-    val ageSec = FloatArray(MAX_SAMPLES)
-    var head: Int = 0
-    var sampleCount: Int = 0
-    var timeSincePushSec: Float = 0f
+    private lateinit var prefs: SharedPreferences
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var suppressCallbacks = false
 
-    var lastMoveDirX: Float = 0f
-    var lastMoveDirY: Float = 0f
+    // State aktif (sinkron dengan MotionConfig)
+    private var dotColor = Color.WHITE
+    private var dotHue = 0f
+    private var dotSat = 0f
+    private var dotVal = 1f
+    private var opacity = MotionConfig.DEFAULT_OPACITY
+    private var dotSize = MotionConfig.DEFAULT_DOT_SIZE
+    private var sensitivity = MotionConfig.DEFAULT_SENSITIVITY
+    private var preset = MotionConfig.PRESET_CAR_MOTO
+    private var pattern = MotionConfig.PATTERN_RAINDROP
+    private var areaMode = MotionConfig.AREA_FULL
+    private var densityMode = MotionConfig.DENSITY_NORMAL
+    private var spreadPercent = MotionConfig.DEFAULT_SPREAD
+    private var shapeMode = MotionConfig.SHAPE_CIRCLE
+    private var extrudeEnabled = false
+    private var extrudeMode = MotionConfig.EXTRUDE_MODE_IMPULSE
+    private var extrudeStyle = MotionConfig.EXTRUDE_STYLE_SOLID
+    private var extrudeLength = MotionConfig.DEFAULT_EXTRUDE_LENGTH
+    private var extrudeThickness = MotionConfig.DEFAULT_EXTRUDE_THICKNESS
+    private var extrudeIntensity = MotionConfig.DEFAULT_EXTRUDE_INTENSITY
+    private var smartPauseEnabled = true
+    private var autoStartEnabled = false
 
-    var smoothVx: Float = 0f
-    var smoothVy: Float = 0f
-    var velocityInitialized: Boolean = false
-    var energy: Float = 0f
+    // Header & service controls
+    private lateinit var statusBadge: TextView
+    private lateinit var overlayWarnCard: LinearLayout
+    private lateinit var btnPrimary: Button
+    private lateinit var btnPause: Button
+    private lateinit var previewView: LivePreviewView
+    private lateinit var profileDescText: TextView
 
-    // Mode Solid: 6 layer ribbon Path dibangun sekali per frame
-    val layerPaths = Array(LAYER_COUNT) { Path() }
+    // Chip maps
+    private val presetChips = LinkedHashMap<String, TextView>()
+    private val patternChips = LinkedHashMap<String, TextView>()
+    private val areaChips = LinkedHashMap<String, TextView>()
+    private val densityChips = LinkedHashMap<String, TextView>()
+    private val shapeChips = LinkedHashMap<String, TextView>()
+    private val extrudeModeChips = LinkedHashMap<String, TextView>()
+    private val extrudeStyleChips = LinkedHashMap<String, TextView>()
 
-    // Mode Putus-Putus: koordinat mini-stamp dibangun sekali per frame (zero alloc saat onDraw)
-    val stampX = FloatArray(MAX_STAMPS)
-    val stampY = FloatArray(MAX_STAMPS)
-    val stampFrac = FloatArray(MAX_STAMPS)
-    val stampAngleDeg = FloatArray(MAX_STAMPS)
-    var stampCount: Int = 0
+    // Color controls
+    private lateinit var colorSwatchBox: View
+    private lateinit var colorHexText: TextView
+    private lateinit var hueSlider: SliderRow
+    private lateinit var satSlider: SliderRow
+    private lateinit var valSlider: SliderRow
 
-    var hasRenderablePath: Boolean = false
-    var effectiveTailLenPx: Float = 0f
+    // Core sliders
+    private lateinit var opacitySlider: SliderRow
+    private lateinit var sizeSlider: SliderRow
+    private lateinit var sensitivitySlider: SliderRow
+    private lateinit var spreadSlider: SliderRow
 
-    fun idx(logicalIndex: Int): Int = (head - logicalIndex) and SAMPLE_MASK
+    // Extrude controls
+    private lateinit var extrudeSwitch: Switch
+    private lateinit var extrudeDetailsBox: LinearLayout
+    private lateinit var extrudeLenSlider: SliderRow
+    private lateinit var extrudeThickSlider: SliderRow
+    private lateinit var extrudeIntSlider: SliderRow
 
-    fun reset() {
-        head = 0
-        sampleCount = 0
-        timeSincePushSec = 0f
-        lastMoveDirX = 0f
-        lastMoveDirY = 0f
-        smoothVx = 0f
-        smoothVy = 0f
-        velocityInitialized = false
-        energy = 0f
-        stampCount = 0
-        hasRenderablePath = false
-        effectiveTailLenPx = 0f
-        for (i in 0 until LAYER_COUNT) layerPaths[i].reset()
+    // Smart controls
+    private lateinit var smartPauseSwitch: Switch
+    private lateinit var autoStartSwitch: Switch
+
+    private data class SliderRow(
+        val container: LinearLayout,
+        val seekBar: SeekBar,
+        val valueText: TextView
+    )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences(MotionConfig.PREFS_NAME, Context.MODE_PRIVATE)
+        setupSystemBars()
+        loadStateFromPrefs()
+        setContentView(buildUi())
+        applyStateToUi()
+        updateServiceUi()
     }
-}
 
-internal object SmoothExtrudeRenderer {
-    private val LEN_FRACS = floatArrayOf(1.00f, 0.82f, 0.64f, 0.46f, 0.30f, 0.16f)
-    private val WIDTH_FRACS = floatArrayOf(0.22f, 0.36f, 0.50f, 0.66f, 0.82f, 1.00f)
-    private val TARGET_CUM_ALPHA = floatArrayOf(0.12f, 0.26f, 0.42f, 0.60f, 0.80f, 1.00f)
+    override fun onResume() {
+        super.onResume()
+        loadStateFromPrefs()
+        applyStateToUi()
+        updateServiceUi()
+        if (::previewView.isInitialized) previewView.startAnimation()
+    }
 
-    fun update(
-        state: SmoothExtrudeState,
-        dxPx: Float,
-        dyPx: Float,
-        vxPx: Float,
-        vyPx: Float,
-        dtSec: Float,
-        density: Float,
-        enabled: Boolean,
-        mode: String,
-        style: String,
-        intensityPercent: Int,
-        lengthPercent: Int,
-        thicknessPercent: Int
-    ) {
-        if (!enabled) {
-            state.reset()
-            return
+    override fun onPause() {
+        super.onPause()
+        if (::previewView.isInitialized) previewView.stopAnimation()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        uiHandler.removeCallbacksAndMessages(null)
+        if (::previewView.isInitialized) previewView.stopAnimation()
+    }
+
+    private fun setupSystemBars() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
         }
-
-        val dt = dtSec.coerceIn(0.001f, 0.05f)
-        val safeDensity = density.coerceAtLeast(0.08f)
-        val intensity = intensityPercent.coerceIn(
-            MotionConfig.MIN_EXTRUDE_INTENSITY,
-            MotionConfig.MAX_EXTRUDE_INTENSITY
-        ) / 100f
-        val lengthFactor = lengthPercent.coerceIn(
-            MotionConfig.MIN_EXTRUDE_LENGTH,
-            MotionConfig.MAX_EXTRUDE_LENGTH
-        ) / 100f
-        val thickFactor = thicknessPercent.coerceIn(
-            MotionConfig.MIN_EXTRUDE_THICKNESS,
-            MotionConfig.MAX_EXTRUDE_THICKNESS
-        ) / 100f
-
-        val maxAgeSec = (0.34f + 0.22f * intensity) * (0.62f + 0.48f * lengthFactor)
-
-        val speed = hypot(vxPx, vyPx)
-        if (!state.velocityInitialized) {
-            state.smoothVx = vxPx
-            state.smoothVy = vyPx
-            state.velocityInitialized = true
-        }
-
-        val dvx = vxPx - state.smoothVx
-        val dvy = vyPx - state.smoothVy
-        val impulseMag = hypot(dvx, dvy)
-
-        val baselineAlpha = 1f - exp(-dt * 2.6f)
-        state.smoothVx += dvx * baselineAlpha
-        state.smoothVy += dvy * baselineAlpha
-
-        val rawEnergy = if (mode == MotionConfig.EXTRUDE_MODE_SPEED) {
-            val thresholdPx = 8f * safeDensity
-            val maxSpeedPx = 170f * safeDensity
-            ((speed - thresholdPx) / (maxSpeedPx - thresholdPx)).coerceIn(0f, 1f)
-        } else {
-            val impulseThresholdPx = 9f * safeDensity
-            val impulseMaxPx = 110f * safeDensity
-            ((impulseMag - impulseThresholdPx) / (impulseMaxPx - impulseThresholdPx)).coerceIn(0f, 1f)
-        }
-
-        val targetEnergy = if (rawEnergy > 0f) rawEnergy.pow(0.68f) else 0f
-        val attackRate = if (mode == MotionConfig.EXTRUDE_MODE_IMPULSE) 14f else 11f
-        val releaseRate = if (mode == MotionConfig.EXTRUDE_MODE_IMPULSE) 5.8f else 5.0f
-        val rate = if (targetEnergy > state.energy) attackRate else releaseRate
-
-        val smooth = 1f - exp(-dt * rate)
-        state.energy += (targetEnergy - state.energy) * smooth
-        if (state.energy < 0.008f) state.energy = 0f
-
-        // 1. Geser seluruh histori ring buffer melawan gerak dot frame ini
-        for (i in 0 until state.sampleCount) {
-            val ri = state.idx(i)
-            state.offX[ri] -= dxPx
-            state.offY[ri] -= dyPx
-            state.ageSec[ri] += dt
-        }
-        state.timeSincePushSec += dt
-
-        // 2. Push sample O(1) tanpa geser array
-        val frameDist = hypot(dxPx, dyPx)
-        if (frameDist > 0.05f * safeDensity) {
-            val nx = dxPx / frameDist
-            val ny = dyPx / frameDist
-            val turned = (state.lastMoveDirX != 0f || state.lastMoveDirY != 0f) &&
-                (state.lastMoveDirX * nx + state.lastMoveDirY * ny < 0.82f)
-            state.lastMoveDirX = nx
-            state.lastMoveDirY = ny
-
-            val distToPrev = if (state.sampleCount > 0) {
-                hypot(-dxPx - state.offX[state.head], -dyPx - state.offY[state.head])
-            } else {
-                Float.MAX_VALUE
-            }
-            val shouldPush = state.sampleCount == 0 ||
-                turned ||
-                distToPrev >= 1.5f * safeDensity ||
-                state.timeSincePushSec >= 0.016f
-
-            if (shouldPush) {
-                if (state.sampleCount == 0) {
-                    state.head = 0
-                    state.sampleCount = 1
-                } else {
-                    state.head = (state.head + 1) and SmoothExtrudeState.SAMPLE_MASK
-                    if (state.sampleCount < SmoothExtrudeState.MAX_SAMPLES) {
-                        state.sampleCount++
-                    }
-                }
-                state.offX[state.head] = -dxPx
-                state.offY[state.head] = -dyPx
-                state.ageSec[state.head] = dt
-                state.timeSincePushSec = 0f
-            }
-        }
-
-        // 3. Pangkas sample kadaluarsa dari ekor tertua
-        while (state.sampleCount > 0) {
-            val oldestIdx = state.idx(state.sampleCount - 1)
-            if (state.ageSec[oldestIdx] > maxAgeSec) {
-                if (state.sampleCount >= 2) {
-                    val prevOldestIdx = state.idx(state.sampleCount - 2)
-                    if (state.ageSec[prevOldestIdx] <= maxAgeSec) break
-                }
-                state.sampleCount--
-            } else {
-                break
-            }
-        }
-
-        if (state.sampleCount == 0 || state.energy <= 0.008f) {
-            state.stampCount = 0
-            state.hasRenderablePath = false
-            state.effectiveTailLenPx = 0f
-            return
-        }
-
-        // 4. Total panjang lintasan aktif
-        var totalArcLen = 0f
-        var px = 0f
-        var py = 0f
-        var pa = 0f
-        for (i in 0 until state.sampleCount) {
-            val ri = state.idx(i)
-            val rawX = state.offX[ri]
-            val rawY = state.offY[ri]
-            val rawA = state.ageSec[ri]
-            val cx: Float
-            val cy: Float
-            val stopAfter: Boolean
-            if (rawA >= maxAgeSec) {
-                val denom = (rawA - pa).coerceAtLeast(0.0001f)
-                val f = ((maxAgeSec - pa) / denom).coerceIn(0f, 1f)
-                cx = px + (rawX - px) * f
-                cy = py + (rawY - py) * f
-                stopAfter = true
-            } else {
-                cx = rawX
-                cy = rawY
-                stopAfter = false
-            }
-            totalArcLen += hypot(cx - px, cy - py)
-            px = cx
-            py = cy
-            pa = rawA
-            if (stopAfter) break
-        }
-
-        val maxTailPx = (48f * safeDensity) * (0.36f + 0.64f * intensity) * lengthFactor
-        val effectiveLen = minOf(totalArcLen, maxTailPx) * state.energy.pow(0.40f)
-        if (effectiveLen <= 0.5f * safeDensity) {
-            state.stampCount = 0
-            state.hasRenderablePath = false
-            state.effectiveTailLenPx = 0f
-            return
-        }
-
-        state.effectiveTailLenPx = effectiveLen
-        state.hasRenderablePath = true
-
-        if (style == MotionConfig.EXTRUDE_STYLE_DASHED) {
-            buildDashedStamps(state, maxAgeSec, effectiveLen, safeDensity, thickFactor)
-        } else {
-            state.stampCount = 0
-            for (k in 0 until SmoothExtrudeState.LAYER_COUNT) {
-                buildTrimmedPath(
-                    path = state.layerPaths[k],
-                    state = state,
-                    maxAgeSec = maxAgeSec,
-                    targetLenPx = effectiveLen * LEN_FRACS[k]
-                )
-            }
+        if (Build.VERSION.SDK_INT < 35) {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = COL_BG
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = COL_BG
         }
     }
 
-    private fun buildTrimmedPath(
-        path: Path,
-        state: SmoothExtrudeState,
-        maxAgeSec: Float,
-        targetLenPx: Float
-    ) {
-        path.reset()
-        if (targetLenPx <= 0.05f || state.sampleCount == 0) return
-
-        path.moveTo(0f, 0f)
-        var px = 0f
-        var py = 0f
-        var pa = 0f
-        var accLen = 0f
-
-        for (i in 0 until state.sampleCount) {
-            val ri = state.idx(i)
-            val rawX = state.offX[ri]
-            val rawY = state.offY[ri]
-            val rawA = state.ageSec[ri]
-            val cx: Float
-            val cy: Float
-            val stopAfter: Boolean
-            if (rawA >= maxAgeSec) {
-                val denom = (rawA - pa).coerceAtLeast(0.0001f)
-                val f = ((maxAgeSec - pa) / denom).coerceIn(0f, 1f)
-                cx = px + (rawX - px) * f
-                cy = py + (rawY - py) * f
-                stopAfter = true
-            } else {
-                cx = rawX
-                cy = rawY
-                stopAfter = false
-            }
-
-            val segLen = hypot(cx - px, cy - py)
-            if (segLen > 0.0001f) {
-                if (accLen + segLen >= targetLenPx) {
-                    val f = ((targetLenPx - accLen) / segLen).coerceIn(0f, 1f)
-                    path.lineTo(px + (cx - px) * f, py + (cy - py) * f)
-                    break
-                }
-                path.lineTo(cx, cy)
-                accLen += segLen
-            }
-            px = cx
-            py = cy
-            pa = rawA
-            if (stopAfter) break
-        }
+    private fun loadStateFromPrefs() {
+        val s = MotionConfig.loadSettings(this)
+        dotColor = s.dotColor
+        dotHue = s.dotHue
+        dotSat = s.dotSat
+        dotVal = s.dotVal
+        opacity = s.opacity
+        dotSize = s.size
+        sensitivity = s.sensitivity
+        preset = s.preset
+        pattern = s.pattern
+        areaMode = s.areaMode
+        densityMode = s.density
+        spreadPercent = s.spreadPercent
+        shapeMode = s.shape
+        extrudeEnabled = s.extrudeEnabled
+        extrudeMode = s.extrudeMode
+        extrudeStyle = s.extrudeStyle
+        extrudeLength = s.extrudeLength
+        extrudeThickness = s.extrudeThickness
+        extrudeIntensity = s.extrudeIntensity
+        smartPauseEnabled = s.smartPauseEnabled
+        autoStartEnabled = s.autoStartEnabled
     }
 
-    private fun buildDashedStamps(
-        state: SmoothExtrudeState,
-        maxAgeSec: Float,
-        effectiveLen: Float,
-        safeDensity: Float,
-        thickFactor: Float
-    ) {
-        val minStep = (1.6f + 0.6f * thickFactor) * safeDensity
-        val step = maxOf(effectiveLen / SmoothExtrudeState.MAX_STAMPS.toFloat(), minStep)
-        var nextTarget = step * 0.7f
-        var count = 0
-
-        var px = 0f
-        var py = 0f
-        var pa = 0f
-        var accLen = 0f
-
-        for (i in 0 until state.sampleCount) {
-            if (count >= SmoothExtrudeState.MAX_STAMPS) break
-            val ri = state.idx(i)
-            val rawX = state.offX[ri]
-            val rawY = state.offY[ri]
-            val rawA = state.ageSec[ri]
-            val cx: Float
-            val cy: Float
-            val stopAfter: Boolean
-            if (rawA >= maxAgeSec) {
-                val denom = (rawA - pa).coerceAtLeast(0.0001f)
-                val f = ((maxAgeSec - pa) / denom).coerceIn(0f, 1f)
-                cx = px + (rawX - px) * f
-                cy = py + (rawY - py) * f
-                stopAfter = true
-            } else {
-                cx = rawX
-                cy = rawY
-                stopAfter = false
-            }
-
-            val segLen = hypot(cx - px, cy - py)
-            if (segLen > 0.0001f) {
-                while (accLen + segLen >= nextTarget && nextTarget <= effectiveLen && count < SmoothExtrudeState.MAX_STAMPS) {
-                    val f = ((nextTarget - accLen) / segLen).coerceIn(0f, 1f)
-                    state.stampX[count] = px + (cx - px) * f
-                    state.stampY[count] = py + (cy - py) * f
-                    state.stampFrac[count] = (nextTarget / effectiveLen).coerceIn(0f, 1f)
-                    // Sudut mengarah maju ke titik utama (segitiga/wajik searah laju)
-                    state.stampAngleDeg[count] =
-                        Math.toDegrees(atan2((py - cy).toDouble(), (px - cx).toDouble())).toFloat() + 90f
-                    count++
-                    nextTarget += step
-                }
-                accLen += segLen
-            }
-            px = cx
-            py = cy
-            pa = rawA
-            if (stopAfter || nextTarget > effectiveLen) break
+    private fun saveAndNotify(markCustom: Boolean = false) {
+        if (markCustom && preset != MotionConfig.PRESET_CUSTOM) {
+            preset = MotionConfig.PRESET_CUSTOM
+            refreshChipStyles()
+            updateProfileDescription()
         }
-        state.stampCount = count
+        prefs.edit()
+            .putInt(MotionConfig.KEY_COLOR, dotColor)
+            .putFloat(MotionConfig.KEY_DOT_HUE, dotHue)
+            .putFloat(MotionConfig.KEY_DOT_SAT, dotSat)
+            .putFloat(MotionConfig.KEY_DOT_VAL, dotVal)
+            .putInt(MotionConfig.KEY_OPACITY, opacity)
+            .putInt(MotionConfig.KEY_SIZE, dotSize)
+            .putInt(MotionConfig.KEY_SENSITIVITY, sensitivity)
+            .putString(MotionConfig.KEY_PRESET, preset)
+            .putString(MotionConfig.KEY_PATTERN, pattern)
+            .putString(MotionConfig.KEY_AREA_MODE, areaMode)
+            .putString(MotionConfig.KEY_DENSITY, densityMode)
+            .putInt(MotionConfig.KEY_SPREAD_PERCENT, spreadPercent)
+            .putString(MotionConfig.KEY_SHAPE, shapeMode)
+            .putBoolean(MotionConfig.KEY_EXTRUDE_ENABLED, extrudeEnabled)
+            .putString(MotionConfig.KEY_EXTRUDE_MODE, extrudeMode)
+            .putString(MotionConfig.KEY_EXTRUDE_STYLE, extrudeStyle)
+            .putInt(MotionConfig.KEY_EXTRUDE_LENGTH, extrudeLength)
+            .putInt(MotionConfig.KEY_EXTRUDE_THICKNESS, extrudeThickness)
+            .putInt(MotionConfig.KEY_EXTRUDE_INTENSITY, extrudeIntensity)
+            .putBoolean(MotionConfig.KEY_SMART_PAUSE, smartPauseEnabled)
+            .putBoolean(MotionConfig.KEY_AUTO_START, autoStartEnabled)
+            .apply()
+
+        pushToPreview()
+        broadcastStyleUpdate()
     }
 
-    fun draw(
-        canvas: Canvas,
-        paint: Paint,
-        state: SmoothExtrudeState,
-        shapeMode: String,
-        shapePath: Path,
-        shapeRect: RectF,
-        dotX: Float,
-        dotY: Float,
-        dotRadiusPx: Float,
-        dotColorRgb: Int,
-        dotAlphaInt: Int,
-        dotLifeAlpha: Float,
-        dotRotDeg: Float,
-        density: Float,
-        enabled: Boolean,
-        style: String,
-        intensityPercent: Int,
-        thicknessPercent: Int
-    ) {
-        if (!enabled || !state.hasRenderablePath || state.energy <= 0.008f || dotAlphaInt < 3) return
+    private fun broadcastStyleUpdate() {
+        val intent = Intent(MotionConfig.ACTION_UPDATE_STYLE).apply {
+            setPackage(packageName)
+        }
+        sendBroadcast(intent)
+    }
 
-        val safeDensity = density.coerceAtLeast(0.08f)
-        val intensity = intensityPercent.coerceIn(
-            MotionConfig.MIN_EXTRUDE_INTENSITY,
-            MotionConfig.MAX_EXTRUDE_INTENSITY
-        ) / 100f
-        val thickFactor = thicknessPercent.coerceIn(
-            MotionConfig.MIN_EXTRUDE_THICKNESS,
-            MotionConfig.MAX_EXTRUDE_THICKNESS
-        ) / 100f
+    private fun applyVehicleProfile(profileId: String) {
+        val p = MotionConfig.profileById(profileId) ?: return
+        preset = p.id
+        opacity = p.opacity
+        dotSize = p.size
+        sensitivity = p.sensitivity
+        spreadPercent = p.spreadPercent
+        areaMode = p.areaMode
+        densityMode = p.densityMode
+        extrudeEnabled = p.extrudeEnabled
+        extrudeStyle = p.extrudeStyle
+        extrudeMode = p.extrudeMode
+        extrudeLength = p.extrudeLength
+        extrudeThickness = p.extrudeThickness
+        extrudeIntensity = p.extrudeIntensity
 
-        val life = dotLifeAlpha.coerceIn(0f, 1f)
-        val fasterFade = life * life
+        applyStateToUi()
+        saveAndNotify(markCustom = false)
+    }
 
-        val dotAlphaNorm = (dotAlphaInt / 255f).coerceIn(0f, 1f)
-        val maxBaseRatio = 0.24f + 0.56f * intensity
-        val targetHeadAlpha = (dotAlphaNorm * maxBaseRatio * state.energy.pow(0.85f) * fasterFade)
-            .coerceIn(0f, dotAlphaNorm * 0.85f)
-        if (targetHeadAlpha < 0.01f) return
-
-        val r = Color.red(dotColorRgb)
-        val g = Color.green(dotColorRgb)
-        val b = Color.blue(dotColorRgb)
-
-        if (style == MotionConfig.EXTRUDE_STYLE_DASHED) {
-            if (state.stampCount <= 0) return
-            paint.shader = null
-            paint.style = Paint.Style.FILL
-
-            // Jarak minimal antar mini-stamp adaptif agar dot besar maupun kecil tetap rapi
-            val stampGap = maxOf(dotRadiusPx * (1.28f + 0.30f * thickFactor), 2.4f * safeDensity)
-            var lastX = 0f
-            var lastY = 0f
-
-            canvas.save()
-            canvas.translate(dotX, dotY)
-
-            for (s in 0 until state.stampCount) {
-                val sx = state.stampX[s]
-                val sy = state.stampY[s]
-                val distPrev = hypot(sx - lastX, sy - lastY)
-                if (distPrev < stampGap) continue
-
-                val frac = state.stampFrac[s]
-                val miniScale = (0.34f + 0.32f * thickFactor) * (1f - frac * 0.58f)
-                val miniR = (dotRadiusPx * miniScale).coerceAtLeast(0.42f * safeDensity)
-                val alphaF = targetHeadAlpha * (1f - frac).pow(1.22f)
-                val alphaInt = (alphaF * 255f).roundToInt().coerceIn(0, 255)
-                if (alphaInt < 4) continue
-
-                paint.color = Color.argb(alphaInt, r, g, b)
-                if (shapeMode == MotionConfig.SHAPE_CIRCLE) {
-                    canvas.drawCircle(sx, sy, miniR, paint)
-                } else {
-                    canvas.save()
-                    canvas.translate(sx, sy)
-                    val rot = if (shapeMode == MotionConfig.SHAPE_SQUARE || shapeMode == MotionConfig.SHAPE_STAR) {
-                        dotRotDeg * 0.6f + s * 10f
-                    } else {
-                        state.stampAngleDeg[s]
-                    }
-                    canvas.rotate(rot)
-                    ShapeRenderer.buildShapePath(shapeMode, miniR, shapePath, shapeRect)
-                    canvas.drawPath(shapePath, paint)
-                    canvas.restore()
-                }
-                lastX = sx
-                lastY = sy
-            }
-            canvas.restore()
-            return
+    private fun buildUi(): View {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(COL_BG)
+            isVerticalScrollBarEnabled = false
+            clipToPadding = false
         }
 
-        // Mode Solid: ribbon 6-layer dengan kontrol ketebalan proporsional terhadap radius dot
-        val headWidthPx = minOf(
-            dotRadiusPx * 1.48f,
-            maxOf(dotRadiusPx * (0.46f + 0.24f * intensity) * thickFactor, 0.45f * safeDensity)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(28))
+        }
+
+        // Safe WindowInsets handling (anti-crash API 26–36)
+        scroll.setOnApplyWindowInsetsListener { v, insets ->
+            val pad = extractSafeInsets(insets)
+            v.setPadding(pad[0], pad[1], pad[2], pad[3])
+            insets
+        }
+
+        // 1. Header
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(12))
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "TenangdiJalan"
+            setTextColor(COL_TEXT_PRIMARY)
+            textSize = 22f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "Motion cues tepi layar biar perjalanan tetap tenang"
+            setTextColor(COL_TEXT_MUTED)
+            textSize = 12.5f
+            setPadding(0, dp(2), 0, 0)
+        })
+        statusBadge = TextView(this).apply {
+            text = "Nonaktif"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        header.addView(titleCol)
+        header.addView(statusBadge)
+        root.addView(header)
+
+        // 2. Peringatan izin overlay
+        overlayWarnCard = createCard().apply {
+            visibility = View.GONE
+            background = roundRect(0xFF2B1C14.toInt(), 14f, 0xFF7C3A1D.toInt())
+        }
+        overlayWarnCard.addView(TextView(this).apply {
+            text = "Izin tampil di atas aplikasi lain belum aktif."
+            setTextColor(0xFFFED7AA.toInt())
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        overlayWarnCard.addView(TextView(this).apply {
+            text = "Aktifkan izin overlay supaya titik gerak bisa muncul di atas maps atau sosmed."
+            setTextColor(0xFFFDBA74.toInt())
+            textSize = 12f
+            setPadding(0, dp(4), 0, dp(10))
+        })
+        overlayWarnCard.addView(createButton("Izinkan Overlay", COL_AMBER, 0xFF1F1302.toInt()) {
+            val uri = Uri.parse("package:$packageName")
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, uri))
+        })
+        root.addView(overlayWarnCard, bottomGap(12))
+
+        // 3. Tombol kontrol utama + Live Preview
+        val heroCard = createCard()
+        previewView = LivePreviewView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(118)
+            ).apply { bottomMargin = dp(12) }
+        }
+        heroCard.addView(previewView)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        btnPrimary = createButton("Aktifkan", COL_ACCENT, 0xFF061523.toInt()) {
+            onPrimaryAction()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        btnPause = createButton("Jeda", COL_CHIP_IDLE, COL_TEXT_PRIMARY) {
+            onPauseToggleAction()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(10)
+            }
+            visibility = View.GONE
+        }
+        btnRow.addView(btnPrimary)
+        btnRow.addView(btnPause)
+        heroCard.addView(btnRow)
+        root.addView(heroCard, bottomGap(12))
+
+        // 4. Profil Kendaraan (3 + Kustom)
+        val profileCard = createCard()
+        profileCard.addView(sectionTitle("Profil Kendaraan"))
+        val profileItems = MotionConfig.vehicleProfiles.map { it.id to it.label } +
+            listOf(MotionConfig.PRESET_CUSTOM to "Kustom")
+        profileCard.addView(buildChipRow(profileItems, presetChips) { chosen ->
+            if (chosen == MotionConfig.PRESET_CUSTOM) {
+                preset = MotionConfig.PRESET_CUSTOM
+                refreshChipStyles()
+                updateProfileDescription()
+                saveAndNotify(markCustom = false)
+            } else {
+                applyVehicleProfile(chosen)
+            }
+        })
+        profileDescText = TextView(this).apply {
+            setTextColor(COL_TEXT_MUTED)
+            textSize = 12f
+            setPadding(0, dp(8), 0, 0)
+        }
+        profileCard.addView(profileDescText)
+        root.addView(profileCard, bottomGap(12))
+
+        // 5. Pola, Area, Jumlah & Bentuk
+        val layoutCard = createCard()
+        layoutCard.addView(sectionTitle("Pola & Sebaran"))
+
+        layoutCard.addView(subLabel("Pola Gerak"))
+        layoutCard.addView(buildChipRow(
+            listOf(
+                MotionConfig.PATTERN_RAINDROP to "Rintik",
+                MotionConfig.PATTERN_DYNAMIC to "Dynamic"
+            ),
+            patternChips
+        ) { chosen ->
+            pattern = chosen
+            refreshChipStyles()
+            saveAndNotify(markCustom = false)
+        })
+
+        layoutCard.addView(subLabel("Area Dot"))
+        layoutCard.addView(buildChipRow(
+            listOf(
+                MotionConfig.AREA_FULL to "Full Sisi",
+                MotionConfig.AREA_SIDES to "Pinggir"
+            ),
+            areaChips
+        ) { chosen ->
+            areaMode = chosen
+            refreshChipStyles()
+            saveAndNotify(markCustom = true)
+        })
+
+        layoutCard.addView(subLabel("Jumlah Titik"))
+        layoutCard.addView(buildChipRow(
+            listOf(
+                MotionConfig.DENSITY_LOW to "Sedikit",
+                MotionConfig.DENSITY_NORMAL to "Normal",
+                MotionConfig.DENSITY_HIGH to "Banyak"
+            ),
+            densityChips
+        ) { chosen ->
+            densityMode = chosen
+            refreshChipStyles()
+            saveAndNotify(markCustom = true)
+        })
+
+        layoutCard.addView(subLabel("Bentuk Titik"))
+        layoutCard.addView(buildChipRow(
+            listOf(
+                MotionConfig.SHAPE_CIRCLE to "Bulat",
+                MotionConfig.SHAPE_SQUARE to "Kotak",
+                MotionConfig.SHAPE_TRIANGLE to "Segitiga",
+                MotionConfig.SHAPE_DIAMOND to "Wajik",
+                MotionConfig.SHAPE_STAR to "Bintang"
+            ),
+            shapeChips
+        ) { chosen ->
+            shapeMode = chosen
+            refreshChipStyles()
+            saveAndNotify(markCustom = false)
+        })
+
+        opacitySlider = addSlider(
+            layoutCard, "Transparansi", MotionConfig.MIN_OPACITY, MotionConfig.MAX_OPACITY, "%"
+        ) { v ->
+            opacity = v
+            saveAndNotify(markCustom = true)
+        }
+        sizeSlider = addSlider(
+            layoutCard, "Ukuran Titik", MotionConfig.MIN_DOT_SIZE, MotionConfig.MAX_DOT_SIZE, "%"
+        ) { v ->
+            dotSize = v
+            saveAndNotify(markCustom = true)
+        }
+        sensitivitySlider = addSlider(
+            layoutCard, "Sensitivitas", MotionConfig.MIN_SENSITIVITY, MotionConfig.MAX_SENSITIVITY, "%"
+        ) { v ->
+            sensitivity = v
+            saveAndNotify(markCustom = true)
+        }
+        spreadSlider = addSlider(
+            layoutCard, "Sebaran Tepi", MotionConfig.MIN_SPREAD, MotionConfig.MAX_SPREAD, "%"
+        ) { v ->
+            spreadPercent = v
+            saveAndNotify(markCustom = true)
+        }
+        root.addView(layoutCard, bottomGap(12))
+
+        // 6. Warna Titik (Swatch + HSV)
+        val colorCard = createCard()
+        val colorHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        colorHeader.addView(sectionTitle("Warna Titik").apply {
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        colorHexText = TextView(this).apply {
+            text = "#FFFFFF"
+            setTextColor(COL_TEXT_MUTED)
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 0, dp(8), 0)
+        }
+        colorSwatchBox = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+        }
+        colorHeader.addView(colorHexText)
+        colorHeader.addView(colorSwatchBox)
+        colorCard.addView(colorHeader)
+
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        val swatches = listOf(
+            Color.WHITE,
+            0xFFFFD43B.toInt(),
+            0xFF4DD0E1.toInt(),
+            0xFF69F0AE.toInt(),
+            0xFFFF9E44.toInt(),
+            0xFF1A1A1A.toInt()
         )
+        for (c in swatches) {
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(c)
+                    setStroke(dp(1), COL_CARD_STROKE)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply {
+                    rightMargin = dp(10)
+                }
+                setOnClickListener {
+                    val hsv = FloatArray(3)
+                    Color.colorToHSV(c, hsv)
+                    dotHue = hsv[0]
+                    dotSat = hsv[1]
+                    dotVal = hsv[2]
+                    dotColor = c
+                    syncColorControls()
+                    saveAndNotify(markCustom = false)
+                }
+            }
+            quickRow.addView(dot)
+        }
+        colorCard.addView(quickRow)
 
-        paint.shader = null
-        paint.style = Paint.Style.STROKE
-        paint.strokeCap = Paint.Cap.ROUND
-        paint.strokeJoin = Paint.Join.ROUND
+        hueSlider = addSlider(colorCard, "Hue", 0, 360, "°") { v ->
+            dotHue = v.toFloat()
+            dotColor = Color.HSVToColor(floatArrayOf(dotHue, dotSat, dotVal))
+            updateColorBadge()
+            saveAndNotify(markCustom = false)
+        }
+        satSlider = addSlider(colorCard, "Saturasi", 0, 100, "%") { v ->
+            dotSat = v / 100f
+            dotColor = Color.HSVToColor(floatArrayOf(dotHue, dotSat, dotVal))
+            updateColorBadge()
+            saveAndNotify(markCustom = false)
+        }
+        valSlider = addSlider(colorCard, "Kecerahan", 0, 100, "%") { v ->
+            dotVal = v / 100f
+            dotColor = Color.HSVToColor(floatArrayOf(dotHue, dotSat, dotVal))
+            updateColorBadge()
+            saveAndNotify(markCustom = false)
+        }
+        root.addView(colorCard, bottomGap(12))
 
-        canvas.save()
-        canvas.translate(dotX, dotY)
+        // 7. Jejak Gerak / Running Extrude
+        val extrudeCard = createCard()
+        val extSwitchRow = createSwitchRow(
+            "Jejak Gerak (Extrude)",
+            "Ekor halus 120Hz mengikuti arah sentakan atau kecepatan"
+        ) { checked ->
+            extrudeEnabled = checked
+            extrudeDetailsBox.visibility = if (checked) View.VISIBLE else View.GONE
+            saveAndNotify(markCustom = true)
+        }
+        extrudeSwitch = extSwitchRow.second
+        extrudeCard.addView(extSwitchRow.first)
 
-        var cumAlpha = 0f
-        for (k in 0 until SmoothExtrudeState.LAYER_COUNT) {
-            val desiredCum = TARGET_CUM_ALPHA[k] * targetHeadAlpha
-            val denom = (1f - cumAlpha).coerceAtLeast(0.001f)
-            val layerAlphaF = ((desiredCum - cumAlpha) / denom).coerceIn(0f, 1f)
-            cumAlpha = 1f - (1f - cumAlpha) * (1f - layerAlphaF)
+        extrudeDetailsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        extrudeDetailsBox.addView(subLabel("Pemicu"))
+        extrudeDetailsBox.addView(buildChipRow(
+            listOf(
+                MotionConfig.EXTRUDE_MODE_IMPULSE to "Sentakan",
+                MotionConfig.EXTRUDE_MODE_SPEED to "Kecepatan"
+            ),
+            extrudeModeChips
+        ) { chosen ->
+            extrudeMode = chosen
+            refreshChipStyles()
+            saveAndNotify(markCustom = true)
+        })
 
-            val layerAlphaInt = (layerAlphaF * 255f).roundToInt().coerceIn(0, 255)
-            if (layerAlphaInt <= 0) continue
+        extrudeDetailsBox.addView(subLabel("Gaya Ekor"))
+        extrudeDetailsBox.addView(buildChipRow(
+            listOf(
+                MotionConfig.EXTRUDE_STYLE_SOLID to "Solid",
+                MotionConfig.EXTRUDE_STYLE_DASHED to "Putus-putus"
+            ),
+            extrudeStyleChips
+        ) { chosen ->
+            extrudeStyle = chosen
+            refreshChipStyles()
+            saveAndNotify(markCustom = true)
+        })
 
-            paint.strokeWidth = (headWidthPx * WIDTH_FRACS[k]).coerceAtLeast(0.4f)
-            paint.color = Color.argb(layerAlphaInt, r, g, b)
-            canvas.drawPath(state.layerPaths[k], paint)
+        extrudeLenSlider = addSlider(
+            extrudeDetailsBox, "Panjang Ekor", MotionConfig.MIN_EXTRUDE_LENGTH, MotionConfig.MAX_EXTRUDE_LENGTH, "%"
+        ) { v ->
+            extrudeLength = v
+            saveAndNotify(markCustom = true)
+        }
+        extrudeThickSlider = addSlider(
+            extrudeDetailsBox, "Ketebalan Ekor", MotionConfig.MIN_EXTRUDE_THICKNESS, MotionConfig.MAX_EXTRUDE_THICKNESS, "%"
+        ) { v ->
+            extrudeThickness = v
+            saveAndNotify(markCustom = true)
+        }
+        extrudeIntSlider = addSlider(
+            extrudeDetailsBox, "Intensitas Ekor", MotionConfig.MIN_EXTRUDE_INTENSITY, MotionConfig.MAX_EXTRUDE_INTENSITY, "%"
+        ) { v ->
+            extrudeIntensity = v
+            saveAndNotify(markCustom = true)
+        }
+        extrudeCard.addView(extrudeDetailsBox)
+        root.addView(extrudeCard, bottomGap(12))
+
+        // 8. Penghematan Daya & Otomatis
+        val smartCard = createCard()
+        smartCard.addView(sectionTitle("Pintar & Baterai"))
+
+        val spRow = createSwitchRow(
+            "Smart Pause",
+            "Redup setelah 3 menit diam, mati otomatis di 15 menit"
+        ) { checked ->
+            smartPauseEnabled = checked
+            saveAndNotify(markCustom = false)
+        }
+        smartPauseSwitch = spRow.second
+        smartCard.addView(spRow.first)
+
+        val divider = View(this).apply {
+            setBackgroundColor(COL_CARD_STROKE)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(10)
+            }
+        }
+        smartCard.addView(divider)
+
+        val asRow = createSwitchRow(
+            "Auto-Start Kendaraan (GPS)",
+            "Otomatis lanjut saat kecepatan ≥ 10 km/jam"
+        ) { checked ->
+            if (checked && !hasLocationPermission()) {
+                requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), REQ_LOCATION)
+                return@createSwitchRow
+            }
+            autoStartEnabled = checked
+            saveAndNotify(markCustom = false)
+        }
+        autoStartSwitch = asRow.second
+        smartCard.addView(asRow.first)
+
+        root.addView(smartCard)
+
+        scroll.addView(root)
+        return scroll
+    }
+
+    private fun extractSafeInsets(insets: WindowInsets): IntArray {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bars = insets.getInsets(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            )
+            intArrayOf(bars.left, bars.top, bars.right, bars.bottom)
+        } else {
+            @Suppress("DEPRECATION")
+            intArrayOf(
+                insets.systemWindowInsetLeft,
+                insets.systemWindowInsetTop,
+                insets.systemWindowInsetRight,
+                insets.systemWindowInsetBottom
+            )
+        }
+    }
+
+    private fun applyStateToUi() {
+        suppressCallbacks = true
+
+        setSlider(opacitySlider, MotionConfig.MIN_OPACITY, MotionConfig.MAX_OPACITY, opacity, "%")
+        setSlider(sizeSlider, MotionConfig.MIN_DOT_SIZE, MotionConfig.MAX_DOT_SIZE, dotSize, "%")
+        setSlider(sensitivitySlider, MotionConfig.MIN_SENSITIVITY, MotionConfig.MAX_SENSITIVITY, sensitivity, "%")
+        setSlider(spreadSlider, MotionConfig.MIN_SPREAD, MotionConfig.MAX_SPREAD, spreadPercent, "%")
+
+        syncColorControls()
+
+        extrudeSwitch.isChecked = extrudeEnabled
+        extrudeDetailsBox.visibility = if (extrudeEnabled) View.VISIBLE else View.GONE
+        setSlider(extrudeLenSlider, MotionConfig.MIN_EXTRUDE_LENGTH, MotionConfig.MAX_EXTRUDE_LENGTH, extrudeLength, "%")
+        setSlider(extrudeThickSlider, MotionConfig.MIN_EXTRUDE_THICKNESS, MotionConfig.MAX_EXTRUDE_THICKNESS, extrudeThickness, "%")
+        setSlider(extrudeIntSlider, MotionConfig.MIN_EXTRUDE_INTENSITY, MotionConfig.MAX_EXTRUDE_INTENSITY, extrudeIntensity, "%")
+
+        smartPauseSwitch.isChecked = smartPauseEnabled
+        autoStartSwitch.isChecked = autoStartEnabled
+
+        refreshChipStyles()
+        updateProfileDescription()
+        pushToPreview()
+
+        suppressCallbacks = false
+    }
+
+    private fun syncColorControls() {
+        val wasSuppressed = suppressCallbacks
+        suppressCallbacks = true
+        setSlider(hueSlider, 0, 360, dotHue.roundToInt(), "°")
+        setSlider(satSlider, 0, 100, (dotSat * 100f).roundToInt(), "%")
+        setSlider(valSlider, 0, 100, (dotVal * 100f).roundToInt(), "%")
+        updateColorBadge()
+        suppressCallbacks = wasSuppressed
+    }
+
+    private fun updateColorBadge() {
+        colorHexText.text = MotionConfig.colorToHex(dotColor)
+        colorSwatchBox.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(dotColor)
+            setStroke(dp(1), COL_CARD_STROKE)
+        }
+    }
+
+    private fun refreshChipStyles() {
+        styleChipGroup(presetChips, preset)
+        styleChipGroup(patternChips, pattern)
+        styleChipGroup(areaChips, areaMode)
+        styleChipGroup(densityChips, densityMode)
+        styleChipGroup(shapeChips, shapeMode)
+        styleChipGroup(extrudeModeChips, extrudeMode)
+        styleChipGroup(extrudeStyleChips, extrudeStyle)
+    }
+
+    private fun styleChipGroup(map: Map<String, TextView>, selectedId: String) {
+        for ((id, tv) in map) {
+            val active = id == selectedId
+            tv.background = if (active) {
+                roundRect(COL_ACCENT_SOFT, 999f, COL_ACCENT)
+            } else {
+                roundRect(COL_CHIP_IDLE, 999f, COL_CARD_STROKE)
+            }
+            tv.setTextColor(if (active) COL_ACCENT else COL_TEXT_PRIMARY)
+            tv.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+    }
+
+    private fun updateProfileDescription() {
+        val p = MotionConfig.profileById(preset)
+        profileDescText.text = p?.description
+            ?: "Pengaturan kustom — angka slider disimpan manual sesuai preferensimu"
+    }
+
+    private fun pushToPreview() {
+        if (!::previewView.isInitialized) return
+        previewView.updateConfig(
+            color = dotColor,
+            opacityPercent = opacity,
+            sizePercent = dotSize,
+            patternMode = pattern,
+            areaMode = areaMode,
+            densityMode = densityMode,
+            spreadPercent = spreadPercent,
+            shapeMode = shapeMode,
+            extrudeEnabled = extrudeEnabled,
+            extrudeStyle = extrudeStyle,
+            extrudeLength = extrudeLength,
+            extrudeThickness = extrudeThickness,
+            extrudeIntensity = extrudeIntensity
+        )
+    }
+
+    private fun updateServiceUi() {
+        val canOverlay = Settings.canDrawOverlays(this)
+        overlayWarnCard.visibility = if (canOverlay) View.GONE else View.VISIBLE
+
+        val running = isRunning
+        val paused = if (running) MotionOverlayService.isPaused else prefs.getBoolean(MotionConfig.KEY_PAUSED, false)
+        isPaused = paused
+
+        when {
+            running && paused -> {
+                statusBadge.text = "Dijeda"
+                statusBadge.setTextColor(COL_AMBER)
+                statusBadge.background = roundRect(0xFF332611.toInt(), 999f, COL_AMBER)
+                btnPrimary.text = "Matikan"
+                btnPrimary.background = roundRect(COL_RED, 12f)
+                btnPrimary.setTextColor(0xFF280909.toInt())
+                btnPause.visibility = View.VISIBLE
+                btnPause.text = "Lanjutkan"
+            }
+            running -> {
+                statusBadge.text = "Aktif"
+                statusBadge.setTextColor(COL_GREEN)
+                statusBadge.background = roundRect(0xFF0E2C24.toInt(), 999f, COL_GREEN)
+                btnPrimary.text = "Matikan"
+                btnPrimary.background = roundRect(COL_RED, 12f)
+                btnPrimary.setTextColor(0xFF280909.toInt())
+                btnPause.visibility = View.VISIBLE
+                btnPause.text = "Jeda"
+            }
+            else -> {
+                statusBadge.text = "Nonaktif"
+                statusBadge.setTextColor(COL_TEXT_MUTED)
+                statusBadge.background = roundRect(COL_CHIP_IDLE, 999f, COL_CARD_STROKE)
+                btnPrimary.text = "Aktifkan"
+                btnPrimary.background = roundRect(COL_ACCENT, 12f)
+                btnPrimary.setTextColor(0xFF061523.toInt())
+                btnPause.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun onPrimaryAction() {
+        if (isRunning) {
+            val stopIntent = Intent(this, MotionOverlayService::class.java).apply {
+                action = MotionOverlayService.ACTION_STOP_SERVICE
+            }
+            startService(stopIntent)
+            prefs.edit()
+                .putBoolean(MotionConfig.KEY_SERVICE_ENABLED, false)
+                .putBoolean(MotionConfig.KEY_PAUSED, false)
+                .apply()
+            isPaused = false
+            scheduleUiSync()
+            return
         }
 
-        canvas.restore()
+        if (!Settings.canDrawOverlays(this)) {
+            val uri = Uri.parse("package:$packageName")
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, uri))
+            Toast.makeText(this, "Aktifkan izin overlay dulu ya", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+        }
+
+        prefs.edit()
+            .putBoolean(MotionConfig.KEY_SERVICE_ENABLED, true)
+            .putBoolean(MotionConfig.KEY_PAUSED, false)
+            .apply()
+        val startIntent = Intent(this, MotionOverlayService::class.java).apply {
+            action = ACTION_START_SERVICE
+        }
+        startForegroundService(startIntent)
+        MotionTileService.requestSync(this)
+        scheduleUiSync()
+    }
+
+    private fun onPauseToggleAction() {
+        if (!isRunning) return
+        val pauseIntent = Intent(this, MotionOverlayService::class.java).apply {
+            action = MotionOverlayService.ACTION_TOGGLE_PAUSE
+        }
+        startService(pauseIntent)
+        scheduleUiSync()
+    }
+
+    private fun scheduleUiSync() {
+        uiHandler.postDelayed({ updateServiceUi() }, 220L)
+        uiHandler.postDelayed({ updateServiceUi() }, 650L)
+    }
+
+    private fun hasLocationPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        when (requestCode) {
+            REQ_LOCATION -> {
+                if (granted) {
+                    autoStartEnabled = true
+                    saveAndNotify(markCustom = false)
+                } else {
+                    autoStartEnabled = false
+                    suppressCallbacks = true
+                    autoStartSwitch.isChecked = false
+                    suppressCallbacks = false
+                    saveAndNotify(markCustom = false)
+                    Toast.makeText(this, "Izin lokasi perlu aktif buat Auto-Start GPS", Toast.LENGTH_SHORT).show()
+                }
+            }
+            REQ_NOTIF -> {
+                if (granted && isRunning) broadcastStyleUpdate()
+            }
+        }
+    }
+
+    // ---- UI builder helpers ----
+
+    private fun createCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = roundRect(COL_CARD, 16f, COL_CARD_STROKE)
+        setPadding(dp(14), dp(14), dp(14), dp(14))
+    }
+
+    private fun sectionTitle(title: String): TextView = TextView(this).apply {
+        text = title
+        setTextColor(COL_TEXT_PRIMARY)
+        textSize = 15f
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        setPadding(0, 0, 0, dp(8))
+    }
+
+    private fun subLabel(label: String): TextView = TextView(this).apply {
+        text = label
+        setTextColor(COL_TEXT_MUTED)
+        textSize = 12f
+        setPadding(0, dp(10), 0, dp(6))
+    }
+
+    private fun buildChipRow(
+        items: List<Pair<String, String>>,
+        store: MutableMap<String, TextView>,
+        onSelect: (String) -> Unit
+    ): HorizontalScrollView {
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        store.clear()
+        for ((id, label) in items) {
+            val tv = TextView(this).apply {
+                text = label
+                textSize = 12.5f
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(8) }
+                setOnClickListener {
+                    if (!suppressCallbacks) onSelect(id)
+                }
+            }
+            store[id] = tv
+            row.addView(tv)
+        }
+        scroll.addView(row)
+        return scroll
+    }
+
+    private fun addSlider(
+        parent: LinearLayout,
+        label: String,
+        minVal: Int,
+        maxVal: Int,
+        suffix: String,
+        onChange: (Int) -> Unit
+    ): SliderRow {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topRow.addView(TextView(this).apply {
+            text = label
+            setTextColor(COL_TEXT_PRIMARY)
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val valueTv = TextView(this).apply {
+            text = "$minVal$suffix"
+            setTextColor(COL_ACCENT)
+            textSize = 12.5f
+            typeface = Typeface.MONOSPACE
+        }
+        topRow.addView(valueTv)
+        container.addView(topRow)
+
+        val seek = SeekBar(this).apply {
+            max = maxVal - minVal
+            progressTintList = ColorStateList.valueOf(COL_ACCENT)
+            thumbTintList = ColorStateList.valueOf(COL_ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(COL_CARD_STROKE)
+            setPadding(dp(6), dp(8), dp(6), dp(2))
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val v = minVal + progress
+                    valueTv.text = "$v$suffix"
+                    if (!suppressCallbacks && fromUser) {
+                        onChange(v)
+                    }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        container.addView(seek)
+        parent.addView(container)
+        return SliderRow(container, seek, valueTv)
+    }
+
+    private fun setSlider(row: SliderRow, minVal: Int, maxVal: Int, value: Int, suffix: String) {
+        val clamped = value.coerceIn(minVal, maxVal)
+        row.seekBar.progress = clamped - minVal
+        row.valueText.text = "$clamped$suffix"
+    }
+
+    private fun createSwitchRow(
+        title: String,
+        subtitle: String,
+        onToggle: (Boolean) -> Unit
+    ): Pair<LinearLayout, Switch> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(12)
+            }
+        }
+        textCol.addView(TextView(this).apply {
+            text = title
+            setTextColor(COL_TEXT_PRIMARY)
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        textCol.addView(TextView(this).apply {
+            text = subtitle
+            setTextColor(COL_TEXT_MUTED)
+            textSize = 12f
+            setPadding(0, dp(2), 0, 0)
+        })
+        val sw = Switch(this).apply {
+            thumbTintList = ColorStateList.valueOf(COL_TEXT_PRIMARY)
+            trackTintList = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(COL_ACCENT, COL_CARD_STROKE)
+            )
+            setOnCheckedChangeListener { _, checked ->
+                if (!suppressCallbacks) onToggle(checked)
+            }
+        }
+        row.addView(textCol)
+        row.addView(sw)
+        return row to sw
+    }
+
+    private fun createButton(
+        text: String,
+        bgColor: Int,
+        textColor: Int,
+        onClick: () -> Unit
+    ): Button = Button(this).apply {
+        this.text = text
+        isAllCaps = false
+        textSize = 14f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(textColor)
+        background = roundRect(bgColor, 12f)
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+        setOnClickListener { onClick() }
+    }
+
+    private fun roundRect(fillColor: Int, radiusDp: Float, strokeColor: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpf(radiusDp)
+            setColor(fillColor)
+            if (strokeColor != null) setStroke(dp(1), strokeColor)
+        }
+
+    private fun bottomGap(gapDp: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(gapDp) }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
+    private fun dpf(value: Float): Float = value * resources.displayMetrics.density
+
+    /**
+     * Live preview ringan berbasis pure Canvas (zero-alloc di onDraw).
+     */
+    private class LivePreviewView(context: Context) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val tailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1f * density).coerceAtLeast(1f)
+            color = 0xFF263449.toInt()
+        }
+        private val sterilePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1f * density).coerceAtLeast(1f)
+            color = 0x3338BDF8
+        }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x6694A3B8
+            textSize = 11f * density
+            textAlign = Paint.Align.CENTER
+        }
+        private val bgRect = RectF()
+        private val sterileRect = RectF()
+        private val shapePath = Path()
+        private val shapeRect = RectF()
+
+        private var dotColor = Color.WHITE
+        private var opacityPercent = MotionConfig.DEFAULT_OPACITY
+        private var sizePercent = MotionConfig.DEFAULT_DOT_SIZE
+        private var patternMode = MotionConfig.PATTERN_RAINDROP
+        private var areaMode = MotionConfig.AREA_FULL
+        private var densityMode = MotionConfig.DENSITY_NORMAL
+        private var spreadPercent = MotionConfig.DEFAULT_SPREAD
+        private var shapeMode = MotionConfig.SHAPE_CIRCLE
+        private var extrudeEnabled = false
+        private var extrudeStyle = MotionConfig.EXTRUDE_STYLE_SOLID
+        private var extrudeLength = MotionConfig.DEFAULT_EXTRUDE_LENGTH
+        private var extrudeThickness = MotionConfig.DEFAULT_EXTRUDE_THICKNESS
+        private var extrudeIntensity = MotionConfig.DEFAULT_EXTRUDE_INTENSITY
+
+        private var animRunning = false
+        private var startMs = 0L
+        private val tick = object : Runnable {
+            override fun run() {
+                if (!animRunning) return
+                invalidate()
+                postOnAnimation(this)
+            }
+        }
+
+        fun updateConfig(
+            color: Int,
+            opacityPercent: Int,
+            sizePercent: Int,
+            patternMode: String,
+            areaMode: String,
+            densityMode: String,
+            spreadPercent: Int,
+            shapeMode: String,
+            extrudeEnabled: Boolean,
+            extrudeStyle: String,
+            extrudeLength: Int,
+            extrudeThickness: Int,
+            extrudeIntensity: Int
+        ) {
+            this.dotColor = color
+            this.opacityPercent = opacityPercent
+            this.sizePercent = sizePercent
+            this.patternMode = patternMode
+            this.areaMode = areaMode
+            this.densityMode = densityMode
+            this.spreadPercent = spreadPercent
+            this.shapeMode = shapeMode
+            this.extrudeEnabled = extrudeEnabled
+            this.extrudeStyle = extrudeStyle
+            this.extrudeLength = extrudeLength
+            this.extrudeThickness = extrudeThickness
+            this.extrudeIntensity = extrudeIntensity
+            invalidate()
+        }
+
+        fun startAnimation() {
+            if (animRunning) return
+            animRunning = true
+            startMs = SystemClock.uptimeMillis()
+            removeCallbacks(tick)
+            postOnAnimation(tick)
+        }
+
+        fun stopAnimation() {
+            animRunning = false
+            removeCallbacks(tick)
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            startAnimation()
+        }
+
+        override fun onDetachedFromWindow() {
+            super.onDetachedFromWindow()
+            stopAnimation()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 4f || h <= 4f) return
+
+            bgRect.set(1f, 1f, w - 1f, h - 1f)
+            fillPaint.color = 0xFF070C13.toInt()
+            canvas.drawRoundRect(bgRect, 14f * density, 14f * density, fillPaint)
+            canvas.drawRoundRect(bgRect, 14f * density, 14f * density, framePaint)
+
+            val spreadFrac = spreadPercent.coerceIn(MotionConfig.MIN_SPREAD, MotionConfig.MAX_SPREAD) / 100f
+            val sideInset = (0.09f + 0.14f * spreadFrac) * w
+            val topBotInset = if (areaMode == MotionConfig.AREA_FULL) {
+                (0.14f + 0.12f * spreadFrac) * h
+            } else {
+                0f
+            }
+            sterileRect.set(sideInset, topBotInset + 4f * density, w - sideInset, h - topBotInset - 4f * density)
+            canvas.drawRoundRect(sterileRect, 10f * density, 10f * density, sterilePaint)
+            canvas.drawText(
+                if (patternMode == MotionConfig.PATTERN_RAINDROP) "Preview Rintik" else "Preview Dynamic",
+                w * 0.5f,
+                h * 0.5f + 4f * density,
+                textPaint
+            )
+
+            val tSec = (SystemClock.uptimeMillis() - startMs) / 1000f
+            val eff = MotionConfig.effectiveScale(sizePercent / 100f).coerceAtMost(2.2f)
+            val rBase = 3.2f * density * eff
+            val baseAlpha = (opacityPercent / 100f * 255f).roundToInt().coerceIn(40, 255)
+            val red = Color.red(dotColor)
+            val grn = Color.green(dotColor)
+            val blu = Color.blue(dotColor)
+
+            val sideRows = when (densityMode) {
+                MotionConfig.DENSITY_LOW -> 2
+                MotionConfig.DENSITY_HIGH -> 4
+                else -> 3
+            }
+
+            val lenNorm = (extrudeLength - MotionConfig.MIN_EXTRUDE_LENGTH).toFloat() /
+                (MotionConfig.MAX_EXTRUDE_LENGTH - MotionConfig.MIN_EXTRUDE_LENGTH).toFloat()
+            val thickNorm = (extrudeThickness - MotionConfig.MIN_EXTRUDE_THICKNESS).toFloat() /
+                (MotionConfig.MAX_EXTRUDE_THICKNESS - MotionConfig.MIN_EXTRUDE_THICKNESS).toFloat()
+            val tailLen = (10f + 26f * lenNorm) * density
+            val tailAlphaBase = (baseAlpha * (0.28f + 0.52f * extrudeIntensity / 100f)).roundToInt().coerceIn(0, 255)
+
+            // Kiri & kanan
+            for (i in 0 until sideRows) {
+                val frac = (i + 0.5f) / sideRows.toFloat()
+                val baseY = (0.14f + 0.72f * frac) * h
+                val sway = sin(tSec * 2.2f + i * 1.1f)
+                val dy = sway * 10f * density
+                val velY = cos(tSec * 2.2f + i * 1.1f)
+
+                val pulse = if (patternMode == MotionConfig.PATTERN_RAINDROP) {
+                    (0.55f + 0.45f * sin(tSec * 1.4f + i * 1.7f)).coerceIn(0.15f, 1f)
+                } else {
+                    1f
+                }
+                val dotAlpha = (baseAlpha * pulse).roundToInt().coerceIn(10, 255)
+
+                val lx = (sideInset * 0.5f).coerceAtLeast(rBase + 4f * density)
+                val rx = (w - sideInset * 0.5f).coerceAtMost(w - rBase - 4f * density)
+                drawPreviewDot(canvas, lx, baseY + dy, rBase, red, grn, blu, dotAlpha, tSec * 35f, velY, tailLen, thickNorm, tailAlphaBase, pulse)
+                drawPreviewDot(canvas, rx, baseY - dy, rBase, red, grn, blu, dotAlpha, -tSec * 35f, -velY, tailLen, thickNorm, tailAlphaBase, pulse)
+            }
+
+            // Atas & bawah bila Full Sisi
+            if (areaMode == MotionConfig.AREA_FULL) {
+                val cols = if (densityMode == MotionConfig.DENSITY_LOW) 2 else if (densityMode == MotionConfig.DENSITY_HIGH) 5 else 3
+                for (i in 0 until cols) {
+                    val frac = (i + 0.5f) / cols.toFloat()
+                    val bx = sideInset + (w - sideInset * 2f) * frac + sin(tSec * 1.9f + i) * 7f * density
+                    val pulse = if (patternMode == MotionConfig.PATTERN_RAINDROP) {
+                        (0.5f + 0.5f * sin(tSec * 1.3f + i * 2.1f)).coerceIn(0.15f, 1f)
+                    } else {
+                        1f
+                    }
+                    val dotAlpha = (baseAlpha * pulse).roundToInt().coerceIn(10, 255)
+                    val topY = (topBotInset * 0.5f).coerceAtLeast(rBase + 4f * density)
+                    val botY = (h - topBotInset * 0.5f).coerceAtMost(h - rBase - 4f * density)
+                    drawPreviewDot(canvas, bx, topY, rBase * 0.88f, red, grn, blu, dotAlpha, tSec * 25f, 0f, tailLen * 0.5f, thickNorm, tailAlphaBase, pulse)
+                    drawPreviewDot(canvas, bx, botY, rBase * 0.88f, red, grn, blu, dotAlpha, -tSec * 25f, 0f, tailLen * 0.5f, thickNorm, tailAlphaBase, pulse)
+                }
+            }
+        }
+
+        private fun drawPreviewDot(
+            canvas: Canvas,
+            x: Float,
+            y: Float,
+            radius: Float,
+            r: Int,
+            g: Int,
+            b: Int,
+            alpha: Int,
+            rotDeg: Float,
+            dirY: Float,
+            tailLen: Float,
+            thickNorm: Float,
+            tailAlphaBase: Int,
+            pulse: Float
+        ) {
+            if (extrudeEnabled && tailAlphaBase > 6 && dirY != 0f) {
+                val tAlpha = (tailAlphaBase * pulse).roundToInt().coerceIn(0, 255)
+                val endY = y - dirY * tailLen
+                if (extrudeStyle == MotionConfig.EXTRUDE_STYLE_DASHED) {
+                    fillPaint.color = Color.argb((tAlpha * 0.7f).roundToInt(), r, g, b)
+                    for (s in 1..4) {
+                        val f = s / 4f
+                        val sy = y + (endY - y) * f
+                        val sr = (radius * (0.28f + 0.42f * thickNorm) * (1f - 0.55f * f)).coerceAtLeast(1f)
+                        fillPaint.color = Color.argb((tAlpha * (1f - f * 0.75f)).roundToInt(), r, g, b)
+                        canvas.drawCircle(x, sy, sr, fillPaint)
+                    }
+                } else {
+                    tailPaint.strokeWidth = (radius * (0.35f + 0.8f * thickNorm)).coerceAtLeast(1f)
+                    tailPaint.color = Color.argb((tAlpha * 0.55f).roundToInt(), r, g, b)
+                    canvas.drawLine(x, y, x, endY, tailPaint)
+                }
+            }
+
+            fillPaint.color = Color.argb(alpha, r, g, b)
+            if (shapeMode == MotionConfig.SHAPE_CIRCLE) {
+                canvas.drawCircle(x, y, radius, fillPaint)
+            } else {
+                canvas.save()
+                canvas.translate(x, y)
+                canvas.rotate(rotDeg)
+                ShapeRenderer.buildShapePath(shapeMode, radius, shapePath, shapeRect)
+                canvas.drawPath(shapePath, fillPaint)
+                canvas.restore()
+            }
+        }
     }
 }
