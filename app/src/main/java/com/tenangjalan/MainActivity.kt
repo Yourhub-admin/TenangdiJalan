@@ -9,10 +9,13 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -21,11 +24,18 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.InputFilter
+import android.text.InputType
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -60,6 +70,7 @@ class MainActivity : Activity() {
         private const val ACTION_START_SERVICE = "com.tenangjalan.ACTION_START_SERVICE"
         private const val REQ_NOTIF = 1002
         private const val REQ_LOCATION = 1003
+        private const val DRAG_SAVE_THROTTLE_MS = 45L
 
         // Palette UI dark minimalist agar warna dot (termasuk putih) langsung kontras
         private const val COL_BG = 0xFF0B111A.toInt()
@@ -84,6 +95,8 @@ class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private val uiHandler = Handler(Looper.getMainLooper())
     private var suppressCallbacks = false
+    private var lastDragSaveMs = 0L
+    private var hexRgbExpanded = false
 
     // State aktif (sinkron dengan MotionConfig)
     private var dotColor = Color.WHITE
@@ -125,12 +138,22 @@ class MainActivity : Activity() {
     private val extrudeModeChips = LinkedHashMap<String, TextView>()
     private val extrudeStyleChips = LinkedHashMap<String, TextView>()
 
-    // Color controls
+    // Color controls (Kotak Spektrum 2D + Kecerahan + expandable Hex/RGB)
     private lateinit var colorSwatchBox: View
     private lateinit var colorHexText: TextView
-    private lateinit var hueSlider: SliderRow
-    private lateinit var satSlider: SliderRow
-    private lateinit var valSlider: SliderRow
+    private lateinit var spectrumView: ColorSpectrumView
+    private lateinit var brightnessSeek: SeekBar
+    private lateinit var brightnessValText: TextView
+    private lateinit var brightnessTrackView: View
+    private lateinit var brightnessGradient: GradientDrawable
+    private val brightnessColors = intArrayOf(Color.BLACK, Color.WHITE)
+    private lateinit var btnToggleHexRgb: TextView
+    private lateinit var rgbSummaryText: TextView
+    private lateinit var hexRgbPanel: LinearLayout
+    private lateinit var hexInput: EditText
+    private lateinit var rInput: EditText
+    private lateinit var gInput: EditText
+    private lateinit var bInput: EditText
 
     // Core sliders
     private lateinit var opacitySlider: SliderRow
@@ -496,87 +519,8 @@ class MainActivity : Activity() {
         }
         root.addView(layoutCard, bottomGap(12))
 
-        // 6. Warna Titik (Swatch + HSV)
-        val colorCard = createCard()
-        val colorHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
-        }
-        colorHeader.addView(sectionTitle("Warna Titik").apply {
-            setPadding(0, 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        colorHexText = TextView(this).apply {
-            text = "#FFFFFF"
-            setTextColor(COL_TEXT_MUTED)
-            textSize = 12f
-            typeface = Typeface.MONOSPACE
-            setPadding(0, 0, dp(8), 0)
-        }
-        colorSwatchBox = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
-        }
-        colorHeader.addView(colorHexText)
-        colorHeader.addView(colorSwatchBox)
-        colorCard.addView(colorHeader)
-
-        val quickRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(6))
-        }
-        val swatches = listOf(
-            Color.WHITE,
-            0xFFFFD43B.toInt(),
-            0xFF4DD0E1.toInt(),
-            0xFF69F0AE.toInt(),
-            0xFFFF9E44.toInt(),
-            0xFF1A1A1A.toInt()
-        )
-        for (c in swatches) {
-            val dot = View(this).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(c)
-                    setStroke(dp(1), COL_CARD_STROKE)
-                }
-                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply {
-                    rightMargin = dp(10)
-                }
-                setOnClickListener {
-                    val hsv = FloatArray(3)
-                    Color.colorToHSV(c, hsv)
-                    dotHue = hsv[0]
-                    dotSat = hsv[1]
-                    dotVal = hsv[2]
-                    dotColor = c
-                    syncColorControls()
-                    saveAndNotify(markCustom = false)
-                }
-            }
-            quickRow.addView(dot)
-        }
-        colorCard.addView(quickRow)
-
-        hueSlider = addSlider(colorCard, "Hue", 0, 360, "°") { v ->
-            dotHue = v.toFloat()
-            dotColor = Color.HSVToColor(floatArrayOf(dotHue, dotSat, dotVal))
-            updateColorBadge()
-            saveAndNotify(markCustom = false)
-        }
-        satSlider = addSlider(colorCard, "Saturasi", 0, 100, "%") { v ->
-            dotSat = v / 100f
-            dotColor = Color.HSVToColor(floatArrayOf(dotHue, dotSat, dotVal))
-            updateColorBadge()
-            saveAndNotify(markCustom = false)
-        }
-        valSlider = addSlider(colorCard, "Kecerahan", 0, 100, "%") { v ->
-            dotVal = v / 100f
-            dotColor = Color.HSVToColor(floatArrayOf(dotHue, dotSat, dotVal))
-            updateColorBadge()
-            saveAndNotify(markCustom = false)
-        }
-        root.addView(colorCard, bottomGap(12))
+        // 6. Warna Titik (Swatch + Kotak Spektrum 2D + Kecerahan + expandable Hex/RGB)
+        root.addView(buildColorCard(), bottomGap(12))
 
         // 7. Jejak Gerak / Running Extrude
         val extrudeCard = createCard()
@@ -688,6 +632,400 @@ class MainActivity : Activity() {
         return scroll
     }
 
+    private fun buildColorCard(): LinearLayout {
+        val colorCard = createCard()
+
+        // Header warna + badge hex + preview bulat
+        val colorHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        colorHeader.addView(sectionTitle("Warna Titik").apply {
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        colorHexText = TextView(this).apply {
+            text = "#FFFFFF"
+            setTextColor(COL_TEXT_MUTED)
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 0, dp(8), 0)
+        }
+        colorSwatchBox = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+        }
+        colorHeader.addView(colorHexText)
+        colorHeader.addView(colorSwatchBox)
+        colorCard.addView(colorHeader)
+
+        // Swatch cepat
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        val swatches = listOf(
+            Color.WHITE,
+            0xFFFFD43B.toInt(),
+            0xFF4DD0E1.toInt(),
+            0xFF69F0AE.toInt(),
+            0xFFFF9E44.toInt(),
+            0xFF1A1A1A.toInt()
+        )
+        for (c in swatches) {
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(c)
+                    setStroke(dp(1), COL_CARD_STROKE)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply {
+                    rightMargin = dp(10)
+                }
+                setOnClickListener {
+                    val hsv = FloatArray(3)
+                    Color.colorToHSV(c, hsv)
+                    dotHue = hsv[0]
+                    dotSat = hsv[1]
+                    dotVal = hsv[2]
+                    dotColor = c
+                    syncColorControls(forceTextSync = true)
+                    saveAndNotify(markCustom = false)
+                }
+            }
+            quickRow.addView(dot)
+        }
+        colorCard.addView(quickRow)
+
+        // Kotak Spektrum 2D: X = Hue (0°–360°), Y = Saturasi (100% atas -> 0% bawah)
+        spectrumView = ColorSpectrumView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(168)
+            )
+            onPick = { h, s, isFinal ->
+                dotHue = h
+                dotSat = s
+                dotColor = Color.HSVToColor(floatArrayOf(dotHue, dotSat, dotVal))
+                updateColorBadge()
+                updateBrightnessTrack()
+                syncHexRgbInputs(force = true)
+                pushToPreview()
+                val now = SystemClock.uptimeMillis()
+                if (isFinal || now - lastDragSaveMs >= DRAG_SAVE_THROTTLE_MS) {
+                    lastDragSaveMs = now
+                    saveAndNotify(markCustom = false)
+                }
+            }
+        }
+        colorCard.addView(spectrumView)
+
+        colorCard.addView(TextView(this).apply {
+            text = "Geser di kotak untuk pilih warna · turun ke bawah untuk putih/netral"
+            setTextColor(COL_TEXT_MUTED)
+            textSize = 11f
+            setPadding(0, dp(4), 0, dp(10))
+        })
+
+        // Slider Kecerahan dengan gradasi live #000000 -> warna terpilih
+        val valHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        valHeader.addView(TextView(this).apply {
+            text = "Kecerahan"
+            setTextColor(COL_TEXT_PRIMARY)
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        brightnessValText = TextView(this).apply {
+            text = "100%"
+            setTextColor(COL_ACCENT)
+            textSize = 12.5f
+            typeface = Typeface.MONOSPACE
+        }
+        valHeader.addView(brightnessValText)
+        colorCard.addView(valHeader)
+
+        val trackFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(36)
+            ).apply { topMargin = dp(2) }
+        }
+        brightnessGradient = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, brightnessColors).apply {
+            cornerRadius = dpf(999f)
+            setStroke(dp(1), COL_CARD_STROKE)
+        }
+        brightnessTrackView = View(this).apply {
+            background = brightnessGradient
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(14),
+                Gravity.CENTER_VERTICAL
+            ).apply {
+                leftMargin = dp(10)
+                rightMargin = dp(10)
+            }
+        }
+        val thumbDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setSize(dp(20), dp(20))
+            setColor(Color.WHITE)
+            setStroke(dp(2), COL_BG)
+        }
+        brightnessSeek = SeekBar(this).apply {
+            max = 100
+            progress = 100
+            progressDrawable = ColorDrawable(Color.TRANSPARENT)
+            thumb = thumbDrawable
+            thumbOffset = 0
+            splitTrack = false
+            setPadding(dp(10), 0, dp(10), 0)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    brightnessValText.text = "$progress%"
+                    if (!suppressCallbacks && fromUser) {
+                        dotVal = progress / 100f
+                        dotColor = Color.HSVToColor(floatArrayOf(dotHue, dotSat, dotVal))
+                        spectrumView.setValue(dotVal)
+                        updateColorBadge()
+                        syncHexRgbInputs(force = true)
+                        pushToPreview()
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastDragSaveMs >= DRAG_SAVE_THROTTLE_MS) {
+                            lastDragSaveMs = now
+                            saveAndNotify(markCustom = false)
+                        }
+                    }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    if (!suppressCallbacks) saveAndNotify(markCustom = false)
+                }
+            })
+        }
+        trackFrame.addView(brightnessTrackView)
+        trackFrame.addView(brightnessSeek)
+        colorCard.addView(trackFrame)
+
+        // Tombol expandable Hex / RGB
+        val toggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        btnToggleHexRgb = TextView(this).apply {
+            text = "Hex / RGB ▾"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(COL_ACCENT)
+            background = roundRect(COL_CHIP_IDLE, 999f, COL_CARD_STROKE)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener {
+                hexRgbExpanded = !hexRgbExpanded
+                hexRgbPanel.visibility = if (hexRgbExpanded) View.VISIBLE else View.GONE
+                btnToggleHexRgb.text = if (hexRgbExpanded) "Hex / RGB ▴" else "Hex / RGB ▾"
+                if (hexRgbExpanded) syncHexRgbInputs(force = true)
+            }
+        }
+        rgbSummaryText = TextView(this).apply {
+            text = "RGB 255, 255, 255"
+            setTextColor(COL_TEXT_MUTED)
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        toggleRow.addView(btnToggleHexRgb)
+        toggleRow.addView(rgbSummaryText)
+        colorCard.addView(toggleRow)
+
+        // Panel expandable Hex / RGB
+        hexRgbPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = roundRect(0xFF0E1624.toInt(), 12f, COL_CARD_STROKE)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+
+        // Baris input Hex
+        val hexRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        hexRow.addView(TextView(this).apply {
+            text = "HEX  #"
+            setTextColor(COL_TEXT_MUTED)
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 0, dp(6), 0)
+        })
+        val hexFilter = InputFilter { source, start, end, _, _, _ ->
+            for (i in start until end) {
+                val ch = source[i]
+                val ok = (ch in '0'..'9') || (ch in 'a'..'f') || (ch in 'A'..'F')
+                if (!ok) return@InputFilter ""
+            }
+            null
+        }
+        hexInput = createCodeEditText(
+            hint = "FFFFFF",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+            filters = arrayOf(hexFilter, InputFilter.LengthFilter(6))
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(8)
+            }
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    applyHexInput()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        val btnApplyHex = createSmallActionButton("Pakai") { applyHexInput() }
+        hexRow.addView(hexInput)
+        hexRow.addView(btnApplyHex)
+        hexRgbPanel.addView(hexRow)
+
+        // Baris input RGB
+        val rgbRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        rInput = createRgbInput()
+        gInput = createRgbInput()
+        bInput = createRgbInput()
+        rgbRow.addView(wrapChannel("R", rInput))
+        rgbRow.addView(wrapChannel("G", gInput))
+        rgbRow.addView(wrapChannel("B", bInput))
+        rgbRow.addView(createSmallActionButton("Set") { applyRgbInput() })
+        hexRgbPanel.addView(rgbRow)
+
+        colorCard.addView(hexRgbPanel)
+        return colorCard
+    }
+
+    private fun createCodeEditText(
+        hint: String,
+        inputType: Int,
+        filters: Array<InputFilter>
+    ): EditText = EditText(this).apply {
+        this.hint = hint
+        setHintTextColor(0xFF55657D.toInt())
+        setTextColor(COL_TEXT_PRIMARY)
+        textSize = 13f
+        typeface = Typeface.MONOSPACE
+        setSingleLine(true)
+        this.inputType = inputType
+        this.filters = filters
+        imeOptions = EditorInfo.IME_ACTION_DONE
+        background = roundRect(COL_CHIP_IDLE, 8f, COL_CARD_STROKE)
+        setPadding(dp(10), dp(7), dp(10), dp(7))
+    }
+
+    private fun createRgbInput(): EditText = createCodeEditText(
+        hint = "255",
+        inputType = InputType.TYPE_CLASS_NUMBER,
+        filters = arrayOf(InputFilter.LengthFilter(3))
+    ).apply {
+        gravity = Gravity.CENTER
+        setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                applyRgbInput()
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun wrapChannel(label: String, input: EditText): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = dp(6)
+        }
+        addView(TextView(this@MainActivity).apply {
+            text = label
+            setTextColor(COL_TEXT_MUTED)
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, dp(4), 0)
+        })
+        input.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        addView(input)
+    }
+
+    private fun createSmallActionButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 12f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(0xFF061523.toInt())
+        background = roundRect(COL_ACCENT, 8f)
+        setPadding(dp(12), dp(7), dp(12), dp(7))
+        setOnClickListener { onClick() }
+    }
+
+    private fun applyHexInput() {
+        val raw = hexInput.text?.toString()?.trim()?.removePrefix("#")?.uppercase() ?: ""
+        val expanded = when {
+            raw.length == 3 && raw.all { it in '0'..'9' || it in 'A'..'F' } ->
+                "${raw[0]}${raw[0]}${raw[1]}${raw[1]}${raw[2]}${raw[2]}"
+            raw.length == 6 && raw.all { it in '0'..'9' || it in 'A'..'F' } -> raw
+            else -> {
+                Toast.makeText(this, "Format HEX harus 3 atau 6 karakter (mis. 38BDF8)", Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
+        val parsed = Color.parseColor("#$expanded")
+        applyExactColor(parsed)
+        hideKeyboardAndClearFocus()
+    }
+
+    private fun applyRgbInput() {
+        val r = rInput.text?.toString()?.trim()?.toIntOrNull()
+        val g = gInput.text?.toString()?.trim()?.toIntOrNull()
+        val b = bInput.text?.toString()?.trim()?.toIntOrNull()
+        if (r == null || g == null || b == null) {
+            Toast.makeText(this, "Isi angka R, G, B antara 0 sampai 255", Toast.LENGTH_SHORT).show()
+            return
+        }
+        applyExactColor(Color.rgb(r.coerceIn(0, 255), g.coerceIn(0, 255), b.coerceIn(0, 255)))
+        hideKeyboardAndClearFocus()
+    }
+
+    private fun applyExactColor(color: Int) {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(color, hsv)
+        dotHue = hsv[0]
+        dotSat = hsv[1]
+        dotVal = hsv[2]
+        dotColor = color
+        syncColorControls(forceTextSync = true)
+        saveAndNotify(markCustom = false)
+    }
+
+    private fun hideKeyboardAndClearFocus() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        currentFocus?.let { focused ->
+            imm?.hideSoftInputFromWindow(focused.windowToken, 0)
+            focused.clearFocus()
+        }
+    }
+
     private fun extractSafeInsets(insets: WindowInsets): IntArray {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bars = insets.getInsets(
@@ -713,7 +1051,7 @@ class MainActivity : Activity() {
         setSlider(sensitivitySlider, MotionConfig.MIN_SENSITIVITY, MotionConfig.MAX_SENSITIVITY, sensitivity, "%")
         setSlider(spreadSlider, MotionConfig.MIN_SPREAD, MotionConfig.MAX_SPREAD, spreadPercent, "%")
 
-        syncColorControls()
+        syncColorControls(forceTextSync = true)
 
         extrudeSwitch.isChecked = extrudeEnabled
         extrudeDetailsBox.visibility = if (extrudeEnabled) View.VISIBLE else View.GONE
@@ -731,23 +1069,44 @@ class MainActivity : Activity() {
         suppressCallbacks = false
     }
 
-    private fun syncColorControls() {
+    private fun syncColorControls(forceTextSync: Boolean) {
         val wasSuppressed = suppressCallbacks
         suppressCallbacks = true
-        setSlider(hueSlider, 0, 360, dotHue.roundToInt(), "°")
-        setSlider(satSlider, 0, 100, (dotSat * 100f).roundToInt(), "%")
-        setSlider(valSlider, 0, 100, (dotVal * 100f).roundToInt(), "%")
+        spectrumView.setHsv(dotHue, dotSat, dotVal)
+        val valPct = (dotVal * 100f).roundToInt().coerceIn(0, 100)
+        brightnessSeek.progress = valPct
+        brightnessValText.text = "$valPct%"
+        updateBrightnessTrack()
         updateColorBadge()
+        syncHexRgbInputs(force = forceTextSync)
         suppressCallbacks = wasSuppressed
+    }
+
+    private fun updateBrightnessTrack() {
+        val vivid = Color.HSVToColor(floatArrayOf(dotHue, dotSat, 1f))
+        brightnessColors[0] = Color.BLACK
+        brightnessColors[1] = vivid
+        brightnessGradient.colors = brightnessColors
+        brightnessTrackView.invalidate()
     }
 
     private fun updateColorBadge() {
         colorHexText.text = MotionConfig.colorToHex(dotColor)
+        rgbSummaryText.text = "RGB ${Color.red(dotColor)}, ${Color.green(dotColor)}, ${Color.blue(dotColor)}"
         colorSwatchBox.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(dotColor)
             setStroke(dp(1), COL_CARD_STROKE)
         }
+    }
+
+    private fun syncHexRgbInputs(force: Boolean) {
+        if (!::hexInput.isInitialized) return
+        val hexRaw = String.format("%06X", 0xFFFFFF and dotColor)
+        if (force || !hexInput.hasFocus()) hexInput.setText(hexRaw)
+        if (force || !rInput.hasFocus()) rInput.setText(Color.red(dotColor).toString())
+        if (force || !gInput.hasFocus()) gInput.setText(Color.green(dotColor).toString())
+        if (force || !bInput.hasFocus()) bInput.setText(Color.blue(dotColor).toString())
     }
 
     private fun refreshChipStyles() {
@@ -1114,6 +1473,142 @@ class MainActivity : Activity() {
     private fun dpf(value: Float): Float = value * resources.displayMetrics.density
 
     /**
+     * Kotak spektrum 2D (X = Hue 0..360, Y = Saturasi 1.0 atas -> 0.0 bawah).
+     * Kecerahan (Value) dikendalikan slider terpisah di bawahnya + overlay redup ringan.
+     */
+    private class ColorSpectrumView(context: Context) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val padPx = 10f * density
+        private val cornerR = 12f * density
+        private val innerRect = RectF()
+
+        private val hueColors = intArrayOf(
+            0xFFFF0000.toInt(),
+            0xFFFFFF00.toInt(),
+            0xFF00FF00.toInt(),
+            0xFF00FFFF.toInt(),
+            0xFF0000FF.toInt(),
+            0xFFFF00FF.toInt(),
+            0xFFFF0000.toInt()
+        )
+        private val huePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val satPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val dimPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = (1f * density).coerceAtLeast(1f)
+            color = 0xFF2B3B54.toInt()
+        }
+        private val thumbShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3.5f * density
+            color = 0xB3000000.toInt()
+        }
+        private val thumbFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val thumbRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.4f * density
+            color = Color.WHITE
+        }
+
+        private var hue = 0f
+        private var sat = 0f
+        private var value = 1f
+        var onPick: ((hue: Float, sat: Float, isFinal: Boolean) -> Unit)? = null
+
+        fun setHsv(h: Float, s: Float, v: Float) {
+            hue = h.coerceIn(0f, 360f)
+            sat = s.coerceIn(0f, 1f)
+            value = v.coerceIn(0f, 1f)
+            invalidate()
+        }
+
+        fun setValue(v: Float) {
+            value = v.coerceIn(0f, 1f)
+            invalidate()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            innerRect.set(padPx, padPx, w - padPx, h - padPx)
+            if (innerRect.width() > 0f && innerRect.height() > 0f) {
+                huePaint.shader = LinearGradient(
+                    innerRect.left, 0f, innerRect.right, 0f,
+                    hueColors, null, Shader.TileMode.CLAMP
+                )
+                satPaint.shader = LinearGradient(
+                    0f, innerRect.top, 0f, innerRect.bottom,
+                    0x00FFFFFF, 0xFFFFFFFF.toInt(), Shader.TileMode.CLAMP
+                )
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (innerRect.width() <= 0f || innerRect.height() <= 0f) return
+
+            canvas.drawRoundRect(innerRect, cornerR, cornerR, huePaint)
+            canvas.drawRoundRect(innerRect, cornerR, cornerR, satPaint)
+
+            val dimAlpha = ((1f - value) * 185f).roundToInt().coerceIn(0, 185)
+            if (dimAlpha > 0) {
+                dimPaint.color = Color.argb(dimAlpha, 0, 0, 0)
+                canvas.drawRoundRect(innerRect, cornerR, cornerR, dimPaint)
+            }
+
+            canvas.drawRoundRect(innerRect, cornerR, cornerR, borderPaint)
+
+            val tx = innerRect.left + (hue / 360f) * innerRect.width()
+            val ty = innerRect.top + (1f - sat) * innerRect.height()
+            val thumbR = 9.5f * density
+
+            thumbFillPaint.color = Color.HSVToColor(floatArrayOf(hue, sat, value))
+            canvas.drawCircle(tx, ty, thumbR, thumbShadowPaint)
+            canvas.drawCircle(tx, ty, thumbR, thumbFillPaint)
+            canvas.drawCircle(tx, ty, thumbR, thumbRingPaint)
+        }
+
+        override fun performClick(): Boolean {
+            super.performClick()
+            return true
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (innerRect.width() <= 0f || innerRect.height() <= 0f) return false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    handlePointer(event.x, event.y, isFinal = false)
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    handlePointer(event.x, event.y, isFinal = true)
+                    performClick()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    handlePointer(event.x, event.y, isFinal = true)
+                    return true
+                }
+            }
+            return super.onTouchEvent(event)
+        }
+
+        private fun handlePointer(x: Float, y: Float, isFinal: Boolean) {
+            val u = ((x - innerRect.left) / innerRect.width()).coerceIn(0f, 1f)
+            val v = ((y - innerRect.top) / innerRect.height()).coerceIn(0f, 1f)
+            hue = u * 360f
+            sat = 1f - v
+            invalidate()
+            onPick?.invoke(hue, sat, isFinal)
+        }
+    }
+
+    /**
      * Live preview ringan berbasis pure Canvas (zero-alloc di onDraw).
      */
     private class LivePreviewView(context: Context) : View(context) {
@@ -1330,7 +1825,6 @@ class MainActivity : Activity() {
                 val tAlpha = (tailAlphaBase * pulse).roundToInt().coerceIn(0, 255)
                 val endY = y - dirY * tailLen
                 if (extrudeStyle == MotionConfig.EXTRUDE_STYLE_DASHED) {
-                    fillPaint.color = Color.argb((tAlpha * 0.7f).roundToInt(), r, g, b)
                     for (s in 1..4) {
                         val f = s / 4f
                         val sy = y + (endY - y) * f
