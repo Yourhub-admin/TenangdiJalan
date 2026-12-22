@@ -2088,7 +2088,7 @@ class MainActivity : Activity() {
                 endCol = MotionConfig.PREVIEW_LIGHT_END
                 framePaint.color = 0xFFCBD5E1.toInt()
                 sterilePaint.color = 0x440284C7
-                textPaint.color = 0x88334155
+                textPaint.color = 0x88334155.toInt()
             }
             bgPaint.shader = LinearGradient(0f, 0f, w, h, startCol, endCol, Shader.TileMode.CLAMP)
             bgShaderDirty = false
