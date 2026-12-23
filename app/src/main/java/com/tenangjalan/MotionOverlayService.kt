@@ -49,10 +49,19 @@ import kotlin.math.sin
 class MotionOverlayService : Service(), SensorEventListener, LocationListener, Choreographer.FrameCallback {
 
     companion object {
-        private const val CHANNEL_ID = "tenangjalan_overlay_channel"
-        private const val NOTIFICATION_ID = 1001
-        private const val PREFS_NAME = MotionConfig.PREFS_NAME
-    }
+    private const val CHANNEL_ID = "tenangjalan_overlay_channel"
+    private const val NOTIFICATION_ID = 1001
+
+    const val PREFS_NAME = MotionConfig.PREFS_NAME
+    const val KEY_SERVICE_ENABLED = MotionConfig.KEY_SERVICE_ENABLED
+    const val KEY_PAUSED = MotionConfig.KEY_PAUSED
+    const val ACTION_TOGGLE_PAUSE = MotionConfig.ACTION_TOGGLE_PAUSE
+    const val ACTION_STOP_SERVICE = MotionConfig.ACTION_STOP_SERVICE
+
+    @Volatile var isRunning = false
+    @Volatile var isPaused = false
+}
+
 
     private lateinit var windowManager: WindowManager
     private lateinit var sensorManager: SensorManager
