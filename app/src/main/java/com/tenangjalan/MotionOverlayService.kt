@@ -464,19 +464,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener, C
         sensorManager.unregisterListener(this)
     }
 
-    override fun onSensorChanged(event: SensorEvent?) {
-        event ?: return
-        when (event.sensor.type) {
-            Sensor.TYPE_LINEAR_ACCELERATION -> {
-                rawAx = event.values[0]
-                rawAy = event.values[1]
-            }
-            Sensor.TYPE_GYROSCOPE -> {
-                rawYaw = event.values[2]
-            }
-        }
-    }
-
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     // --- GPS handling ---
