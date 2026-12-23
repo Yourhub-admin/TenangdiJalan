@@ -14,20 +14,23 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
+    <!-- Dipertahankan dari v1.2.0 agar fitur abaikan optimasi baterai tetap jalan -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
     <!-- Agar tetap kompatibel di perangkat tanpa hardware GPS -->
     <uses-feature
         android:name="android.hardware.location.gps"
         android:required="false" />
-    
-    <!-- Agar Install automatis untuk release terbaru -->
+
+    <!-- Untuk cek & install update rilis terbaru (sideload/GitHub) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
-        android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.TenangJalan">
 
