@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
@@ -154,10 +155,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener, C
         registerReceiver(screenReceiver, filter)
 
         createNotificationChannel()
+        reloadSettings()
         startForeground(NOTIFICATION_ID, buildNotification())
 
         updateMetrics()
-        reloadSettings()
         setupOverlayViews()
         registerSensors()
         updateGpsSubscription(force = true)
@@ -191,6 +192,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener, C
             }
             MotionConfig.ACTION_UPDATE_STYLE -> {
                 reloadSettings()
+                startForegroundCompat()
                 overlayView?.applySettings(settings!!)
                 updatePillAppearance()
                 updateGpsSubscription(force = false)
@@ -690,7 +692,24 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener, C
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID, buildNotification())
     }
-
+    private fun startForegroundCompat() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            var fgsTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            val hasLocation = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(
+                    this, Manifest.permission.ACCESS_COARSE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
+            if (settings?.gpsMasterEnabled == true && hasLocation) {
+                fgsTypes = fgsTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            }
+            startForeground(NOTIFICATION_ID, notification, fgsTypes)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
     // --- Canvas View for Dots + Running Extrude ---
     private class MotionCanvasView(context: Context) : View(context) {
         private var widthPx = 1080
