@@ -75,7 +75,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener, C
     private var pillParams: WindowManager.LayoutParams? = null
 
     private var settings: MotionConfig.MotionSettings? = null
-    private var isPaused = false
     private var isScreenInteractive = true
     private var isRunningFrameLoop = false
 
