@@ -11,6 +11,9 @@ import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
+private fun Float.finiteOrZero(): Float = if (isFinite()) this else 0f
+private fun Double.finiteNonNegativeOrZero(): Double = if (isFinite() && this >= 0.0) this else 0.0
+
 data class GpsSpeedSample(
     val speedKmh: Float,
     val rawSpeedKmh: Float,
@@ -103,13 +106,13 @@ internal class GpsSpeedFilter {
     fun onLocation(location: Location, nowElapsedMs: Long): GpsSpeedSample? {
         if (!location.hasAccuracy()) return null
         val acc = location.accuracy
-        if (acc.isNaN() || acc <= 0f || acc > MotionConfig.GPS_MAX_ACCURACY_M) {
+        if (!acc.isFinite() || acc <= 0f || acc > MotionConfig.GPS_MAX_ACCURACY_M) {
             return null
         }
 
         val lat = location.latitude
         val lon = location.longitude
-        if (lat.isNaN() || lon.isNaN() || abs(lat) > 90.0 || abs(lon) > 180.0) {
+        if (!lat.isFinite() || !lon.isFinite() || abs(lat) > 90.0 || abs(lon) > 180.0) {
             return null
         }
 
@@ -120,19 +123,20 @@ internal class GpsSpeedFilter {
         }
 
         var distM = 0f
-        if (hasAcceptedFix && !lastLat.isNaN() && !lastLon.isNaN()) {
+        if (hasAcceptedFix && lastLat.isFinite() && lastLon.isFinite()) {
+            distBuf[0] = 0f
             Location.distanceBetween(lastLat, lastLon, lat, lon, distBuf)
-            distM = distBuf[0].coerceAtLeast(0f)
+            distM = if (distBuf[0].isFinite()) distBuf[0].coerceAtLeast(0f) else 0f
             if (dtSec in 0.25f..30f) {
                 val impliedKmh = (distM / dtSec) * 3.6f
-                if (impliedKmh > MAX_REASONABLE_KMH) {
+                if (!impliedKmh.isFinite() || impliedKmh > MAX_REASONABLE_KMH) {
                     return null
                 }
             }
         }
 
         var rawKmh: Float
-        if (location.hasSpeed() && !location.speed.isNaN() && location.speed >= 0f) {
+        if (location.hasSpeed() && location.speed.isFinite() && location.speed >= 0f) {
             rawKmh = location.speed * 3.6f
             if (location.hasSpeedAccuracy()) {
                 val speedAccMs = location.speedAccuracyMetersPerSecond
@@ -146,7 +150,7 @@ internal class GpsSpeedFilter {
             rawKmh = 0f
         }
 
-        if (rawKmh > MAX_REASONABLE_KMH) return null
+        if (!rawKmh.isFinite() || rawKmh < 0f || rawKmh > MAX_REASONABLE_KMH) return null
 
         // Abaikan spike lonjakan kecepatan yang mustahil dalam rentang waktu singkat
         if (hasAcceptedFix && dtSec in 0.2f..5f && abs(rawKmh - emaSpeedKmh) > MAX_JUMP_KMH) {
@@ -173,26 +177,27 @@ internal class GpsSpeedFilter {
             0f
         }
 
-        val prevEma = emaSpeedKmh
+        val prevEma = emaSpeedKmh.finiteOrZero()
         if (!hasAcceptedFix || dtSec > 20f || dtSec < 0f) {
             emaSpeedKmh = rawKmh
             gpsAccelTrendMs2 = 0f
         } else {
             // Sedikit lebih responsif saat deselerasi agar pengereman terasa cepat di Edge Pill
-            val alpha = if (rawKmh < emaSpeedKmh) {
+            val alpha = if (rawKmh < prevEma) {
                 maxOf(MotionConfig.GPS_EMA_ALPHA, 0.45f)
             } else {
                 MotionConfig.GPS_EMA_ALPHA
             }
-            emaSpeedKmh += (rawKmh - emaSpeedKmh) * alpha
+            val nextEma = prevEma + (rawKmh - prevEma) * alpha
+            emaSpeedKmh = if (nextEma.isFinite()) nextEma.coerceAtLeast(0f) else rawKmh
             if (rawKmh == 0f && emaSpeedKmh < 2.2f) {
                 emaSpeedKmh = 0f
             }
 
             if (dtSec >= 0.4f) {
                 val dvMs = (rawKmh - prevEma) / 3.6f
-                val instAccel = (dvMs / dtSec).coerceIn(-10f, 10f)
-                gpsAccelTrendMs2 = gpsAccelTrendMs2 * 0.4f + instAccel * 0.6f
+                val instAccel = (dvMs / dtSec).finiteOrZero().coerceIn(-10f, 10f)
+                gpsAccelTrendMs2 = (gpsAccelTrendMs2.finiteOrZero() * 0.4f + instAccel * 0.6f).finiteOrZero()
             }
         }
 
@@ -205,13 +210,13 @@ internal class GpsSpeedFilter {
         tunnelHoldActive = false
 
         return GpsSpeedSample(
-            speedKmh = emaSpeedKmh.coerceAtLeast(0f),
+            speedKmh = emaSpeedKmh.finiteOrZero().coerceAtLeast(0f),
             rawSpeedKmh = rawKmh,
             hasFix = true,
             isTunnelHold = false,
             accuracyM = acc,
             lastFixElapsedMs = nowElapsedMs,
-            addedDistanceM = addedDistM
+            addedDistanceM = addedDistM.finiteOrZero().coerceAtLeast(0f)
         )
     }
 
@@ -228,6 +233,10 @@ internal class GpsSpeedFilter {
             gpsAccelTrendMs2 = 0f
             return GpsSpeedSample(0f, 0f, false, false, -1f, 0L, 0f)
         }
+
+        if (!emaSpeedKmh.isFinite() || emaSpeedKmh < 0f) emaSpeedKmh = 0f
+        if (!lastRawSpeedKmh.isFinite() || lastRawSpeedKmh < 0f) lastRawSpeedKmh = 0f
+        if (!gpsAccelTrendMs2.isFinite()) gpsAccelTrendMs2 = 0f
 
         val sinceFixMs = (nowElapsedMs - lastFixElapsedMs).coerceAtLeast(0L)
         if (sinceFixMs > 5_000L) {
@@ -253,7 +262,9 @@ internal class GpsSpeedFilter {
         if (sinceFixMs <= maxHoldTotalMs && emaSpeedKmh >= 8f && accelRecent) {
             tunnelHoldActive = true
             val overSec = (sinceFixMs - MotionConfig.GPS_SIGNAL_STALE_MS) / 1000f
-            val heldKmh = (emaSpeedKmh * (1f - 0.015f * overSec)).coerceAtLeast(emaSpeedKmh * 0.78f)
+            val heldKmh = (emaSpeedKmh * (1f - 0.015f * overSec))
+                .finiteOrZero()
+                .coerceAtLeast(emaSpeedKmh * 0.78f)
             return GpsSpeedSample(
                 speedKmh = heldKmh,
                 rawSpeedKmh = lastRawSpeedKmh,
@@ -283,7 +294,7 @@ internal class GpsSpeedFilter {
     }
 
     fun isKeepingVehicleAlive(sample: GpsSpeedSample): Boolean =
-        sample.hasFix && (sample.speedKmh >= 4.5f || sample.isTunnelHold)
+        sample.hasFix && (sample.speedKmh.finiteOrZero() >= 4.5f || sample.isTunnelHold)
 
     companion object {
         private const val MAX_REASONABLE_KMH = 220f
@@ -344,7 +355,10 @@ internal class TripSmoothnessEngine {
         nowWallMs: Long,
         nowElapsedMs: Long
     ): TripRecord? {
-        currentSpeedKmh = if (sample.hasFix) sample.speedKmh else 0f
+        val safeSpeed = sample.speedKmh.finiteOrZero().coerceAtLeast(0f)
+        val safeAccelTrend = gpsAccelTrendMs2.finiteOrZero()
+
+        currentSpeedKmh = if (sample.hasFix) safeSpeed else 0f
         currentTunnelHold = sample.isTunnelHold
 
         if (!enabled) {
@@ -355,11 +369,11 @@ internal class TripSmoothnessEngine {
         }
 
         if (!isRecording) {
-            if (sample.hasFix && sample.speedKmh >= MotionConfig.SMOOTH_START_SPEED_KMH) {
+            if (sample.hasFix && safeSpeed >= MotionConfig.SMOOTH_START_SPEED_KMH) {
                 if (candidateStartElapsedMs == 0L) {
                     candidateStartElapsedMs = nowElapsedMs
                 } else if (nowElapsedMs - candidateStartElapsedMs >= MotionConfig.SMOOTH_START_HOLD_MS) {
-                    beginTrip(sample, presetId, nowWallMs, nowElapsedMs)
+                    beginTrip(safeSpeed, presetId, nowWallMs, nowElapsedMs)
                 }
             } else if (!sample.isTunnelHold) {
                 candidateStartElapsedMs = 0L
@@ -369,23 +383,23 @@ internal class TripSmoothnessEngine {
 
         // Sedang merekam perjalanan aktif
         activePreset = presetId
-        if (sample.addedDistanceM > 0f) {
+        if (sample.addedDistanceM.isFinite() && sample.addedDistanceM > 0f) {
             distanceM += sample.addedDistanceM
         }
         if (sample.hasFix) {
-            if (sample.speedKmh > maxSpeedKmh) maxSpeedKmh = sample.speedKmh
-            if (!sample.isTunnelHold && sample.speedKmh >= 1f) {
-                speedSumKmh += sample.speedKmh.toDouble()
+            if (safeSpeed > maxSpeedKmh) maxSpeedKmh = safeSpeed
+            if (!sample.isTunnelHold && safeSpeed >= 1f) {
+                speedSumKmh += safeSpeed.toDouble()
                 speedSampleCount++
             }
             if (!sample.isTunnelHold) {
-                if (gpsAccelTrendMs2 <= -3.2f && nowElapsedMs - lastGpsBrakeMs >= EVENT_COOLDOWN_MS &&
+                if (safeAccelTrend <= -3.2f && nowElapsedMs - lastGpsBrakeMs >= EVENT_COOLDOWN_MS &&
                     nowElapsedMs - lastBrakeEventMs >= EVENT_COOLDOWN_MS
                 ) {
                     harshBrakeCount++
                     lastGpsBrakeMs = nowElapsedMs
                     lastBrakeEventMs = nowElapsedMs
-                } else if (gpsAccelTrendMs2 >= 2.9f && nowElapsedMs - lastGpsAccelMs >= EVENT_COOLDOWN_MS &&
+                } else if (safeAccelTrend >= 2.9f && nowElapsedMs - lastGpsAccelMs >= EVENT_COOLDOWN_MS &&
                     nowElapsedMs - lastAccelEventMs >= EVENT_COOLDOWN_MS
                 ) {
                     harshAccelCount++
@@ -395,7 +409,7 @@ internal class TripSmoothnessEngine {
             }
         }
 
-        val moving = sample.hasFix && (sample.speedKmh >= MotionConfig.SMOOTH_STOP_SPEED_KMH || sample.isTunnelHold)
+        val moving = sample.hasFix && (safeSpeed >= MotionConfig.SMOOTH_STOP_SPEED_KMH || sample.isTunnelHold)
         if (moving) {
             lastMovingElapsedMs = nowElapsedMs
             lastMovingWallMs = nowWallMs
@@ -424,7 +438,11 @@ internal class TripSmoothnessEngine {
             sensorInitialized = false
             return
         }
+        if (!linearAx.isFinite() || !linearAy.isFinite() || !yawRadSec.isFinite()) {
+            return
+        }
 
+        val safeAccelTrend = gpsAccelTrendMs2.finiteOrZero()
         val rawDt = if (lastSensorElapsedMs == 0L) {
             0.016f
         } else {
@@ -432,7 +450,7 @@ internal class TripSmoothnessEngine {
         }
         lastSensorElapsedMs = nowElapsedMs
 
-        if (!sensorInitialized || rawDt <= 0f || rawDt > 0.25f) {
+        if (!sensorInitialized || !rawDt.isFinite() || rawDt <= 0f || rawDt > 0.25f) {
             sAx = linearAx
             sAy = linearAy
             sYaw = yawRadSec
@@ -450,23 +468,29 @@ internal class TripSmoothnessEngine {
         sAy += (linearAy - sAy) * alpha
         sYaw += (yawRadSec - sYaw) * alpha
 
+        if (!sAx.isFinite() || !sAy.isFinite() || !sYaw.isFinite()) {
+            sensorInitialized = false
+            return
+        }
+
         val jerkMag = hypot((sAx - prevSAx) / dt, (sAy - prevSAy) / dt)
         val horizMag = hypot(sAx, sAy)
+        if (!jerkMag.isFinite() || !horizMag.isFinite()) return
 
         // Beban kekasaran kontinu ringan di atas ambang nyaman
         if (horizMag >= 1.2f && jerkMag > 3.2f) {
             val excess = ((jerkMag - 3.2f) / 8.0f).coerceIn(0f, 1.0f)
-            jerkLoad += excess * dt
+            if (excess.isFinite()) jerkLoad = (jerkLoad.finiteOrZero() + excess * dt).finiteOrZero()
         }
 
         // Event tajam dengan cooldown agar 1 pengereman tidak dihitung berulang
         if (horizMag >= 3.6f && jerkMag >= 5.2f) {
             when {
-                gpsAccelTrendMs2 <= -0.5f && nowElapsedMs - lastBrakeEventMs >= EVENT_COOLDOWN_MS -> {
+                safeAccelTrend <= -0.5f && nowElapsedMs - lastBrakeEventMs >= EVENT_COOLDOWN_MS -> {
                     harshBrakeCount++
                     lastBrakeEventMs = nowElapsedMs
                 }
-                gpsAccelTrendMs2 >= 0.5f && nowElapsedMs - lastAccelEventMs >= EVENT_COOLDOWN_MS -> {
+                safeAccelTrend >= 0.5f && nowElapsedMs - lastAccelEventMs >= EVENT_COOLDOWN_MS -> {
                     harshAccelCount++
                     lastAccelEventMs = nowElapsedMs
                 }
@@ -515,10 +539,10 @@ internal class TripSmoothnessEngine {
         }
         return LiveTripStatus(
             isRecording = isRecording,
-            currentSpeedKmh = currentSpeedKmh,
+            currentSpeedKmh = currentSpeedKmh.finiteOrZero().coerceAtLeast(0f),
             isTunnelHold = currentTunnelHold,
             liveScore = if (isRecording) computeScore(dur) else 100,
-            distanceM = distanceM,
+            distanceM = distanceM.finiteOrZero().coerceAtLeast(0f),
             durationMs = dur,
             totalEvents = harshBrakeCount + harshAccelCount + sharpTurnCount,
             candidateHoldSec = holdSec
@@ -526,7 +550,7 @@ internal class TripSmoothnessEngine {
     }
 
     private fun beginTrip(
-        sample: GpsSpeedSample,
+        initialSpeedKmh: Float,
         presetId: String,
         nowWallMs: Long,
         nowElapsedMs: Long
@@ -541,8 +565,8 @@ internal class TripSmoothnessEngine {
         stopStartElapsedMs = 0L
 
         distanceM = 0f
-        maxSpeedKmh = sample.speedKmh
-        speedSumKmh = sample.speedKmh.toDouble()
+        maxSpeedKmh = initialSpeedKmh
+        speedSumKmh = initialSpeedKmh.toDouble()
         speedSampleCount = 1
 
         harshBrakeCount = 0
@@ -564,32 +588,35 @@ internal class TripSmoothnessEngine {
         val endElapsed = if (lastMovingElapsedMs >= startElapsedMs) lastMovingElapsedMs else nowElapsedMs
         val endWall = if (lastMovingWallMs >= startWallMs) lastMovingWallMs else nowWallMs
         val durationMs = (endElapsed - startElapsedMs).coerceAtLeast(0L)
+        val safeDistM = distanceM.finiteOrZero().coerceAtLeast(0f)
+        val safeMaxKmh = maxSpeedKmh.finiteOrZero().coerceAtLeast(0f)
 
         val eligible = durationMs >= MotionConfig.SMOOTH_MIN_DURATION_MS ||
-            distanceM >= MotionConfig.SMOOTH_MIN_DISTANCE_M
+            safeDistM >= MotionConfig.SMOOTH_MIN_DISTANCE_M
 
         val record = if (eligible) {
-            val avgFromDist = if (durationMs >= 10_000L && distanceM >= 50f) {
-                (distanceM / (durationMs / 1000f)) * 3.6f
+            val avgFromDist = if (durationMs >= 10_000L && safeDistM >= 50f) {
+                ((safeDistM / (durationMs / 1000f)) * 3.6f).finiteOrZero()
             } else {
                 0f
             }
-            val avgFromSamples = if (speedSampleCount > 0) {
-                (speedSumKmh / speedSampleCount.toDouble()).toFloat()
+            val avgFromSamples = if (speedSampleCount > 0 && speedSumKmh.isFinite()) {
+                (speedSumKmh / speedSampleCount.toDouble()).toFloat().finiteOrZero()
             } else {
                 0f
             }
             val avgKmh = (if (avgFromDist > 0f) avgFromDist else avgFromSamples)
-                .coerceIn(0f, maxOf(maxSpeedKmh, 1f))
+                .finiteOrZero()
+                .coerceIn(0f, maxOf(safeMaxKmh, 1f))
 
             TripRecord(
                 id = startWallMs,
                 startTimeMs = startWallMs,
                 endTimeMs = endWall,
                 durationMs = durationMs,
-                distanceM = distanceM,
+                distanceM = safeDistM,
                 avgSpeedKmh = avgKmh,
-                maxSpeedKmh = maxSpeedKmh,
+                maxSpeedKmh = safeMaxKmh,
                 score = computeScore(durationMs),
                 harshBrakeCount = harshBrakeCount,
                 harshAccelCount = harshAccelCount,
@@ -607,10 +634,11 @@ internal class TripSmoothnessEngine {
     private fun computeScore(durationMs: Long): Int {
         val activeMin = (durationMs / 60_000f).coerceAtLeast(1.0f)
         val weightedEvents = harshBrakeCount * 1.15f + harshAccelCount * 0.90f + sharpTurnCount * 1.0f
-        val eventsPerMin = weightedEvents / activeMin
-        val jerkRate = (jerkLoad / activeMin).coerceAtMost(12f)
-        val penalty = eventsPerMin * 16f + jerkRate * 2.2f
-        return (100f - penalty).roundToInt().coerceIn(0, 100)
+        val eventsPerMin = (weightedEvents / activeMin).finiteOrZero().coerceAtLeast(0f)
+        val jerkRate = (jerkLoad.finiteOrZero() / activeMin).finiteOrZero().coerceIn(0f, 12f)
+        val penalty = (eventsPerMin * 16f + jerkRate * 2.2f).finiteOrZero()
+        val rawScore = (100f - penalty).finiteOrZero()
+        return rawScore.roundToInt().coerceIn(0, 100)
     }
 
     private fun resetSession() {
@@ -679,7 +707,7 @@ internal object TripHistoryStore {
         list.add(0, record)
         list.sortByDescending { it.startTimeMs }
         val trimmed = if (list.size > MotionConfig.SMOOTH_MAX_HISTORY) {
-            list.subList(0, MotionConfig.SMOOTH_MAX_HISTORY).toList()
+            list.take(MotionConfig.SMOOTH_MAX_HISTORY)
         } else {
             list
         }
@@ -706,10 +734,11 @@ internal object TripHistoryStore {
     }
 
     fun formatDistance(distanceM: Float): String {
-        return if (distanceM < 1000f) {
-            "${distanceM.roundToInt()} m"
+        val safeDist = distanceM.finiteOrZero().coerceAtLeast(0f)
+        return if (safeDist < 1000f) {
+            "${safeDist.roundToInt()} m"
         } else {
-            String.format(Locale.US, "%.1f km", distanceM / 1000f)
+            String.format(Locale.US, "%.1f km", safeDist / 1000f)
         }
     }
 
@@ -725,14 +754,14 @@ internal object TripHistoryStore {
     }
 
     private fun writeList(context: Context, records: List<TripRecord>) {
-        val arr = JSONArray()
-        for (r in records) {
-            arr.put(toJson(r))
-        }
-        val payload = arr.toString()
         val target = File(context.filesDir, FILE_NAME)
         val tmp = File(context.filesDir, TMP_NAME)
         try {
+            val arr = JSONArray()
+            for (r in records) {
+                arr.put(toJson(r))
+            }
+            val payload = arr.toString()
             tmp.writeText(payload)
             if (!tmp.renameTo(target)) {
                 target.writeText(payload)
@@ -749,15 +778,15 @@ internal object TripHistoryStore {
     private fun toJson(r: TripRecord): JSONObject = JSONObject().apply {
         put("id", r.id)
         put("startTimeMs", r.startTimeMs)
-        put("endTimeMs", r.endTimeMs)
-        put("durationMs", r.durationMs)
-        put("distanceM", r.distanceM.toDouble())
-        put("avgSpeedKmh", r.avgSpeedKmh.toDouble())
-        put("maxSpeedKmh", r.maxSpeedKmh.toDouble())
-        put("score", r.score)
-        put("harshBrakeCount", r.harshBrakeCount)
-        put("harshAccelCount", r.harshAccelCount)
-        put("sharpTurnCount", r.sharpTurnCount)
+        put("endTimeMs", r.endTimeMs.coerceAtLeast(r.startTimeMs))
+        put("durationMs", r.durationMs.coerceAtLeast(0L))
+        put("distanceM", r.distanceM.toDouble().finiteNonNegativeOrZero())
+        put("avgSpeedKmh", r.avgSpeedKmh.toDouble().finiteNonNegativeOrZero())
+        put("maxSpeedKmh", r.maxSpeedKmh.toDouble().finiteNonNegativeOrZero())
+        put("score", r.score.coerceIn(0, 100))
+        put("harshBrakeCount", r.harshBrakeCount.coerceAtLeast(0))
+        put("harshAccelCount", r.harshAccelCount.coerceAtLeast(0))
+        put("sharpTurnCount", r.sharpTurnCount.coerceAtLeast(0))
         put("presetUsed", r.presetUsed)
     }
 
@@ -766,11 +795,11 @@ internal object TripHistoryStore {
         TripRecord(
             id = obj.optLong("id", start),
             startTimeMs = start,
-            endTimeMs = obj.optLong("endTimeMs", start),
-            durationMs = obj.optLong("durationMs", 0L),
-            distanceM = obj.optDouble("distanceM", 0.0).toFloat(),
-            avgSpeedKmh = obj.optDouble("avgSpeedKmh", 0.0).toFloat(),
-            maxSpeedKmh = obj.optDouble("maxSpeedKmh", 0.0).toFloat(),
+            endTimeMs = obj.optLong("endTimeMs", start).coerceAtLeast(start),
+            durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L),
+            distanceM = obj.optDouble("distanceM", 0.0).finiteNonNegativeOrZero().toFloat(),
+            avgSpeedKmh = obj.optDouble("avgSpeedKmh", 0.0).finiteNonNegativeOrZero().toFloat(),
+            maxSpeedKmh = obj.optDouble("maxSpeedKmh", 0.0).finiteNonNegativeOrZero().toFloat(),
             score = obj.optInt("score", 100).coerceIn(0, 100),
             harshBrakeCount = obj.optInt("harshBrakeCount", 0).coerceAtLeast(0),
             harshAccelCount = obj.optInt("harshAccelCount", 0).coerceAtLeast(0),
