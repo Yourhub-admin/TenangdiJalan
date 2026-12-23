@@ -127,6 +127,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener, C
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
@@ -201,6 +202,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener, C
     }
 
     override fun onDestroy() {
+        isRunning = false
         super.onDestroy()
         stopFrameLoop()
         unregisterSensors()
