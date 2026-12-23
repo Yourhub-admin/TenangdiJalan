@@ -15,7 +15,7 @@ import kotlin.concurrent.thread
 object UpdateChecker {
     // Ganti USERNAME dengan username GitHub kamu
     private const val LATEST_RELEASE_API =
-        "https://api.github.com/repos/USERNAME/TenangdiJalan/releases/latest"
+        "https://api.github.com/repos/Yourhub-admin/TenangdiJalan/releases/latest"
 
     fun checkForUpdate(context: Context, currentVersion: String) {
         thread {
