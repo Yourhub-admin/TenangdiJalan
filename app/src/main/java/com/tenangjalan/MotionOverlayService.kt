@@ -79,6 +79,11 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener, C
     private var isRunningFrameLoop = false
 
     // Sensor state
+    private var accelSensor: Sensor? = null
+    private var usingRawAccelFallback = false
+    private val gravity = FloatArray(3)
+    private var linearAccelActive = false
+    private var sensorCheckStartMs = 0L
     private var linearAccelSensor: Sensor? = null
     private var gyroSensor: Sensor? = null
     private var rawAx = 0f
@@ -134,7 +139,13 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener, C
         choreographer = Choreographer.getInstance()
 
         linearAccelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+        accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+
+        // Prioritas 1: LINEAR_ACCELERATION. Kalau null, langsung fallback ke ACCELEROMETER.
+        usingRawAccelFallback = (linearAccelSensor == null && accelSensor != null)
+        sensorCheckStartMs = SystemClock.elapsedRealtime()
+
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -391,14 +402,62 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener, C
     }
 
     // --- Sensor handling ---
-    private fun registerSensors() {
-        linearAccelSensor?.let {
+        private fun registerSensors() {
+        val motionSensor = if (usingRawAccelFallback) accelSensor else linearAccelSensor
+        motionSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+        // Fallback darurat kalau ternyata kedua-duanya null (sangat jarang)
+        if (motionSensor == null && accelSensor != null) {
+            usingRawAccelFallback = true
+            sensorManager.registerListener(this, accelSensor, SensorManager.SENSOR_DELAY_GAME)
         }
         gyroSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
     }
+
+    private fun switchToAccelFallback() {
+        if (usingRawAccelFallback || accelSensor == null) return
+        usingRawAccelFallback = true
+        unregisterSensors()
+        registerSensors()
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        event ?: return
+        when (event.sensor.type) {
+            Sensor.TYPE_LINEAR_ACCELERATION -> {
+                val ax = event.values[0]
+                val ay = event.values[1]
+                rawAx = ax
+                rawAy = ay
+                if (abs(ax) > 0.01f || abs(ay) > 0.01f) {
+                    linearAccelActive = true
+                } else if (!linearAccelActive && accelSensor != null) {
+                    val elapsed = SystemClock.elapsedRealtime() - sensorCheckStartMs
+                    if (elapsed > 2500L) {
+                        // Lebih dari 2.5 detik nilainya 0 terus -> pindah ke ACCELEROMETER
+                        switchToAccelFallback()
+                    }
+                }
+            }
+            Sensor.TYPE_ACCELEROMETER -> {
+                if (usingRawAccelFallback) {
+                    // High-pass filter manual untuk membuang gaya gravitasi
+                    val alpha = 0.8f
+                    gravity[0] = alpha * gravity[0] + (1f - alpha) * event.values[0]
+                    gravity[1] = alpha * gravity[1] + (1f - alpha) * event.values[1]
+                    gravity[2] = alpha * gravity[2] + (1f - alpha) * event.values[2]
+
+                    rawAx = event.values[0] - gravity[0]
+                    rawAy = event.values[1] - gravity[1]
+                }
+            }
+            Sensor.TYPE_GYROSCOPE -> {
+                rawYaw = event.values[2]
+            }
+        }
 
     private fun unregisterSensors() {
         sensorManager.unregisterListener(this)
