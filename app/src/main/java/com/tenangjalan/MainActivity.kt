@@ -487,7 +487,35 @@ class MainActivity : AppCompatActivity() {
                 })
             }
         })
+        
+        // Section 5: Pembaruan Aplikasi
+        content.addView(createSectionCard("Pembaruan Aplikasi") { card ->
+            val currentVersion = try {
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.0"
+            } catch (_: Exception) {
+                "1.0.0"
+            }
 
+            card.addView(TextView(this).apply {
+                text = "Versi saat ini: v$currentVersion"
+                textSize = 12f
+                setTextColor(0xFF94A3B8.toInt())
+                setPadding(0, 0, 0, dp(10))
+            })
+
+            card.addView(Button(this).apply {
+                text = "Cek Update Sekarang"
+                textSize = 13f
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                background = roundedBg(0xFF1E293B.toInt(), dp(10), 0x33FFFFFF, dp(1))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setOnClickListener {
+                    Toast.makeText(this@MainActivity, "Mengecek versi terbaru...", Toast.LENGTH_SHORT).show()
+                    UpdateChecker.checkForUpdate(this@MainActivity, currentVersion)
+                }
+            })
+        })
         scroll.addView(content)
         root.addView(scroll)
         setContentView(root)
