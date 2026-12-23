@@ -483,7 +483,6 @@ object MotionConfig {
         val areaMode = when (rawArea) {
             AREA_SIDES -> AREA_SIDES
             AREA_FULL -> AREA_FULL
-            "tanpa_atas" -> AREA_FULL
             else -> AREA_FULL
         }
         if (rawArea != areaMode) {
@@ -565,6 +564,10 @@ object MotionConfig {
 
         val gpsMaster = safeGetBoolean(prefs, KEY_GPS_MASTER_ENABLED, false)
         val autoStart = gpsMaster
+        if (prefs.contains(KEY_AUTO_START) && safeGetBoolean(prefs, KEY_AUTO_START, false) != gpsMaster) {
+            editor.putBoolean(KEY_AUTO_START, gpsMaster)
+            dirty = true
+        }
         val edgePillEnabled = safeGetBoolean(prefs, KEY_EDGE_PILL_ENABLED, true)
         val rawPillSide = safeGetString(prefs, KEY_EDGE_PILL_SIDE, EDGE_PILL_RIGHT)
         val edgePillSide = if (rawPillSide == EDGE_PILL_LEFT) EDGE_PILL_LEFT else EDGE_PILL_RIGHT
@@ -654,7 +657,7 @@ object MotionConfig {
 
     fun spreadDensityMultiplier(spreadPercent: Int): Float {
         val t = spreadFraction(spreadPercent)
-        return 0.95f + t * 1.30f
+        return 1.0f + t * 1.2f
     }
 
     fun effectiveScale(sizeScale: Float): Float {
@@ -675,7 +678,7 @@ object MotionConfig {
     ): Pair<Float, Float> {
         val safeW = if (usableW.isFinite()) usableW.coerceAtLeast(0f) else 0f
         val safeH = if (usableH.isFinite()) usableH.coerceAtLeast(0f) else 0f
-        val safePxPerDp = if (pxPerDp.isFinite()) pxPerDp.coerceAtLeast(0.5f) else 1f
+        val safePxPerDp = if (pxPerDp.isFinite()) pxPerDp.coerceAtLeast(0.1f) else 1f
 
         val t = spreadFraction(spreadPercent)
         val eff = effectiveScale(sizeScale)
@@ -689,35 +692,17 @@ object MotionConfig {
         val maxHorizFrac: Float
 
         if (isLandscape) {
-            if (t <= 0.5f) {
-                val u = t * 2f
-                sideFrac = lerp(0.068f, 0.155f, u)
-                horizFrac = lerp(0.088f, 0.185f, u)
-                minSideDp = lerp(30f, 68f, u)
-                minHorizDp = lerp(28f, 50f, u)
-            } else {
-                val u = (t - 0.5f) * 2f
-                sideFrac = lerp(0.155f, 0.275f, u)
-                horizFrac = lerp(0.185f, 0.285f, u)
-                minSideDp = lerp(68f, 112f, u)
-                minHorizDp = lerp(50f, 78f, u)
-            }
-            maxSideFrac = 0.32f
-            maxHorizFrac = 0.34f
+            sideFrac = lerp(0.075f, 0.265f, t)
+            horizFrac = lerp(0.100f, 0.275f, t)
+            minSideDp = lerp(34f, 110f, t)
+            minHorizDp = lerp(30f, 76f, t)
+            maxSideFrac = 0.31f
+            maxHorizFrac = 0.33f
         } else {
-            if (t <= 0.5f) {
-                val u = t * 2f
-                sideFrac = lerp(0.075f, 0.185f, u)
-                horizFrac = lerp(0.065f, 0.120f, u)
-                minSideDp = lerp(26f, 60f, u)
-                minHorizDp = lerp(38f, 74f, u)
-            } else {
-                val u = (t - 0.5f) * 2f
-                sideFrac = lerp(0.185f, 0.315f, u)
-                horizFrac = lerp(0.120f, 0.195f, u)
-                minSideDp = lerp(60f, 98f, u)
-                minHorizDp = lerp(74f, 110f, u)
-            }
+            sideFrac = lerp(0.085f, 0.305f, t)
+            horizFrac = lerp(0.072f, 0.185f, t)
+            minSideDp = lerp(30f, 96f, t)
+            minHorizDp = lerp(42f, 108f, t)
             maxSideFrac = 0.35f
             maxHorizFrac = 0.23f
         }
@@ -784,9 +769,9 @@ internal object ShapeRenderer {
 }
 
 internal object RaindropLayout {
-    const val TILE_W_DP = 360f
-    const val TILE_H_DP = 360f
-    const val BASE_DOT_DP = 4.2f
+    const val TILE_W_DP = 420f
+    const val TILE_H_DP = 480f
+    const val BASE_DOT_DP = 2.45f
 
     data class DropPoint(
         val u: Float,
@@ -819,56 +804,72 @@ internal object RaindropLayout {
     )
 
     fun generateTile(densityMode: String): List<DropPoint> {
-        val (targetCount, minDist, seedBase) = when (densityMode) {
-            MotionConfig.DENSITY_LOW -> Triple(14, 0.16f, 101L)
-            MotionConfig.DENSITY_HIGH -> Triple(34, 0.105f, 303L)
-            else -> Triple(22, 0.13f, 202L)
+        val (targetCount, minBaseDp, gapPerSizeDp, maxAttempts, seedKey) = when (densityMode) {
+            MotionConfig.DENSITY_LOW -> Params(28, 42f, 10f, 1800, 11L)
+            MotionConfig.DENSITY_HIGH -> Params(64, 27f, 8f, 3400, 37L)
+            else -> Params(44, 33f, 9f, 2600, 23L)
         }
-        val rng = Random(seedBase)
-        val result = ArrayList<DropPoint>(targetCount)
-        val minDistSq = minDist * minDist
 
-        for (i in 0 until targetCount) {
-            var bestU = rng.nextFloat()
-            var bestV = rng.nextFloat()
-            var bestMinSq = -1f
+        val rng = Random(20261220L + seedKey * 997L)
+        val placed = ArrayList<Placed>(targetCount)
+        var attempts = 0
 
-            for (attempt in 0 until 24) {
-                val u = rng.nextFloat()
-                val v = rng.nextFloat()
-                var nearestSq = Float.MAX_VALUE
-                for (existing in result) {
-                    var dx = abs(u - existing.u)
-                    if (dx > 0.5f) dx = 1f - dx
-                    var dy = abs(v - existing.v)
-                    if (dy > 0.5f) dy = 1f - dy
-                    val dSq = dx * dx + dy * dy
-                    if (dSq < nearestSq) nearestSq = dSq
-                }
-                if (result.isEmpty() || nearestSq >= minDistSq) {
-                    bestU = u
-                    bestV = v
-                    break
-                }
-                if (nearestSq > bestMinSq) {
-                    bestMinSq = nearestSq
-                    bestU = u
-                    bestV = v
-                }
+        while (placed.size < targetCount && attempts < maxAttempts) {
+            attempts++
+            val x = rng.nextFloat() * TILE_W_DP
+            val y = rng.nextFloat() * TILE_H_DP
+            val roll = rng.nextFloat()
+            val sFactor = when {
+                roll < 0.44f -> 0.42f + rng.nextFloat() * 0.24f
+                roll < 0.85f -> 0.68f + rng.nextFloat() * 0.34f
+                else -> 1.04f + rng.nextFloat() * 0.34f
             }
 
-            result.add(
-                DropPoint(
-                    u = bestU,
-                    v = bestV,
-                    sizeFactor = 0.72f + rng.nextFloat() * 0.58f,
-                    alphaFactor = 0.68f + rng.nextFloat() * 0.32f,
-                    seed = rng.nextInt(1, 10_000)
-                )
+            var ok = true
+            for (i in placed.indices) {
+                val other = placed[i]
+                var dx = abs(x - other.x)
+                if (dx > TILE_W_DP * 0.5f) dx = TILE_W_DP - dx
+                var dy = abs(y - other.y)
+                if (dy > TILE_H_DP * 0.5f) dy = TILE_H_DP - dy
+                val req = minBaseDp * 0.72f + (sFactor + other.sFactor) * gapPerSizeDp
+                if (dx * dx + dy * dy < req * req) {
+                    ok = false
+                    break
+                }
+            }
+            if (!ok) continue
+
+            val aFactor = (0.48f + (sFactor - 0.42f) / 0.96f * 0.52f).coerceIn(0.46f, 1.0f)
+            placed.add(Placed(x, y, sFactor, aFactor, rng.nextInt(1, 10_000)))
+        }
+
+        return placed.map { p ->
+            DropPoint(
+                u = p.x / TILE_W_DP,
+                v = p.y / TILE_H_DP,
+                sizeFactor = p.sFactor,
+                alphaFactor = p.aFactor,
+                seed = p.seed
             )
         }
-        return result
     }
+
+    private data class Params(
+        val targetCount: Int,
+        val minBaseDp: Float,
+        val gapPerSizeDp: Float,
+        val maxAttempts: Int,
+        val seedKey: Long
+    )
+
+    private class Placed(
+        val x: Float,
+        val y: Float,
+        val sFactor: Float,
+        val aFactor: Float,
+        val seed: Int
+    )
 }
 
 internal class SmoothExtrudeState {
@@ -941,6 +942,8 @@ internal object SmoothExtrudeRenderer {
     private val LEN_FRACS = floatArrayOf(1.00f, 0.82f, 0.64f, 0.46f, 0.30f, 0.16f)
     private val WIDTH_FRACS = floatArrayOf(0.22f, 0.36f, 0.50f, 0.66f, 0.82f, 1.00f)
     private val TARGET_CUM_ALPHA = floatArrayOf(0.12f, 0.26f, 0.42f, 0.60f, 0.80f, 1.00f)
+    private val FULL_LAYERS = intArrayOf(0, 1, 2, 3, 4, 5)
+    private val COMPACT_LAYERS = intArrayOf(0, 2, 4, 5)
 
     fun update(
         state: SmoothExtrudeState,
@@ -1266,7 +1269,8 @@ internal object SmoothExtrudeRenderer {
         enabled: Boolean,
         style: String,
         intensityPercent: Int,
-        thicknessPercent: Int
+        thicknessPercent: Int,
+        compactLayers: Boolean = false
     ) {
         if (!enabled || !state.hasRenderablePath || state.energy <= 0.008f || dotAlphaInt < 3) return
         if (
@@ -1361,8 +1365,9 @@ internal object SmoothExtrudeRenderer {
         canvas.save()
         canvas.translate(dotX, dotY)
 
+        val layers = if (compactLayers) COMPACT_LAYERS else FULL_LAYERS
         var cumAlpha = 0f
-        for (k in 0 until SmoothExtrudeState.LAYER_COUNT) {
+        for (k in layers) {
             val desiredCum = TARGET_CUM_ALPHA[k] * targetHeadAlpha
             val denom = (1f - cumAlpha).coerceAtLeast(0.001f)
             val layerAlphaF = ((desiredCum - cumAlpha) / denom).coerceIn(0f, 1f)
