@@ -15,7 +15,6 @@ import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sqrt
 import kotlin.random.Random
 
 object MotionConfig {
@@ -195,7 +194,6 @@ object MotionConfig {
         val id: String,
         val label: String,
         val description: String,
-        // Physics tuning (real sensor response)
         val deadzoneX: Float,
         val deadzoneY: Float,
         val deadzoneYaw: Float,
@@ -209,7 +207,6 @@ object MotionConfig {
         val lateralGainScale: Float,
         val longitudinalGainScale: Float,
         val rintikTimeScale: Float,
-        // Default appearance/layout saat profil dipilih
         val opacity: Int,
         val size: Int,
         val sensitivity: Int,
@@ -348,7 +345,6 @@ object MotionConfig {
         val extrudeIntensity: Int,
         val smartPauseEnabled: Boolean,
         val autoStartEnabled: Boolean,
-        // Fase 2 (default aman agar file lama tetap compile sebelum di-patch)
         val gpsMasterEnabled: Boolean = false,
         val edgePillEnabled: Boolean = true,
         val edgePillSide: String = EDGE_PILL_RIGHT,
@@ -364,9 +360,6 @@ object MotionConfig {
         val shapeMode: String get() = shape
     }
 
-    /**
-     * Load konfigurasi dengan migrasi otomatis v1.2.0 -> v2 -> v3.
-     */
     fun loadSettings(context: Context): MotionSettings {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return loadAndMigrate(prefs)
@@ -470,7 +463,6 @@ object MotionConfig {
             .coerceIn(MIN_EXTRUDE_INTENSITY, MAX_EXTRUDE_INTENSITY)
         val smartPause = prefs.getBoolean(KEY_SMART_PAUSE, true)
 
-        // Fase 2: default offline-first (GPS Master OFF) agar tidak memicu izin mendadak pas upgrade
         val gpsMaster = prefs.getBoolean(KEY_GPS_MASTER_ENABLED, false)
         val autoStart = gpsMaster
         val edgePillEnabled = prefs.getBoolean(KEY_EDGE_PILL_ENABLED, true)
@@ -698,9 +690,6 @@ internal object RaindropLayout {
         pxPerDp = pxPerDp
     )
 
-    /**
-     * Tile seamless dengan jarak minimum toroidal agar tidak menumpuk saat wrapping.
-     */
     fun generateTile(densityMode: String): List<DropPoint> {
         val (targetCount, minDist, seedBase) = when (densityMode) {
             MotionConfig.DENSITY_LOW -> Triple(14, 0.16f, 101L)
@@ -754,9 +743,6 @@ internal object RaindropLayout {
     }
 }
 
-/**
- * True O(1) ring buffer untuk histori jejak 120Hz tanpa alokasi objek per frame.
- */
 internal class SmoothExtrudeState {
     companion object {
         const val MAX_SAMPLES = 64
@@ -780,10 +766,8 @@ internal class SmoothExtrudeState {
     var velocityInitialized: Boolean = false
     var energy: Float = 0f
 
-    // 6 layer solid path (dibangun 1x/frame)
     val layerPaths = Array(LAYER_COUNT) { Path() }
 
-    // Precomputed titik stamp sepanjang lintasan untuk mode Putus-Putus (dibangun 1x/frame)
     val stampX = FloatArray(MAX_STAMPS)
     val stampY = FloatArray(MAX_STAMPS)
     val stampFrac = FloatArray(MAX_STAMPS)
@@ -902,7 +886,6 @@ internal object SmoothExtrudeRenderer {
         state.energy += (targetEnergy - state.energy) * (1f - exp(-dt * rate))
         if (state.energy < 0.008f) state.energy = 0f
 
-        // 1. Geser offset semua sample aktif di ring buffer
         for (i in 0 until state.count) {
             val s = state.slotAt(i)
             state.bufOffX[s] -= dxPx
@@ -911,7 +894,6 @@ internal object SmoothExtrudeRenderer {
         }
         state.timeSincePushSec += dt
 
-        // 2. Push sampel baru O(1)
         val frameDist = hypot(dxPx, dyPx)
         if (frameDist > 0.05f * safeDensity) {
             val nx = dxPx / frameDist
@@ -938,7 +920,6 @@ internal object SmoothExtrudeRenderer {
             }
         }
 
-        // 3. Pangkas tail kadaluarsa
         while (state.count > 0 && state.bufAge[state.slotAt(state.count - 1)] > maxAgeSec) {
             if (state.count >= 2 && state.bufAge[state.slotAt(state.count - 2)] <= maxAgeSec) break
             state.count--
@@ -954,7 +935,6 @@ internal object SmoothExtrudeRenderer {
             return
         }
 
-        // 4. Hitung panjang lintasan total sampai maxAgeSec
         var totalArcLen = 0f
         var px = 0f
         var py = 0f
@@ -997,7 +977,6 @@ internal object SmoothExtrudeRenderer {
         state.effectiveTailLenPx = effectiveLen
         state.hasRenderablePath = true
 
-        // 5. Bangun hanya geometri sesuai style aktif agar hemat kerja di 120Hz
         if (style == MotionConfig.EXTRUDE_STYLE_DASHED) {
             for (k in 0 until SmoothExtrudeState.LAYER_COUNT) {
                 state.layerPaths[k].reset()
@@ -1226,7 +1205,6 @@ internal object SmoothExtrudeRenderer {
             return
         }
 
-        // Mode SOLID ribbon (6 layer bertumpuk)
         val headWidthPx = minOf(
             dotRadiusPx * 1.35f,
             maxOf(dotRadiusPx * (0.24f + 0.96f * thicknessNorm), 0.45f * safeDensity)
