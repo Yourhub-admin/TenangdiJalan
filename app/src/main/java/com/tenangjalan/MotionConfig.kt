@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -360,26 +361,113 @@ object MotionConfig {
         val shapeMode: String get() = shape
     }
 
+    private fun safeGetInt(prefs: SharedPreferences, key: String, default: Int): Int {
+        return try {
+            prefs.getInt(key, default)
+        } catch (_: ClassCastException) {
+            when (val raw = prefs.all[key]) {
+                is Float -> if (raw.isFinite()) raw.roundToInt() else default
+                is Double -> if (raw.isFinite()) raw.roundToInt() else default
+                is Number -> raw.toInt()
+                is String -> raw.toIntOrNull()
+                    ?: raw.toFloatOrNull()?.takeIf { it.isFinite() }?.roundToInt()
+                    ?: default
+                else -> default
+            }
+        }
+    }
+
+    private fun safeGetColor(prefs: SharedPreferences, key: String, default: Int): Int {
+        return try {
+            prefs.getInt(key, default)
+        } catch (_: ClassCastException) {
+            when (val raw = prefs.all[key]) {
+                is Number -> raw.toInt()
+                is String -> try {
+                    Color.parseColor(raw.trim())
+                } catch (_: IllegalArgumentException) {
+                    default
+                }
+                else -> default
+            }
+        }
+    }
+
+    private fun safeGetFloat(prefs: SharedPreferences, key: String, default: Float): Float {
+        val value = try {
+            prefs.getFloat(key, default)
+        } catch (_: ClassCastException) {
+            when (val raw = prefs.all[key]) {
+                is Number -> raw.toFloat()
+                is String -> raw.toFloatOrNull() ?: default
+                else -> default
+            }
+        }
+        return if (value.isFinite()) value else default
+    }
+
+    private fun safeGetString(prefs: SharedPreferences, key: String, default: String): String {
+        return try {
+            prefs.getString(key, default) ?: default
+        } catch (_: ClassCastException) {
+            when (val raw = prefs.all[key]) {
+                is String -> raw
+                is Number -> raw.toString()
+                is Boolean -> raw.toString()
+                else -> default
+            }
+        }
+    }
+
+    private fun safeGetBoolean(prefs: SharedPreferences, key: String, default: Boolean): Boolean {
+        return try {
+            prefs.getBoolean(key, default)
+        } catch (_: ClassCastException) {
+            when (val raw = prefs.all[key]) {
+                is Boolean -> raw
+                is Number -> raw.toInt() != 0
+                is String -> when (raw.trim().lowercase(Locale.ROOT)) {
+                    "true", "1" -> true
+                    "false", "0" -> false
+                    else -> default
+                }
+                else -> default
+            }
+        }
+    }
+
     fun loadSettings(context: Context): MotionSettings {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return loadAndMigrate(prefs)
     }
 
     fun loadAndMigrate(prefs: SharedPreferences): MotionSettings {
-        val schema = prefs.getInt(KEY_SCHEMA_VERSION, 1)
+        val schema = safeGetInt(prefs, KEY_SCHEMA_VERSION, 1)
         val editor = prefs.edit()
         var dirty = false
 
-        val legacyIntensity = prefs.getInt(KEY_INTENSITY, DEFAULT_DOT_SIZE)
-        val dotColor = prefs.getInt(KEY_COLOR, Color.WHITE)
+        val legacyIntensity = safeGetInt(prefs, KEY_INTENSITY, DEFAULT_DOT_SIZE)
+        val dotColor = safeGetColor(prefs, KEY_COLOR, Color.WHITE)
 
         val hsv = FloatArray(3)
         Color.colorToHSV(dotColor, hsv)
-        val dotHue = if (prefs.contains(KEY_DOT_HUE)) prefs.getFloat(KEY_DOT_HUE, hsv[0]).coerceIn(0f, 360f) else hsv[0]
-        val dotSat = if (prefs.contains(KEY_DOT_SAT)) prefs.getFloat(KEY_DOT_SAT, hsv[1]).coerceIn(0f, 1f) else hsv[1]
-        val dotVal = if (prefs.contains(KEY_DOT_VAL)) prefs.getFloat(KEY_DOT_VAL, hsv[2]).coerceIn(0f, 1f) else hsv[2]
+        val dotHue = if (prefs.contains(KEY_DOT_HUE)) {
+            safeGetFloat(prefs, KEY_DOT_HUE, hsv[0]).coerceIn(0f, 360f)
+        } else {
+            hsv[0]
+        }
+        val dotSat = if (prefs.contains(KEY_DOT_SAT)) {
+            safeGetFloat(prefs, KEY_DOT_SAT, hsv[1]).coerceIn(0f, 1f)
+        } else {
+            hsv[1]
+        }
+        val dotVal = if (prefs.contains(KEY_DOT_VAL)) {
+            safeGetFloat(prefs, KEY_DOT_VAL, hsv[2]).coerceIn(0f, 1f)
+        } else {
+            hsv[2]
+        }
 
-        val rawPattern = prefs.getString(KEY_PATTERN, PATTERN_RAINDROP) ?: PATTERN_RAINDROP
+        val rawPattern = safeGetString(prefs, KEY_PATTERN, PATTERN_RAINDROP)
         val pattern = when (rawPattern) {
             PATTERN_DYNAMIC -> PATTERN_DYNAMIC
             PATTERN_RAINDROP -> PATTERN_RAINDROP
@@ -391,7 +479,7 @@ object MotionConfig {
             dirty = true
         }
 
-        val rawArea = prefs.getString(KEY_AREA_MODE, AREA_FULL) ?: AREA_FULL
+        val rawArea = safeGetString(prefs, KEY_AREA_MODE, AREA_FULL)
         val areaMode = when (rawArea) {
             AREA_SIDES -> AREA_SIDES
             AREA_FULL -> AREA_FULL
@@ -403,7 +491,7 @@ object MotionConfig {
             dirty = true
         }
 
-        val rawDensity = prefs.getString(KEY_DENSITY, DENSITY_NORMAL) ?: DENSITY_NORMAL
+        val rawDensity = safeGetString(prefs, KEY_DENSITY, DENSITY_NORMAL)
         val density = when (rawDensity) {
             DENSITY_LOW, DENSITY_NORMAL, DENSITY_HIGH -> rawDensity
             else -> DENSITY_NORMAL
@@ -414,11 +502,11 @@ object MotionConfig {
         }
 
         val spreadPercent = if (prefs.contains(KEY_SPREAD_PERCENT)) {
-            prefs.getInt(KEY_SPREAD_PERCENT, DEFAULT_SPREAD).coerceIn(MIN_SPREAD, MAX_SPREAD)
+            safeGetInt(prefs, KEY_SPREAD_PERCENT, DEFAULT_SPREAD).coerceIn(MIN_SPREAD, MAX_SPREAD)
         } else {
-            val migrated = when (prefs.getString(KEY_SIDE_COUNT, "dua")) {
-                "satu" -> 12
-                "otomatis" -> 92
+            val migrated = when (safeGetString(prefs, KEY_SIDE_COUNT, "dua").trim().lowercase(Locale.ROOT)) {
+                "satu", "1" -> 12
+                "otomatis", "0", "auto" -> 92
                 else -> DEFAULT_SPREAD
             }
             editor.putInt(KEY_SPREAD_PERCENT, migrated)
@@ -426,7 +514,7 @@ object MotionConfig {
             migrated
         }
 
-        val rawPreset = prefs.getString(KEY_PRESET, PRESET_CAR_MOTO) ?: PRESET_CAR_MOTO
+        val rawPreset = safeGetString(prefs, KEY_PRESET, PRESET_CAR_MOTO)
         val preset = when (rawPreset) {
             PRESET_STOP_GO, PRESET_CAR_MOTO, PRESET_RAIL, PRESET_CUSTOM -> rawPreset
             "halus" -> PRESET_STOP_GO
@@ -439,58 +527,92 @@ object MotionConfig {
             dirty = true
         }
 
-        val rawShape = prefs.getString(KEY_SHAPE, SHAPE_CIRCLE) ?: SHAPE_CIRCLE
+        val rawShape = safeGetString(prefs, KEY_SHAPE, SHAPE_CIRCLE)
         val shape = when (rawShape) {
             SHAPE_CIRCLE, SHAPE_SQUARE, SHAPE_TRIANGLE, SHAPE_DIAMOND, SHAPE_STAR -> rawShape
             else -> SHAPE_CIRCLE
         }
+        if (rawShape != shape) {
+            editor.putString(KEY_SHAPE, shape)
+            dirty = true
+        }
 
-        val rawExtrudeMode = prefs.getString(KEY_EXTRUDE_MODE, EXTRUDE_MODE_IMPULSE) ?: EXTRUDE_MODE_IMPULSE
+        val rawExtrudeMode = safeGetString(prefs, KEY_EXTRUDE_MODE, EXTRUDE_MODE_IMPULSE)
         val extrudeMode = if (rawExtrudeMode == EXTRUDE_MODE_SPEED) EXTRUDE_MODE_SPEED else EXTRUDE_MODE_IMPULSE
+        if (rawExtrudeMode != extrudeMode) {
+            editor.putString(KEY_EXTRUDE_MODE, extrudeMode)
+            dirty = true
+        }
 
-        val rawExtrudeStyle = prefs.getString(KEY_EXTRUDE_STYLE, EXTRUDE_STYLE_SOLID) ?: EXTRUDE_STYLE_SOLID
+        val rawExtrudeStyle = safeGetString(prefs, KEY_EXTRUDE_STYLE, EXTRUDE_STYLE_SOLID)
         val extrudeStyle = if (rawExtrudeStyle == EXTRUDE_STYLE_DASHED) EXTRUDE_STYLE_DASHED else EXTRUDE_STYLE_SOLID
+        if (rawExtrudeStyle != extrudeStyle) {
+            editor.putString(KEY_EXTRUDE_STYLE, extrudeStyle)
+            dirty = true
+        }
 
-        val opacity = prefs.getInt(KEY_OPACITY, DEFAULT_OPACITY).coerceIn(MIN_OPACITY, MAX_OPACITY)
-        val size = prefs.getInt(KEY_SIZE, legacyIntensity).coerceIn(MIN_DOT_SIZE, MAX_DOT_SIZE)
-        val sensitivity = prefs.getInt(KEY_SENSITIVITY, legacyIntensity).coerceIn(MIN_SENSITIVITY, MAX_SENSITIVITY)
-        val extrudeEnabled = prefs.getBoolean(KEY_EXTRUDE_ENABLED, false)
-        val extrudeLength = prefs.getInt(KEY_EXTRUDE_LENGTH, DEFAULT_EXTRUDE_LENGTH)
+        val opacity = safeGetInt(prefs, KEY_OPACITY, DEFAULT_OPACITY).coerceIn(MIN_OPACITY, MAX_OPACITY)
+        val size = safeGetInt(prefs, KEY_SIZE, legacyIntensity).coerceIn(MIN_DOT_SIZE, MAX_DOT_SIZE)
+        val sensitivity = safeGetInt(prefs, KEY_SENSITIVITY, legacyIntensity).coerceIn(MIN_SENSITIVITY, MAX_SENSITIVITY)
+        val extrudeEnabled = safeGetBoolean(prefs, KEY_EXTRUDE_ENABLED, false)
+        val extrudeLength = safeGetInt(prefs, KEY_EXTRUDE_LENGTH, DEFAULT_EXTRUDE_LENGTH)
             .coerceIn(MIN_EXTRUDE_LENGTH, MAX_EXTRUDE_LENGTH)
-        val extrudeThickness = prefs.getInt(KEY_EXTRUDE_THICKNESS, DEFAULT_EXTRUDE_THICKNESS)
+        val extrudeThickness = safeGetInt(prefs, KEY_EXTRUDE_THICKNESS, DEFAULT_EXTRUDE_THICKNESS)
             .coerceIn(MIN_EXTRUDE_THICKNESS, MAX_EXTRUDE_THICKNESS)
-        val extrudeIntensity = prefs.getInt(KEY_EXTRUDE_INTENSITY, DEFAULT_EXTRUDE_INTENSITY)
+        val extrudeIntensity = safeGetInt(prefs, KEY_EXTRUDE_INTENSITY, DEFAULT_EXTRUDE_INTENSITY)
             .coerceIn(MIN_EXTRUDE_INTENSITY, MAX_EXTRUDE_INTENSITY)
-        val smartPause = prefs.getBoolean(KEY_SMART_PAUSE, true)
+        val smartPause = safeGetBoolean(prefs, KEY_SMART_PAUSE, true)
 
-        val gpsMaster = prefs.getBoolean(KEY_GPS_MASTER_ENABLED, false)
+        val gpsMaster = safeGetBoolean(prefs, KEY_GPS_MASTER_ENABLED, false)
         val autoStart = gpsMaster
-        val edgePillEnabled = prefs.getBoolean(KEY_EDGE_PILL_ENABLED, true)
-        val rawPillSide = prefs.getString(KEY_EDGE_PILL_SIDE, EDGE_PILL_RIGHT) ?: EDGE_PILL_RIGHT
+        val edgePillEnabled = safeGetBoolean(prefs, KEY_EDGE_PILL_ENABLED, true)
+        val rawPillSide = safeGetString(prefs, KEY_EDGE_PILL_SIDE, EDGE_PILL_RIGHT)
         val edgePillSide = if (rawPillSide == EDGE_PILL_LEFT) EDGE_PILL_LEFT else EDGE_PILL_RIGHT
-        val edgePillY = prefs.getInt(KEY_EDGE_PILL_Y_PERCENT, DEFAULT_EDGE_PILL_Y)
+        if (rawPillSide != edgePillSide) {
+            editor.putString(KEY_EDGE_PILL_SIDE, edgePillSide)
+            dirty = true
+        }
+        val edgePillY = safeGetInt(prefs, KEY_EDGE_PILL_Y_PERCENT, DEFAULT_EDGE_PILL_Y)
             .coerceIn(MIN_EDGE_PILL_Y, MAX_EDGE_PILL_Y)
-        val smoothnessEnabled = prefs.getBoolean(KEY_SMOOTHNESS_ENABLED, true)
-        val rawPreviewTheme = prefs.getString(KEY_PREVIEW_THEME, PREVIEW_THEME_MIDNIGHT) ?: PREVIEW_THEME_MIDNIGHT
+        val smoothnessEnabled = safeGetBoolean(prefs, KEY_SMOOTHNESS_ENABLED, true)
+        val rawPreviewTheme = safeGetString(prefs, KEY_PREVIEW_THEME, PREVIEW_THEME_MIDNIGHT)
         val previewTheme = if (rawPreviewTheme == PREVIEW_THEME_OBSIDIAN) PREVIEW_THEME_OBSIDIAN else PREVIEW_THEME_MIDNIGHT
-        val previewDark = prefs.getBoolean(KEY_PREVIEW_DARK, true)
+        if (rawPreviewTheme != previewTheme) {
+            editor.putString(KEY_PREVIEW_THEME, previewTheme)
+            dirty = true
+        }
+        val previewDark = safeGetBoolean(prefs, KEY_PREVIEW_DARK, true)
 
         if (schema < CURRENT_SCHEMA_VERSION) {
             editor.putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
+            editor.putInt(KEY_COLOR, dotColor)
             editor.putFloat(KEY_DOT_HUE, dotHue)
             editor.putFloat(KEY_DOT_SAT, dotSat)
             editor.putFloat(KEY_DOT_VAL, dotVal)
+            editor.putInt(KEY_OPACITY, opacity)
+            editor.putInt(KEY_SIZE, size)
+            editor.putInt(KEY_SENSITIVITY, sensitivity)
+            editor.putString(KEY_PRESET, preset)
+            editor.putString(KEY_PATTERN, pattern)
+            editor.putString(KEY_AREA_MODE, areaMode)
+            editor.putString(KEY_DENSITY, density)
+            editor.putInt(KEY_SPREAD_PERCENT, spreadPercent)
+            editor.putString(KEY_SHAPE, shape)
+            editor.putBoolean(KEY_EXTRUDE_ENABLED, extrudeEnabled)
+            editor.putString(KEY_EXTRUDE_MODE, extrudeMode)
             editor.putString(KEY_EXTRUDE_STYLE, extrudeStyle)
             editor.putInt(KEY_EXTRUDE_LENGTH, extrudeLength)
             editor.putInt(KEY_EXTRUDE_THICKNESS, extrudeThickness)
-            if (!prefs.contains(KEY_GPS_MASTER_ENABLED)) editor.putBoolean(KEY_GPS_MASTER_ENABLED, gpsMaster)
-            if (!prefs.contains(KEY_EDGE_PILL_ENABLED)) editor.putBoolean(KEY_EDGE_PILL_ENABLED, edgePillEnabled)
-            if (!prefs.contains(KEY_EDGE_PILL_SIDE)) editor.putString(KEY_EDGE_PILL_SIDE, edgePillSide)
-            if (!prefs.contains(KEY_EDGE_PILL_Y_PERCENT)) editor.putInt(KEY_EDGE_PILL_Y_PERCENT, edgePillY)
-            if (!prefs.contains(KEY_SMOOTHNESS_ENABLED)) editor.putBoolean(KEY_SMOOTHNESS_ENABLED, smoothnessEnabled)
-            if (!prefs.contains(KEY_PREVIEW_THEME)) editor.putString(KEY_PREVIEW_THEME, previewTheme)
-            if (!prefs.contains(KEY_PREVIEW_DARK)) editor.putBoolean(KEY_PREVIEW_DARK, previewDark)
+            editor.putInt(KEY_EXTRUDE_INTENSITY, extrudeIntensity)
+            editor.putBoolean(KEY_SMART_PAUSE, smartPause)
+            editor.putBoolean(KEY_GPS_MASTER_ENABLED, gpsMaster)
             editor.putBoolean(KEY_AUTO_START, autoStart)
+            editor.putBoolean(KEY_EDGE_PILL_ENABLED, edgePillEnabled)
+            editor.putString(KEY_EDGE_PILL_SIDE, edgePillSide)
+            editor.putInt(KEY_EDGE_PILL_Y_PERCENT, edgePillY)
+            editor.putBoolean(KEY_SMOOTHNESS_ENABLED, smoothnessEnabled)
+            editor.putString(KEY_PREVIEW_THEME, previewTheme)
+            editor.putBoolean(KEY_PREVIEW_DARK, previewDark)
             dirty = true
         }
         if (dirty) editor.apply()
@@ -536,7 +658,8 @@ object MotionConfig {
     }
 
     fun effectiveScale(sizeScale: Float): Float {
-        val clamped = sizeScale.coerceIn(0.4f, 5.0f)
+        val safe = if (sizeScale.isFinite()) sizeScale else 1f
+        val clamped = safe.coerceIn(0.4f, 5.0f)
         return if (clamped <= 1.5f) clamped else 1.5f + (clamped - 1.5f) * 0.42f
     }
 
@@ -550,6 +673,10 @@ object MotionConfig {
         sizeScale: Float,
         pxPerDp: Float
     ): Pair<Float, Float> {
+        val safeW = if (usableW.isFinite()) usableW.coerceAtLeast(0f) else 0f
+        val safeH = if (usableH.isFinite()) usableH.coerceAtLeast(0f) else 0f
+        val safePxPerDp = if (pxPerDp.isFinite()) pxPerDp.coerceAtLeast(0.5f) else 1f
+
         val t = spreadFraction(spreadPercent)
         val eff = effectiveScale(sizeScale)
         val extraDp = (eff - 1.5f).coerceAtLeast(0f) * 3.5f
@@ -595,19 +722,20 @@ object MotionConfig {
             maxHorizFrac = 0.23f
         }
 
-        val sidePx = (usableW * sideFrac + extraDp * pxPerDp)
-            .coerceAtLeast(minSideDp * pxPerDp)
-            .coerceAtMost(usableW * maxSideFrac)
-        val horizPx = (usableH * horizFrac + extraDp * 0.7f * pxPerDp)
-            .coerceAtLeast(minHorizDp * pxPerDp)
-            .coerceAtMost(usableH * maxHorizFrac)
+        val sidePx = (safeW * sideFrac + extraDp * safePxPerDp)
+            .coerceAtLeast(minSideDp * safePxPerDp)
+            .coerceAtMost(safeW * maxSideFrac)
+        val horizPx = (safeH * horizFrac + extraDp * 0.7f * safePxPerDp)
+            .coerceAtLeast(minHorizDp * safePxPerDp)
+            .coerceAtMost(safeH * maxHorizFrac)
         return sidePx to horizPx
     }
 
-    fun colorToHex(color: Int): String = String.format("#%06X", 0xFFFFFF and color)
+    fun colorToHex(color: Int): String = String.format(Locale.ROOT, "#%06X", 0xFFFFFF and color)
 
     fun buildShapePathInto(path: Path, rect: RectF, shapeMode: String, radius: Float) {
         path.reset()
+        if (!radius.isFinite() || radius <= 0.01f) return
         when (shapeMode) {
             SHAPE_SQUARE -> {
                 val c = radius * 0.28f
@@ -833,6 +961,13 @@ internal object SmoothExtrudeRenderer {
             state.reset()
             return
         }
+        if (
+            !dxPx.isFinite() || !dyPx.isFinite() ||
+            !vxPx.isFinite() || !vyPx.isFinite() ||
+            !dtSec.isFinite() || !density.isFinite()
+        ) {
+            return
+        }
 
         val dt = dtSec.coerceIn(0.001f, 0.05f)
         val safeDensity = density.coerceAtLeast(0.08f)
@@ -878,13 +1013,13 @@ internal object SmoothExtrudeRenderer {
             ((impulseMag - impulseThresholdPx) / (impulseMaxPx - impulseThresholdPx)).coerceIn(0f, 1f)
         }
 
-        val targetEnergy = if (rawEnergy > 0f) rawEnergy.pow(0.68f) else 0f
+        val targetEnergy = if (rawEnergy.isFinite() && rawEnergy > 0f) rawEnergy.pow(0.68f) else 0f
         val attackRate = if (mode == MotionConfig.EXTRUDE_MODE_IMPULSE) 14f else 11f
         val releaseRate = if (mode == MotionConfig.EXTRUDE_MODE_IMPULSE) 5.8f else 5.0f
         val rate = if (targetEnergy > state.energy) attackRate else releaseRate
 
         state.energy += (targetEnergy - state.energy) * (1f - exp(-dt * rate))
-        if (state.energy < 0.008f) state.energy = 0f
+        if (!state.energy.isFinite() || state.energy < 0.008f) state.energy = 0f
 
         for (i in 0 until state.count) {
             val s = state.slotAt(i)
@@ -895,7 +1030,7 @@ internal object SmoothExtrudeRenderer {
         state.timeSincePushSec += dt
 
         val frameDist = hypot(dxPx, dyPx)
-        if (frameDist > 0.05f * safeDensity) {
+        if (frameDist.isFinite() && frameDist > 0.05f * safeDensity) {
             val nx = dxPx / frameDist
             val ny = dyPx / frameDist
             val turned = (state.lastMoveDirX != 0f || state.lastMoveDirY != 0f) &&
@@ -967,7 +1102,7 @@ internal object SmoothExtrudeRenderer {
 
         val maxTailPx = (18f + 78f * lengthNorm) * safeDensity * (0.45f + 0.55f * intensity)
         val effectiveLen = minOf(totalArcLen, maxTailPx) * state.energy.pow(0.40f)
-        if (effectiveLen <= 0.5f * safeDensity) {
+        if (!effectiveLen.isFinite() || effectiveLen <= 0.5f * safeDensity) {
             state.hasRenderablePath = false
             state.stampCount = 0
             state.effectiveTailLenPx = 0f
@@ -1008,7 +1143,7 @@ internal object SmoothExtrudeRenderer {
         targetLenPx: Float
     ) {
         path.reset()
-        if (targetLenPx <= 0.05f || state.count == 0) return
+        if (!targetLenPx.isFinite() || targetLenPx <= 0.05f || state.count == 0) return
 
         path.moveTo(0f, 0f)
         var px = 0f
@@ -1037,7 +1172,7 @@ internal object SmoothExtrudeRenderer {
             }
 
             val segLen = hypot(cx - px, cy - py)
-            if (segLen > 0.0001f) {
+            if (segLen.isFinite() && segLen > 0.0001f) {
                 if (accLen + segLen >= targetLenPx) {
                     val f = ((targetLenPx - accLen) / segLen).coerceIn(0f, 1f)
                     path.lineTo(px + (cx - px) * f, py + (cy - py) * f)
@@ -1061,7 +1196,7 @@ internal object SmoothExtrudeRenderer {
         thicknessNorm: Float
     ) {
         state.stampCount = 0
-        if (targetLenPx <= 0.5f || state.count == 0) return
+        if (!targetLenPx.isFinite() || targetLenPx <= 0.5f || state.count == 0) return
 
         val minStep = (1.6f + 0.8f * thicknessNorm) * safeDensity
         val stepLen = maxOf(targetLenPx / SmoothExtrudeState.MAX_STAMPS.toFloat(), minStep)
@@ -1092,7 +1227,7 @@ internal object SmoothExtrudeRenderer {
             }
 
             val segLen = hypot(cx - px, cy - py)
-            if (segLen > 0.0001f) {
+            if (segLen.isFinite() && segLen > 0.0001f) {
                 while (accLen + segLen >= nextDist && nextDist <= targetLenPx && state.stampCount < SmoothExtrudeState.MAX_STAMPS) {
                     val f = ((nextDist - accLen) / segLen).coerceIn(0f, 1f)
                     val idx = state.stampCount
@@ -1134,6 +1269,14 @@ internal object SmoothExtrudeRenderer {
         thicknessPercent: Int
     ) {
         if (!enabled || !state.hasRenderablePath || state.energy <= 0.008f || dotAlphaInt < 3) return
+        if (
+            !dotX.isFinite() || !dotY.isFinite() ||
+            !dotRadiusPx.isFinite() || dotRadiusPx <= 0.01f ||
+            !dotLifeAlpha.isFinite() || !dotRotDeg.isFinite() ||
+            !density.isFinite()
+        ) {
+            return
+        }
 
         val safeDensity = density.coerceAtLeast(0.08f)
         val intensity = intensityPercent.coerceIn(
@@ -1170,6 +1313,7 @@ internal object SmoothExtrudeRenderer {
             for (i in 0 until state.stampCount) {
                 val sx = state.stampX[i]
                 val sy = state.stampY[i]
+                if (!sx.isFinite() || !sy.isFinite()) continue
                 if (hypot(sx - lastX, sy - lastY) < minGapPx) continue
                 lastX = sx
                 lastY = sy
