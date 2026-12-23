@@ -44,9 +44,9 @@ class MotionTileService : TileService() {
     }
 
     private fun toggleOverlay() {
-        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+            val prefs = getSharedPreferences(MotionOverlayService.PREFS_NAME, Context.MODE_PRIVATE)
 
-        if (MainActivity.isRunning) {
+        if (MotionOverlayService.isRunning) {
             if (MotionOverlayService.isPaused) {
                 // Jika sedang dijeda dari notifikasi, tap tile langsung melanjutkan
                 val resumeIntent = Intent(this, MotionOverlayService::class.java).apply {
@@ -71,7 +71,7 @@ class MotionTileService : TileService() {
                 } catch (_: Throwable) {
                     stopService(Intent(this, MotionOverlayService::class.java))
                 }
-                MainActivity.isRunning = false
+                MotionOverlayService.isRunning = false
                 MotionOverlayService.isPaused = false
             }
             updateTile()
@@ -92,7 +92,7 @@ class MotionTileService : TileService() {
 
         try {
             startForegroundService(Intent(this, MotionOverlayService::class.java))
-            MainActivity.isRunning = true
+            MotionOverlayService.isRunning = true
             MotionOverlayService.isPaused = false
         } catch (_: Throwable) {
             openMainApp()
@@ -104,13 +104,13 @@ class MotionTileService : TileService() {
         val tile = qsTile ?: return
         val hasOverlay = Settings.canDrawOverlays(this)
         when {
-            MainActivity.isRunning && MotionOverlayService.isPaused -> {
+            MotionOverlayService.isRunning && MotionOverlayService.isPaused -> {
                 tile.state = Tile.STATE_INACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     tile.subtitle = "Dijeda"
                 }
             }
-            MainActivity.isRunning -> {
+            MotionOverlayService.isRunning -> {
                 tile.state = Tile.STATE_ACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     tile.subtitle = "Aktif"
