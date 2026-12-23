@@ -458,6 +458,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener, C
                 rawYaw = event.values[2]
             }
         }
+    }
 
     private fun unregisterSensors() {
         sensorManager.unregisterListener(this)
