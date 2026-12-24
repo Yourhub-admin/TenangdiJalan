@@ -129,8 +129,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settings: MotionConfig.MotionSettings
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Extra prefs (dikelola bersama MotionOverlayService)
-    private var autoStartEnabled = true
+    // Extra prefs independen (dikelola bersama MotionOverlayService)
+    private var autoStartEnabled = false
     private var edgePillSizePercent = MotionOverlayService.DEFAULT_EDGE_PILL_SIZE
     private var edgePillOpacityPercent = MotionOverlayService.DEFAULT_EDGE_PILL_OPACITY
     private var autoStopEnabled = true
@@ -239,7 +239,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sbExtrudeIntensity: SeekBar
     private lateinit var valExtrudeIntensity: TextView
 
-    // Card 4: GPS & Edge Pill
+    // Card 4: GPS & Edge Pill (semua switch dipisah & independen)
     private lateinit var swGpsMaster: Switch
     private lateinit var swAutoStart: Switch
     private lateinit var swEdgePill: Switch
@@ -369,7 +369,7 @@ class MainActivity : AppCompatActivity() {
                     scheduleStyleBroadcast(immediate = true)
                     Toast.makeText(this, "Izin lokasi aktif", Toast.LENGTH_SHORT).show()
                 } else {
-                    Toast.makeText(this, "Izin lokasi dibutuhkan untuk GPS & Edge Pill", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Izin lokasi dibutuhkan untuk fitur GPS yang aktif", Toast.LENGTH_SHORT).show()
                 }
             }
             REQ_NOTIFICATION -> {
@@ -383,7 +383,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadAllPrefs() {
         settings = MotionConfig.loadAndMigrate(prefs)
-        autoStartEnabled = prefs.getBoolean(MotionConfig.KEY_AUTO_START, settings.gpsMasterEnabled)
+        // Dipisah dari settings.gpsMasterEnabled agar switch benar-benar independen
+        autoStartEnabled = prefs.getBoolean(MotionConfig.KEY_AUTO_START, false)
 
         edgePillSizePercent = prefs.getInt(
             MotionOverlayService.KEY_EDGE_PILL_SIZE,
@@ -1276,7 +1277,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- Card 4: GPS Adaptif & Edge Speed Pill ---
+    // --- Card 4: GPS Adaptif & Edge Speed Pill (semua switch dipisah & independen) ---
     private fun buildGpsCard(): View {
         return buildAccordionCard(
             prefKey = UI_CARD_GPS,
@@ -1286,21 +1287,14 @@ class MainActivity : AppCompatActivity() {
         ) { body ->
             val (masterRow, masterSw) = buildSwitchRow(
                 title = "GPS Master",
-                subtitle = "Aktifkan kecepatan live & pencatatan skor perjalanan"
+                subtitle = "Baca data lokasi & kecepatan GPS live secara mandiri"
             ) { checked ->
                 if (!isBindingUi) {
                     updatePrefsAndReload {
                         putBoolean(MotionConfig.KEY_GPS_MASTER_ENABLED, checked)
-                        if (!checked) {
-                            putBoolean(MotionConfig.KEY_AUTO_START, false)
-                        }
                     }
-                    val prevBind = isBindingUi
-                    isBindingUi = true
-                    swAutoStart.isChecked = autoStartEnabled
-                    isBindingUi = prevBind
-                    if (checked && !hasLocationPermission()) {
-                        requestLocationPermission()
+                    if (checked) {
+                        promptLocationPermissionIfNeeded()
                     }
                     updatePowerHint()
                     refreshServiceStatusAndPermissions()
@@ -1310,6 +1304,11 @@ class MainActivity : AppCompatActivity() {
             swGpsMaster = masterSw
             body.addView(masterRow)
             body.addView(spacerV(10))
+            body.addView(
+                View(this).apply { setBackgroundColor(COL_BORDER) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+            )
+            body.addView(spacerV(10))
 
             val (autoRow, autoSw) = buildSwitchRow(
                 title = "Bangun Otomatis (Auto-Start)",
@@ -1317,19 +1316,33 @@ class MainActivity : AppCompatActivity() {
             ) { checked ->
                 if (!isBindingUi) {
                     updatePrefsAndReload { putBoolean(MotionConfig.KEY_AUTO_START, checked) }
+                    if (checked) {
+                        promptLocationPermissionIfNeeded()
+                    }
+                    updatePowerHint()
+                    refreshServiceStatusAndPermissions()
                 }
             }
             swAutoStart = autoSw
             body.addView(autoRow)
             body.addView(spacerV(10))
+            body.addView(
+                View(this).apply { setBackgroundColor(COL_BORDER) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+            )
+            body.addView(spacerV(10))
 
             val (pillRow, pillSw) = buildSwitchRow(
                 title = "Tampilkan Edge Speed Pill",
-                subtitle = "Indikator km/j kecil di tepi layar"
+                subtitle = "Indikator km/j kecil di tepi layar (independen)"
             ) { checked ->
                 if (!isBindingUi) {
                     updatePrefsAndReload { putBoolean(MotionConfig.KEY_EDGE_PILL_ENABLED, checked) }
+                    if (checked) {
+                        promptLocationPermissionIfNeeded()
+                    }
                     bindGpsEnabledState()
+                    refreshServiceStatusAndPermissions()
                 }
             }
             swEdgePill = pillSw
@@ -1445,7 +1458,12 @@ class MainActivity : AppCompatActivity() {
             valSoftPauseMin = spmTv
             softPauseRowContainer.addView(spmRow)
             body.addView(softPauseRowContainer)
-            body.addView(spacerV(12))
+            body.addView(spacerV(10))
+            body.addView(
+                View(this).apply { setBackgroundColor(COL_BORDER) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+            )
+            body.addView(spacerV(10))
 
             val (asRow, asSw) = buildSwitchRow(
                 title = "Matikan Otomatis (Auto-Stop)",
@@ -1497,10 +1515,14 @@ class MainActivity : AppCompatActivity() {
         ) { body ->
             val (smRow, smSw) = buildSwitchRow(
                 title = "Catat Skor Kehalusan",
-                subtitle = "Simpan riwayat perjalanan saat GPS Master aktif"
+                subtitle = "Simpan riwayat perjalanan secara mandiri"
             ) { checked ->
                 if (!isBindingUi) {
                     updatePrefsAndReload { putBoolean(MotionConfig.KEY_SMOOTHNESS_ENABLED, checked) }
+                    if (checked) {
+                        promptLocationPermissionIfNeeded()
+                    }
+                    refreshServiceStatusAndPermissions()
                 }
             }
             swSmoothness = smSw
@@ -1713,20 +1735,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindGpsEnabledState() {
-        val gpsOn = settings.gpsMasterEnabled
-        swAutoStart.isEnabled = gpsOn
-        swAutoStart.alpha = if (gpsOn) 1f else 0.5f
-        swEdgePill.isEnabled = gpsOn
-        swEdgePill.alpha = if (gpsOn) 1f else 0.5f
-        setContainerEnabled(pillControlsContainer, gpsOn && settings.edgePillEnabled)
+        // Semua switch GPS berdiri sendiri; hanya kontrol sub-opsi pill yang mengikuti swEdgePill
+        swAutoStart.isEnabled = true
+        swAutoStart.alpha = 1f
+        swEdgePill.isEnabled = true
+        swEdgePill.alpha = 1f
+        setContainerEnabled(pillControlsContainer, settings.edgePillEnabled)
     }
 
     private fun updatePowerHint() {
         val isConflict = autoStopEnabled && settings.smartPauseEnabled &&
-            !settings.gpsMasterEnabled && autoStopMinutes <= softPauseMinutes
+            !autoStartEnabled && autoStopMinutes <= softPauseMinutes
         val msg = when {
-            autoStopEnabled && settings.gpsMasterEnabled ->
-                "Catatan: Auto-Stop nggak mematikan service saat GPS Master aktif supaya standby kendaraan tetap siaga."
+            autoStopEnabled && autoStartEnabled ->
+                "Catatan: Auto-Start aktif — Auto-Stop mengikuti status standby kendaraan."
             isConflict ->
                 "Perhatian: Waktu Auto-Stop ($autoStopMinutes mnt) lebih cepat atau sama dengan Jeda Otomatis ($softPauseMinutes mnt)."
             else ->
@@ -1754,18 +1776,16 @@ class MainActivity : AppCompatActivity() {
         }
         setTextIfChanged(sumExtrude, extrudeTxt)
 
-        val gpsTxt = when {
-            !settings.gpsMasterEnabled -> "GPS Master nonaktif"
-            !settings.edgePillEnabled -> {
-                val autoTag = if (autoStartEnabled) "Auto-Start on" else "Auto-Start off"
-                "GPS aktif · $autoTag · Pill off"
-            }
-            else -> {
-                val side = if (settings.edgePillSide == MotionConfig.EDGE_PILL_LEFT) "Kiri" else "Kanan"
-                "GPS aktif · Pill $side ($edgePillSizePercent% · $edgePillOpacityPercent%)"
-            }
+        val gpsParts = mutableListOf<String>()
+        gpsParts.add(if (settings.gpsMasterEnabled) "GPS on" else "GPS off")
+        gpsParts.add(if (autoStartEnabled) "Auto on" else "Auto off")
+        if (settings.edgePillEnabled) {
+            val side = if (settings.edgePillSide == MotionConfig.EDGE_PILL_LEFT) "Kiri" else "Kanan"
+            gpsParts.add("Pill $side ($edgePillSizePercent% · $edgePillOpacityPercent%)")
+        } else {
+            gpsParts.add("Pill off")
         }
-        setTextIfChanged(sumGps, gpsTxt)
+        setTextIfChanged(sumGps, gpsParts.joinToString(" · "))
 
         val pauseTxt = if (settings.smartPauseEnabled) "Jeda ${softPauseMinutes}m" else "Jeda off"
         val stopTxt = if (autoStopEnabled) "Stop ${autoStopMinutes}m" else "Stop off"
@@ -2011,6 +2031,12 @@ class MainActivity : AppCompatActivity() {
         setTextIfChanged(permNotifStatus, if (notifOk) "Diizinkan" else "Belum Aktif")
         permNotifStatus.setTextColor(if (notifOk) COL_SUCCESS else COL_TEXT_SECONDARY)
 
+        val activeGpsFeatures = mutableListOf<String>()
+        if (settings.gpsMasterEnabled) activeGpsFeatures.add("GPS Master")
+        if (autoStartEnabled) activeGpsFeatures.add("Auto-Start")
+        if (settings.edgePillEnabled) activeGpsFeatures.add("Edge Pill")
+        if (settings.smoothnessEnabled) activeGpsFeatures.add("Skor Kehalusan")
+
         when {
             !cachedOverlayGranted -> {
                 permissionBanner.visibility = View.VISIBLE
@@ -2018,9 +2044,12 @@ class MainActivity : AppCompatActivity() {
                 setTextIfChanged(permissionBannerBtn, "Aktifkan")
                 permissionBannerBtn.setOnClickListener { openOverlayPermissionSettings() }
             }
-            settings.gpsMasterEnabled && !locOk -> {
+            activeGpsFeatures.isNotEmpty() && !locOk -> {
                 permissionBanner.visibility = View.VISIBLE
-                setTextIfChanged(permissionBannerText, "GPS Master nyala — kasih izin lokasi biar kecepatan akurat.")
+                setTextIfChanged(
+                    permissionBannerText,
+                    "${activeGpsFeatures.joinToString(", ")} aktif — kasih izin lokasi biar pembacaan akurat."
+                )
                 setTextIfChanged(permissionBannerBtn, "Izinkan")
                 permissionBannerBtn.setOnClickListener { requestLocationPermission() }
             }
@@ -2072,6 +2101,22 @@ class MainActivity : AppCompatActivity() {
             startActivity(intent)
         } catch (_: Throwable) {
             Toast.makeText(this, "Buka Pengaturan > Aplikasi > TenangdiJalan > Izin", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun promptLocationPermissionIfNeeded() {
+        if (hasLocationPermission()) return
+        val alreadyAsked = prefs.getBoolean(UI_LOC_PERM_REQUESTED, false)
+        val shouldShowRationale =
+            ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.ACCESS_FINE_LOCATION) ||
+                ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (!alreadyAsked || shouldShowRationale) {
+            prefs.edit().putBoolean(UI_LOC_PERM_REQUESTED, true).apply()
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                REQ_LOCATION
+            )
         }
     }
 
