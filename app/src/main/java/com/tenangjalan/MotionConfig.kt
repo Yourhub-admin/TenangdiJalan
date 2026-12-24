@@ -71,6 +71,7 @@ object MotionConfig {
     const val PRESET_CUSTOM = "kustom"
 
     // Pola gerak
+    const val PATTERN_STANDARD = "standar"
     const val PATTERN_DYNAMIC = "dynamic"
     const val PATTERN_RAINDROP = "rintik"
 
@@ -78,7 +79,7 @@ object MotionConfig {
     const val AREA_SIDES = "pinggir"
     const val AREA_FULL = "full"
 
-    // Jumlah rintik
+    // Jumlah rintik / satelit
     const val DENSITY_LOW = "sedikit"
     const val DENSITY_NORMAL = "normal"
     const val DENSITY_HIGH = "banyak"
@@ -469,6 +470,7 @@ object MotionConfig {
 
         val rawPattern = safeGetString(prefs, KEY_PATTERN, PATTERN_RAINDROP)
         val pattern = when (rawPattern) {
+            PATTERN_STANDARD -> PATTERN_STANDARD
             PATTERN_DYNAMIC -> PATTERN_DYNAMIC
             PATTERN_RAINDROP -> PATTERN_RAINDROP
             "regular" -> PATTERN_RAINDROP
