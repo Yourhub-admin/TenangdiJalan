@@ -4,717 +4,1391 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import java.util.Locale
-import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.max
-import kotlin.math.min
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.random.Random
 
 object MotionConfig {
+    const val PREFS_NAME = "tenangjalan_prefs"
+    private const val KEY_SCHEMA_VERSION = "schema_version"
+    private const val CURRENT_SCHEMA_VERSION = 3
 
-    // SharedPreferences & Schema
-    const val PREFS_NAME = "tenang_jalan_prefs"
-    const val SCHEMA_VERSION = 2
+    const val ACTION_UPDATE_STYLE = "com.tenangjalan.UPDATE_STYLE"
+    const val ACTION_TOGGLE_PAUSE = "com.tenangjalan.ACTION_TOGGLE_PAUSE"
+    const val ACTION_STOP_SERVICE = "com.tenangjalan.ACTION_STOP_SERVICE"
+    const val ACTION_TRIP_HISTORY_UPDATED = "com.tenangjalan.TRIP_HISTORY_UPDATED"
 
-    // Service Actions (single source of truth lintas Activity, Service, & Tile)
-    const val ACTION_START = "com.tenangjalan.action.START"
-    const val ACTION_STOP = "com.tenangjalan.action.STOP"
-    const val ACTION_TOGGLE = "com.tenangjalan.action.TOGGLE"
-    const val ACTION_RELOAD_SETTINGS = "com.tenangjalan.action.RELOAD_SETTINGS"
-    const val ACTION_STATE_CHANGED = "com.tenangjalan.action.STATE_CHANGED"
-    const val EXTRA_IS_RUNNING = "extra_is_running"
-
-    // Default Values
-    const val DEFAULT_COLOR: Int = 0xFFFFFFFF.toInt()
-    const val DEFAULT_DOT_SIZE_PERCENT = 100
-    const val MIN_DOT_SIZE_PERCENT = 50
-    const val MAX_DOT_SIZE_PERCENT = 350
-
-    // Preference Keys
-    const val KEY_SCHEMA_VERSION = "schema_version"
-    const val KEY_SERVICE_RUNNING = "service_running"
-    const val KEY_PRESET = "preset"
-    const val KEY_VEHICLE_PROFILE = "vehicle_profile"
-    const val KEY_SENSITIVITY = "sensitivity"
-    const val KEY_GAIN = "gain"
-    const val KEY_DAMPING = "damping"
+    // SharedPreferences Keys (v1–v2)
     const val KEY_COLOR = "dot_color"
+    const val KEY_DOT_HUE = "dot_hue"
+    const val KEY_DOT_SAT = "dot_sat"
+    const val KEY_DOT_VAL = "dot_val"
+    const val KEY_INTENSITY = "dot_intensity" // Legacy v1.x fallback
     const val KEY_OPACITY = "dot_opacity"
-    const val KEY_SIZE = "dot_size_percent"
-    const val KEY_EDGE_MODE = "edge_mode"
-    const val KEY_SIDE_DOT_COUNT = "side_dot_count"
+    const val KEY_SIZE = "dot_size"
+    const val KEY_SENSITIVITY = "dot_sensitivity"
+    const val KEY_PRESET = "motion_preset"
+    const val KEY_PATTERN = "dot_pattern"
+    const val KEY_AREA_MODE = "dot_area_mode"
     const val KEY_DENSITY = "dot_density"
-    const val KEY_DOT_SHAPE = "dot_shape"
-    const val KEY_PATTERN_MODE = "pattern_mode"
-    const val KEY_STAGGER_CYCLE_SEC = "stagger_cycle_sec"
-    const val KEY_CLUSTER_SIZE = "cluster_size"
+    const val KEY_SIDE_COUNT = "side_dot_count" // Legacy v1.2.0 fallback
+    const val KEY_SPREAD_PERCENT = "dot_spread_percent"
+    const val KEY_SHAPE = "dot_shape"
+    const val KEY_EXTRUDE_ENABLED = "extrude_enabled"
     const val KEY_EXTRUDE_MODE = "extrude_mode"
+    const val KEY_EXTRUDE_STYLE = "extrude_style"
+    const val KEY_EXTRUDE_LENGTH = "extrude_length"
+    const val KEY_EXTRUDE_THICKNESS = "extrude_thickness"
     const val KEY_EXTRUDE_INTENSITY = "extrude_intensity"
-    const val KEY_SENSOR_MODE = "sensor_mode"
+    const val KEY_SMART_PAUSE = "smart_pause_enabled"
+    const val KEY_AUTO_START = "auto_start_vehicle" // Legacy v2, disatukan di bawah GPS Master v3
+    const val KEY_SERVICE_ENABLED = "service_enabled"
+    const val KEY_PAUSED = "service_paused"
+
+    // SharedPreferences Keys (v3 — Fase 2)
     const val KEY_GPS_MASTER_ENABLED = "gps_master_enabled"
-    const val KEY_GPS_PILL_ENABLED = "gps_pill_enabled"
-    const val KEY_GPS_PILL_SIZE = "gps_pill_size_percent"
-    const val KEY_GPS_PILL_OPACITY = "gps_pill_opacity_percent"
-    const val KEY_GPS_PILL_POSITION = "gps_pill_position"
-    const val KEY_GPS_MIN_SPEED_KMH = "gps_min_speed_kmh"
-    const val KEY_SMART_PAUSE_ENABLED = "smart_pause_enabled"
-    const val KEY_SMART_PAUSE_DELAY_SEC = "smart_pause_delay_sec"
-    const val KEY_AUTO_DISABLE_ENABLED = "auto_disable_enabled"
-    const val KEY_AUTO_DISABLE_MINUTES = "auto_disable_minutes"
+    const val KEY_EDGE_PILL_ENABLED = "edge_pill_enabled"
+    const val KEY_EDGE_PILL_SIDE = "edge_pill_side"
+    const val KEY_EDGE_PILL_Y_PERCENT = "edge_pill_y_percent"
+    const val KEY_SMOOTHNESS_ENABLED = "smoothness_enabled"
+    const val KEY_PREVIEW_THEME = "preview_theme"
+    const val KEY_PREVIEW_DARK = "preview_dark"
 
-    enum class MotionPreset(val id: String, val label: String) {
-        HALUS("halus", "Halus"),
-        SEIMBANG("seimbang", "Seimbang"),
-        RESPONSIF("responsif", "Responsif"),
-        CUSTOM("custom", "Kustom");
+    // Profil kendaraan (3+1)
+    const val PRESET_STOP_GO = "stop_n_go"
+    const val PRESET_CAR_MOTO = "car_moto"
+    const val PRESET_RAIL = "rail"
+    const val PRESET_CUSTOM = "kustom"
 
-        companion object {
-            fun fromId(id: String?): MotionPreset =
-                values().firstOrNull { it.id == id } ?: SEIMBANG
-        }
-    }
+    // Pola gerak
+    const val PATTERN_STANDARD = "standard"
+    const val PATTERN_DYNAMIC = "dynamic"
+    const val PATTERN_RAINDROP = "rintik"
 
-    enum class VehicleProfile(val id: String, val label: String) {
-        STOP_GO("stop_go", "Stop & Go"),
-        CAR_MOTO("car_moto", "Mobil / Motor"),
-        RAIL("rail", "Kereta / Bus");
+    // Area dot
+    const val AREA_SIDES = "pinggir"
+    const val AREA_FULL = "full"
 
-        companion object {
-            fun fromId(id: String?): VehicleProfile =
-                values().firstOrNull { it.id == id } ?: CAR_MOTO
-        }
-    }
+    // Jumlah rintik / satelit
+    const val DENSITY_LOW = "sedikit"
+    const val DENSITY_NORMAL = "normal"
+    const val DENSITY_HIGH = "banyak"
 
-    enum class EdgeMode(val id: String, val label: String) {
-        PINGGIR("pinggir", "Pinggir"),
-        TANPA_ATAS("tanpa_atas", "Tanpa Atas"),
-        FULL_SISI("full_sisi", "Full Sisi");
+    // Bentuk titik
+    const val SHAPE_CIRCLE = "circle"
+    const val SHAPE_SQUARE = "square"
+    const val SHAPE_TRIANGLE = "triangle"
+    const val SHAPE_DIAMOND = "diamond"
+    const val SHAPE_STAR = "star"
 
-        companion object {
-            fun fromId(id: String?): EdgeMode =
-                values().firstOrNull { it.id == id } ?: PINGGIR
-        }
-    }
+    // Running extrude
+    const val EXTRUDE_MODE_IMPULSE = "impulse"
+    const val EXTRUDE_MODE_SPEED = "speed"
+    const val EXTRUDE_STYLE_SOLID = "solid"
+    const val EXTRUDE_STYLE_DASHED = "dashed"
 
-    enum class SideDotCount(val id: String, val label: String) {
-        SATU("satu", "1 Titik"),
-        DUA("dua", "2 Titik"),
-        OTOMATIS("otomatis", "Otomatis");
+    // Edge Pill ("Stealth Speed")
+    const val EDGE_PILL_LEFT = "kiri"
+    const val EDGE_PILL_RIGHT = "kanan"
+    const val MIN_EDGE_PILL_Y = 10
+    const val MAX_EDGE_PILL_Y = 85
+    const val DEFAULT_EDGE_PILL_Y = 28
 
-        companion object {
-            fun fromId(id: String?): SideDotCount =
-                values().firstOrNull { it.id == id } ?: OTOMATIS
-        }
-    }
+    // Live Preview Background Themes
+    const val PREVIEW_THEME_MIDNIGHT = "midnight_slate"
+    const val PREVIEW_THEME_OBSIDIAN = "obsidian_teal"
+    const val PREVIEW_LIGHT_START = 0xFFF4F6FA.toInt()
+    const val PREVIEW_LIGHT_END = 0xFFE6ECF5.toInt()
 
-    enum class DotDensity(val id: String, val label: String) {
-        SEDIKIT("sedikit", "Sedikit"),
-        NORMAL("normal", "Normal"),
-        BANYAK("banyak", "Banyak");
+    // Adaptive GPS Polling & Tunnel Handling (single source of truth)
+    const val GPS_MAX_ACCURACY_M = 28f
+    const val GPS_EMA_ALPHA = 0.35f
+    const val GPS_TUNNEL_HOLD_MS = 12_000L
+    const val GPS_SIGNAL_STALE_MS = 8_000L
+    const val GPS_POLL_ACTIVE_MS = 1_500L
+    const val GPS_POLL_ACTIVE_DIST_M = 5f
+    const val GPS_POLL_IDLE_MS = 10_000L
+    const val GPS_POLL_IDLE_DIST_M = 18f
+    const val GPS_POLL_STANDBY_MS = 18_000L
+    const val GPS_POLL_STANDBY_DIST_M = 30f
+    const val GPS_IDLE_DOWNSHIFT_MS = 45_000L
+    const val GPS_AUTO_START_KMH = 10f
 
-        companion object {
-            fun fromId(id: String?): DotDensity =
-                values().firstOrNull { it.id == id } ?: NORMAL
-        }
-    }
+    // Smoothness Score Hysteresis & Storage Rules
+    const val SMOOTH_START_SPEED_KMH = 30f
+    const val SMOOTH_START_HOLD_MS = 4_000L
+    const val SMOOTH_STOP_SPEED_KMH = 5f
+    const val SMOOTH_STOP_HOLD_MS = 6L * 60L * 1000L
+    const val SMOOTH_MIN_DURATION_MS = 3L * 60L * 1000L
+    const val SMOOTH_MIN_DISTANCE_M = 1_000f
+    const val SMOOTH_MAX_HISTORY = 40
 
-    enum class DotShape(val id: String, val label: String) {
-        CIRCLE("circle", "Lingkaran"),
-        ROUNDED_SQUARE("rounded_square", "Kotak"),
-        DIAMOND("diamond", "Berlian"),
-        STAR("star", "Bintang"),
-        CAPSULE("capsule", "Kapsul");
+    // Bounds & Defaults
+    const val MIN_OPACITY = 25
+    const val MAX_OPACITY = 100
+    const val DEFAULT_OPACITY = 68
 
-        companion object {
-            fun fromId(id: String?): DotShape =
-                values().firstOrNull { it.id == id } ?: CIRCLE
-        }
-    }
+    const val MIN_DOT_SIZE = 40
+    const val MAX_DOT_SIZE = 500
+    const val DEFAULT_DOT_SIZE = 100
 
-    enum class PatternMode(val id: String, val label: String) {
-        CONTINUOUS("continuous", "Kontinu"),
-        RAINDROP("raindrop", "Rintik");
+    const val MIN_SENSITIVITY = 40
+    const val MAX_SENSITIVITY = 180
+    const val DEFAULT_SENSITIVITY = 100
 
-        companion object {
-            fun fromId(id: String?): PatternMode =
-                values().firstOrNull { it.id == id } ?: RAINDROP
-        }
-    }
+    const val MIN_SPREAD = 0
+    const val MAX_SPREAD = 100
+    const val DEFAULT_SPREAD = 50
 
-    enum class ExtrudeMode(val id: String, val label: String) {
-        OFF("off", "Mati"),
-        SMOOTH_TRAIL("smooth_trail", "Jejak Halus"),
-        IMPULSE_ONLY("impulse_only", "Impuls Saja");
+    // Aliases kompatibilitas untuk MotionOverlayService
+    const val MIN_SPREAD_PERCENT = MIN_SPREAD
+    const val MAX_SPREAD_PERCENT = MAX_SPREAD
+    const val DEFAULT_SPREAD_PERCENT = DEFAULT_SPREAD
 
-        companion object {
-            fun fromId(id: String?): ExtrudeMode =
-                values().firstOrNull { it.id == id } ?: SMOOTH_TRAIL
-        }
-    }
+    const val MIN_EXTRUDE_LENGTH = 20
+    const val MAX_EXTRUDE_LENGTH = 150
+    const val DEFAULT_EXTRUDE_LENGTH = 65
 
-    enum class SensorMode(val id: String, val label: String) {
-        AUTO("auto", "Otomatis"),
-        LINEAR_ACCELERATION("linear", "Linear Accel"),
-        ACCELEROMETER("accel", "Accelerometer");
+    const val MIN_EXTRUDE_THICKNESS = 20
+    const val MAX_EXTRUDE_THICKNESS = 120
+    const val DEFAULT_EXTRUDE_THICKNESS = 60
 
-        companion object {
-            fun fromId(id: String?): SensorMode =
-                values().firstOrNull { it.id == id } ?: AUTO
-        }
-    }
+    const val MIN_EXTRUDE_INTENSITY = 10
+    const val MAX_EXTRUDE_INTENSITY = 100
+    const val DEFAULT_EXTRUDE_INTENSITY = 60
 
-    enum class GpsPillPosition(val id: String, val label: String) {
-        TOP_CENTER("top_center", "Atas Tengah"),
-        LEFT_MID("left_mid", "Kiri"),
-        RIGHT_MID("right_mid", "Kanan"),
-        BOTTOM_CENTER("bottom_center", "Bawah Tengah");
+    data class PreviewThemePalette(
+        val id: String,
+        val label: String,
+        val startColor: Int,
+        val endColor: Int
+    )
 
-        companion object {
-            fun fromId(id: String?): GpsPillPosition =
-                values().firstOrNull { it.id == id } ?: TOP_CENTER
-        }
+    val previewThemes: List<PreviewThemePalette> = listOf(
+        PreviewThemePalette(
+            id = PREVIEW_THEME_MIDNIGHT,
+            label = "Midnight Slate",
+            startColor = 0xFF0A0F1C.toInt(),
+            endColor = 0xFF131F36.toInt()
+        ),
+        PreviewThemePalette(
+            id = PREVIEW_THEME_OBSIDIAN,
+            label = "Obsidian Teal",
+            startColor = 0xFF090E12.toInt(),
+            endColor = 0xFF102029.toInt()
+        )
+    )
+
+    fun previewThemeById(id: String): PreviewThemePalette =
+        previewThemes.firstOrNull { it.id == id } ?: previewThemes.first()
+
+    fun patternLabel(pattern: String): String = when (pattern) {
+        PATTERN_STANDARD -> "Standar"
+        PATTERN_RAINDROP -> "Rintik"
+        else -> "Dinamis"
     }
 
     data class VehicleProfileTuning(
-        val sensitivity: Float,
-        val gain: Float,
-        val damping: Float,
-        val deadzone: Float,
-        val maxOffsetDp: Float,
-        val defaultMinSpeedKmh: Float
+        val id: String,
+        val label: String,
+        val description: String,
+        val deadzoneX: Float,
+        val deadzoneY: Float,
+        val deadzoneYaw: Float,
+        val gainXDp: Float,
+        val gainYDp: Float,
+        val yawGainDp: Float,
+        val dampingX: Float,
+        val dampingY: Float,
+        val maxSpeedDp: Float,
+        val accelSmoothingRate: Float,
+        val lateralGainScale: Float,
+        val longitudinalGainScale: Float,
+        val rintikTimeScale: Float,
+        val opacity: Int,
+        val size: Int,
+        val sensitivity: Int,
+        val spreadPercent: Int,
+        val areaMode: String,
+        val densityMode: String,
+        val extrudeEnabled: Boolean,
+        val extrudeStyle: String,
+        val extrudeMode: String,
+        val extrudeLength: Int,
+        val extrudeThickness: Int,
+        val extrudeIntensity: Int
+    ) {
+        val accelSmoothRate: Float get() = accelSmoothingRate
+        val raindropTimeScale: Float get() = rintikTimeScale
+    }
+
+    val vehicleProfiles: List<VehicleProfileTuning> = listOf(
+        VehicleProfileTuning(
+            id = PRESET_STOP_GO,
+            label = "Stop & Go",
+            description = "Macet kota · fade cepat, kalem di kecepatan rendah",
+            deadzoneX = 0.22f,
+            deadzoneY = 0.34f,
+            deadzoneYaw = 0.08f,
+            gainXDp = 200f,
+            gainYDp = 140f,
+            yawGainDp = 640f,
+            dampingX = 4.2f,
+            dampingY = 4.2f,
+            maxSpeedDp = 420f,
+            accelSmoothingRate = 18f,
+            lateralGainScale = 0.78f,
+            longitudinalGainScale = 0.90f,
+            rintikTimeScale = 1.25f,
+            opacity = 52,
+            size = 90,
+            sensitivity = 80,
+            spreadPercent = 28,
+            areaMode = AREA_SIDES,
+            densityMode = DENSITY_LOW,
+            extrudeEnabled = true,
+            extrudeStyle = EXTRUDE_STYLE_DASHED,
+            extrudeMode = EXTRUDE_MODE_IMPULSE,
+            extrudeLength = 48,
+            extrudeThickness = 55,
+            extrudeIntensity = 48
+        ),
+        VehicleProfileTuning(
+            id = PRESET_CAR_MOTO,
+            label = "Car / Moto",
+            description = "Mobil & motor · seimbang buat belok & getaran aspal",
+            deadzoneX = 0.16f,
+            deadzoneY = 0.34f,
+            deadzoneYaw = 0.06f,
+            gainXDp = 260f,
+            gainYDp = 160f,
+            yawGainDp = 880f,
+            dampingX = 3.2f,
+            dampingY = 3.2f,
+            maxSpeedDp = 580f,
+            accelSmoothingRate = 26f,
+            lateralGainScale = 1.0f,
+            longitudinalGainScale = 1.0f,
+            rintikTimeScale = 1.0f,
+            opacity = DEFAULT_OPACITY,
+            size = DEFAULT_DOT_SIZE,
+            sensitivity = DEFAULT_SENSITIVITY,
+            spreadPercent = DEFAULT_SPREAD,
+            areaMode = AREA_FULL,
+            densityMode = DENSITY_NORMAL,
+            extrudeEnabled = false,
+            extrudeStyle = EXTRUDE_STYLE_SOLID,
+            extrudeMode = EXTRUDE_MODE_IMPULSE,
+            extrudeLength = DEFAULT_EXTRUDE_LENGTH,
+            extrudeThickness = DEFAULT_EXTRUDE_THICKNESS,
+            extrudeIntensity = DEFAULT_EXTRUDE_INTENSITY
+        ),
+        VehicleProfileTuning(
+            id = PRESET_RAIL,
+            label = "Rail",
+            description = "KRL / MRT · filter getaran rel ketat, fokus maju-mundur",
+            deadzoneX = 0.24f,
+            deadzoneY = 0.20f,
+            deadzoneYaw = 0.10f,
+            gainXDp = 150f,
+            gainYDp = 230f,
+            yawGainDp = 420f,
+            dampingX = 3.6f,
+            dampingY = 2.8f,
+            maxSpeedDp = 520f,
+            accelSmoothingRate = 9.0f,
+            lateralGainScale = 0.35f,
+            longitudinalGainScale = 1.25f,
+            rintikTimeScale = 0.85f,
+            opacity = 62,
+            size = 95,
+            sensitivity = 105,
+            spreadPercent = 45,
+            areaMode = AREA_SIDES,
+            densityMode = DENSITY_NORMAL,
+            extrudeEnabled = true,
+            extrudeStyle = EXTRUDE_STYLE_SOLID,
+            extrudeMode = EXTRUDE_MODE_SPEED,
+            extrudeLength = 75,
+            extrudeThickness = 50,
+            extrudeIntensity = 52
+        )
     )
 
+    fun profileById(id: String): VehicleProfileTuning? =
+        vehicleProfiles.firstOrNull { it.id == id }
+
+    fun physicsForPreset(id: String): VehicleProfileTuning =
+        profileById(id) ?: profileById(PRESET_CAR_MOTO)!!
+
     data class MotionSettings(
-        val preset: MotionPreset = MotionPreset.SEIMBANG,
-        val vehicleProfile: VehicleProfile = VehicleProfile.CAR_MOTO,
-        val sensitivity: Float = 1.0f,
-        val gain: Float = 1.0f,
-        val damping: Float = 0.84f,
-        val colorInt: Int = DEFAULT_COLOR,
-        val opacityPercent: Int = 85,
-        val dotSizePercent: Int = DEFAULT_DOT_SIZE_PERCENT,
-        val edgeMode: EdgeMode = EdgeMode.PINGGIR,
-        val sideDotCount: SideDotCount = SideDotCount.OTOMATIS,
-        val density: DotDensity = DotDensity.NORMAL,
-        val dotShape: DotShape = DotShape.CIRCLE,
-        val patternMode: PatternMode = PatternMode.RAINDROP,
-        val staggerCycleSec: Float = 4.5f,
-        val clusterSize: Int = 2,
-        val extrudeMode: ExtrudeMode = ExtrudeMode.SMOOTH_TRAIL,
-        val extrudeIntensity: Float = 0.65f,
-        val sensorMode: SensorMode = SensorMode.AUTO,
-        val gpsMasterEnabled: Boolean = true,
-        val gpsPillEnabled: Boolean = true,
-        val gpsPillSizePercent: Int = 100,
-        val gpsPillOpacityPercent: Int = 85,
-        val gpsPillPosition: GpsPillPosition = GpsPillPosition.TOP_CENTER,
-        val gpsMinSpeedKmh: Float = 8.0f,
-        val smartPauseEnabled: Boolean = true,
-        val smartPauseDelaySec: Int = 30,
-        val autoDisableEnabled: Boolean = false,
-        val autoDisableMinutes: Int = 15
+        val dotColor: Int,
+        val dotHue: Float,
+        val dotSat: Float,
+        val dotVal: Float,
+        val opacity: Int,
+        val size: Int,
+        val sensitivity: Int,
+        val preset: String,
+        val pattern: String,
+        val areaMode: String,
+        val density: String,
+        val spreadPercent: Int,
+        val shape: String,
+        val extrudeEnabled: Boolean,
+        val extrudeMode: String,
+        val extrudeStyle: String,
+        val extrudeLength: Int,
+        val extrudeThickness: Int,
+        val extrudeIntensity: Int,
+        val smartPauseEnabled: Boolean,
+        val autoStartEnabled: Boolean,
+        val gpsMasterEnabled: Boolean = false,
+        val edgePillEnabled: Boolean = true,
+        val edgePillSide: String = EDGE_PILL_RIGHT,
+        val edgePillYPercent: Int = DEFAULT_EDGE_PILL_Y,
+        val smoothnessEnabled: Boolean = true,
+        val previewTheme: String = PREVIEW_THEME_MIDNIGHT,
+        val previewDark: Boolean = true
     ) {
-        fun effectiveTuning(): VehicleProfileTuning {
-            val base = profileTuning(vehicleProfile)
-            return base.copy(
-                sensitivity = (base.sensitivity * sensitivity).coerceIn(0.25f, 3.0f),
-                gain = (base.gain * gain).coerceIn(0.25f, 3.0f),
-                damping = damping.coerceIn(0.50f, 0.97f)
+        val color: Int get() = dotColor
+        val basePhysics: String get() = preset
+        val patternMode: String get() = pattern
+        val densityMode: String get() = density
+        val shapeMode: String get() = shape
+    }
+
+    private fun safeGetInt(prefs: SharedPreferences, key: String, default: Int): Int {
+        return try {
+            prefs.getInt(key, default)
+        } catch (_: ClassCastException) {
+            when (val raw = prefs.all[key]) {
+                is Float -> if (raw.isFinite()) raw.roundToInt() else default
+                is Double -> if (raw.isFinite()) raw.roundToInt() else default
+                is Number -> raw.toInt()
+                is String -> raw.toIntOrNull()
+                    ?: raw.toFloatOrNull()?.takeIf { it.isFinite() }?.roundToInt()
+                    ?: default
+                else -> default
+            }
+        }
+    }
+
+    private fun safeGetColor(prefs: SharedPreferences, key: String, default: Int): Int {
+        return try {
+            prefs.getInt(key, default)
+        } catch (_: ClassCastException) {
+            when (val raw = prefs.all[key]) {
+                is Number -> raw.toInt()
+                is String -> try {
+                    Color.parseColor(raw.trim())
+                } catch (_: IllegalArgumentException) {
+                    default
+                }
+                else -> default
+            }
+        }
+    }
+
+    private fun safeGetFloat(prefs: SharedPreferences, key: String, default: Float): Float {
+        val value = try {
+            prefs.getFloat(key, default)
+        } catch (_: ClassCastException) {
+            when (val raw = prefs.all[key]) {
+                is Number -> raw.toFloat()
+                is String -> raw.toFloatOrNull() ?: default
+                else -> default
+            }
+        }
+        return if (value.isFinite()) value else default
+    }
+
+    private fun safeGetString(prefs: SharedPreferences, key: String, default: String): String {
+        return try {
+            prefs.getString(key, default) ?: default
+        } catch (_: ClassCastException) {
+            when (val raw = prefs.all[key]) {
+                is String -> raw
+                is Number -> raw.toString()
+                is Boolean -> raw.toString()
+                else -> default
+            }
+        }
+    }
+
+    private fun safeGetBoolean(prefs: SharedPreferences, key: String, default: Boolean): Boolean {
+        return try {
+            prefs.getBoolean(key, default)
+        } catch (_: ClassCastException) {
+            when (val raw = prefs.all[key]) {
+                is Boolean -> raw
+                is Number -> raw.toInt() != 0
+                is String -> when (raw.trim().lowercase(Locale.ROOT)) {
+                    "true", "1" -> true
+                    "false", "0" -> false
+                    else -> default
+                }
+                else -> default
+            }
+        }
+    }
+
+    fun loadSettings(context: Context): MotionSettings {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return loadAndMigrate(prefs)
+    }
+
+    fun loadAndMigrate(prefs: SharedPreferences): MotionSettings {
+        val schema = safeGetInt(prefs, KEY_SCHEMA_VERSION, 1)
+        val editor = prefs.edit()
+        var dirty = false
+
+        val legacyIntensity = safeGetInt(prefs, KEY_INTENSITY, DEFAULT_DOT_SIZE)
+        val dotColor = safeGetColor(prefs, KEY_COLOR, Color.WHITE)
+
+        val hsv = FloatArray(3)
+        Color.colorToHSV(dotColor, hsv)
+        val dotHue = if (prefs.contains(KEY_DOT_HUE)) {
+            safeGetFloat(prefs, KEY_DOT_HUE, hsv[0]).coerceIn(0f, 360f)
+        } else {
+            hsv[0]
+        }
+        val dotSat = if (prefs.contains(KEY_DOT_SAT)) {
+            safeGetFloat(prefs, KEY_DOT_SAT, hsv[1]).coerceIn(0f, 1f)
+        } else {
+            hsv[1]
+        }
+        val dotVal = if (prefs.contains(KEY_DOT_VAL)) {
+            safeGetFloat(prefs, KEY_DOT_VAL, hsv[2]).coerceIn(0f, 1f)
+        } else {
+            hsv[2]
+        }
+
+        val rawPattern = safeGetString(prefs, KEY_PATTERN, PATTERN_RAINDROP)
+        val pattern = when (rawPattern) {
+            PATTERN_STANDARD -> PATTERN_STANDARD
+            PATTERN_DYNAMIC -> PATTERN_DYNAMIC
+            PATTERN_RAINDROP -> PATTERN_RAINDROP
+            "regular" -> PATTERN_RAINDROP
+            else -> PATTERN_RAINDROP
+        }
+        if (rawPattern != pattern) {
+            editor.putString(KEY_PATTERN, pattern)
+            dirty = true
+        }
+
+        val rawArea = safeGetString(prefs, KEY_AREA_MODE, AREA_FULL)
+        val areaMode = when (rawArea) {
+            AREA_SIDES -> AREA_SIDES
+            AREA_FULL -> AREA_FULL
+            else -> AREA_FULL
+        }
+        if (rawArea != areaMode) {
+            editor.putString(KEY_AREA_MODE, areaMode)
+            dirty = true
+        }
+
+        val rawDensity = safeGetString(prefs, KEY_DENSITY, DENSITY_NORMAL)
+        val density = when (rawDensity) {
+            DENSITY_LOW, DENSITY_NORMAL, DENSITY_HIGH -> rawDensity
+            else -> DENSITY_NORMAL
+        }
+        if (rawDensity != density) {
+            editor.putString(KEY_DENSITY, density)
+            dirty = true
+        }
+
+        val spreadPercent = if (prefs.contains(KEY_SPREAD_PERCENT)) {
+            safeGetInt(prefs, KEY_SPREAD_PERCENT, DEFAULT_SPREAD).coerceIn(MIN_SPREAD, MAX_SPREAD)
+        } else {
+            val migrated = when (safeGetString(prefs, KEY_SIDE_COUNT, "dua").trim().lowercase(Locale.ROOT)) {
+                "satu", "1" -> 12
+                "otomatis", "0", "auto" -> 92
+                else -> DEFAULT_SPREAD
+            }
+            editor.putInt(KEY_SPREAD_PERCENT, migrated)
+            dirty = true
+            migrated
+        }
+
+        val rawPreset = safeGetString(prefs, KEY_PRESET, PRESET_CAR_MOTO)
+        val preset = when (rawPreset) {
+            PRESET_STOP_GO, PRESET_CAR_MOTO, PRESET_RAIL, PRESET_CUSTOM -> rawPreset
+            "halus" -> PRESET_STOP_GO
+            "seimbang" -> PRESET_CAR_MOTO
+            "responsif" -> PRESET_CUSTOM
+            else -> PRESET_CAR_MOTO
+        }
+        if (rawPreset != preset) {
+            editor.putString(KEY_PRESET, preset)
+            dirty = true
+        }
+
+        val rawShape = safeGetString(prefs, KEY_SHAPE, SHAPE_CIRCLE)
+        val shape = when (rawShape) {
+            SHAPE_CIRCLE, SHAPE_SQUARE, SHAPE_TRIANGLE, SHAPE_DIAMOND, SHAPE_STAR -> rawShape
+            else -> SHAPE_CIRCLE
+        }
+        if (rawShape != shape) {
+            editor.putString(KEY_SHAPE, shape)
+            dirty = true
+        }
+
+        val rawExtrudeMode = safeGetString(prefs, KEY_EXTRUDE_MODE, EXTRUDE_MODE_IMPULSE)
+        val extrudeMode = if (rawExtrudeMode == EXTRUDE_MODE_SPEED) EXTRUDE_MODE_SPEED else EXTRUDE_MODE_IMPULSE
+        if (rawExtrudeMode != extrudeMode) {
+            editor.putString(KEY_EXTRUDE_MODE, extrudeMode)
+            dirty = true
+        }
+
+        val rawExtrudeStyle = safeGetString(prefs, KEY_EXTRUDE_STYLE, EXTRUDE_STYLE_SOLID)
+        val extrudeStyle = if (rawExtrudeStyle == EXTRUDE_STYLE_DASHED) EXTRUDE_STYLE_DASHED else EXTRUDE_STYLE_SOLID
+        if (rawExtrudeStyle != extrudeStyle) {
+            editor.putString(KEY_EXTRUDE_STYLE, extrudeStyle)
+            dirty = true
+        }
+
+        val opacity = safeGetInt(prefs, KEY_OPACITY, DEFAULT_OPACITY).coerceIn(MIN_OPACITY, MAX_OPACITY)
+        val size = safeGetInt(prefs, KEY_SIZE, legacyIntensity).coerceIn(MIN_DOT_SIZE, MAX_DOT_SIZE)
+        val sensitivity = safeGetInt(prefs, KEY_SENSITIVITY, legacyIntensity).coerceIn(MIN_SENSITIVITY, MAX_SENSITIVITY)
+        val extrudeEnabled = safeGetBoolean(prefs, KEY_EXTRUDE_ENABLED, false)
+        val extrudeLength = safeGetInt(prefs, KEY_EXTRUDE_LENGTH, DEFAULT_EXTRUDE_LENGTH)
+            .coerceIn(MIN_EXTRUDE_LENGTH, MAX_EXTRUDE_LENGTH)
+        val extrudeThickness = safeGetInt(prefs, KEY_EXTRUDE_THICKNESS, DEFAULT_EXTRUDE_THICKNESS)
+            .coerceIn(MIN_EXTRUDE_THICKNESS, MAX_EXTRUDE_THICKNESS)
+        val extrudeIntensity = safeGetInt(prefs, KEY_EXTRUDE_INTENSITY, DEFAULT_EXTRUDE_INTENSITY)
+            .coerceIn(MIN_EXTRUDE_INTENSITY, MAX_EXTRUDE_INTENSITY)
+        val smartPause = safeGetBoolean(prefs, KEY_SMART_PAUSE, true)
+
+        val gpsMaster = safeGetBoolean(prefs, KEY_GPS_MASTER_ENABLED, false)
+        val autoStart = gpsMaster
+        if (prefs.contains(KEY_AUTO_START) && safeGetBoolean(prefs, KEY_AUTO_START, false) != gpsMaster) {
+            editor.putBoolean(KEY_AUTO_START, gpsMaster)
+            dirty = true
+        }
+        val edgePillEnabled = safeGetBoolean(prefs, KEY_EDGE_PILL_ENABLED, true)
+        val rawPillSide = safeGetString(prefs, KEY_EDGE_PILL_SIDE, EDGE_PILL_RIGHT)
+        val edgePillSide = if (rawPillSide == EDGE_PILL_LEFT) EDGE_PILL_LEFT else EDGE_PILL_RIGHT
+        if (rawPillSide != edgePillSide) {
+            editor.putString(KEY_EDGE_PILL_SIDE, edgePillSide)
+            dirty = true
+        }
+        val edgePillY = safeGetInt(prefs, KEY_EDGE_PILL_Y_PERCENT, DEFAULT_EDGE_PILL_Y)
+            .coerceIn(MIN_EDGE_PILL_Y, MAX_EDGE_PILL_Y)
+        val smoothnessEnabled = safeGetBoolean(prefs, KEY_SMOOTHNESS_ENABLED, true)
+        val rawPreviewTheme = safeGetString(prefs, KEY_PREVIEW_THEME, PREVIEW_THEME_MIDNIGHT)
+        val previewTheme = if (rawPreviewTheme == PREVIEW_THEME_OBSIDIAN) PREVIEW_THEME_OBSIDIAN else PREVIEW_THEME_MIDNIGHT
+        if (rawPreviewTheme != previewTheme) {
+            editor.putString(KEY_PREVIEW_THEME, previewTheme)
+            dirty = true
+        }
+        val previewDark = safeGetBoolean(prefs, KEY_PREVIEW_DARK, true)
+
+        if (schema < CURRENT_SCHEMA_VERSION) {
+            editor.putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
+            editor.putInt(KEY_COLOR, dotColor)
+            editor.putFloat(KEY_DOT_HUE, dotHue)
+            editor.putFloat(KEY_DOT_SAT, dotSat)
+            editor.putFloat(KEY_DOT_VAL, dotVal)
+            editor.putInt(KEY_OPACITY, opacity)
+            editor.putInt(KEY_SIZE, size)
+            editor.putInt(KEY_SENSITIVITY, sensitivity)
+            editor.putString(KEY_PRESET, preset)
+            editor.putString(KEY_PATTERN, pattern)
+            editor.putString(KEY_AREA_MODE, areaMode)
+            editor.putString(KEY_DENSITY, density)
+            editor.putInt(KEY_SPREAD_PERCENT, spreadPercent)
+            editor.putString(KEY_SHAPE, shape)
+            editor.putBoolean(KEY_EXTRUDE_ENABLED, extrudeEnabled)
+            editor.putString(KEY_EXTRUDE_MODE, extrudeMode)
+            editor.putString(KEY_EXTRUDE_STYLE, extrudeStyle)
+            editor.putInt(KEY_EXTRUDE_LENGTH, extrudeLength)
+            editor.putInt(KEY_EXTRUDE_THICKNESS, extrudeThickness)
+            editor.putInt(KEY_EXTRUDE_INTENSITY, extrudeIntensity)
+            editor.putBoolean(KEY_SMART_PAUSE, smartPause)
+            editor.putBoolean(KEY_GPS_MASTER_ENABLED, gpsMaster)
+            editor.putBoolean(KEY_AUTO_START, autoStart)
+            editor.putBoolean(KEY_EDGE_PILL_ENABLED, edgePillEnabled)
+            editor.putString(KEY_EDGE_PILL_SIDE, edgePillSide)
+            editor.putInt(KEY_EDGE_PILL_Y_PERCENT, edgePillY)
+            editor.putBoolean(KEY_SMOOTHNESS_ENABLED, smoothnessEnabled)
+            editor.putString(KEY_PREVIEW_THEME, previewTheme)
+            editor.putBoolean(KEY_PREVIEW_DARK, previewDark)
+            dirty = true
+        }
+        if (dirty) editor.apply()
+
+        return MotionSettings(
+            dotColor = dotColor,
+            dotHue = dotHue,
+            dotSat = dotSat,
+            dotVal = dotVal,
+            opacity = opacity,
+            size = size,
+            sensitivity = sensitivity,
+            preset = preset,
+            pattern = pattern,
+            areaMode = areaMode,
+            density = density,
+            spreadPercent = spreadPercent,
+            shape = shape,
+            extrudeEnabled = extrudeEnabled,
+            extrudeMode = extrudeMode,
+            extrudeStyle = extrudeStyle,
+            extrudeLength = extrudeLength,
+            extrudeThickness = extrudeThickness,
+            extrudeIntensity = extrudeIntensity,
+            smartPauseEnabled = smartPause,
+            autoStartEnabled = autoStart,
+            gpsMasterEnabled = gpsMaster,
+            edgePillEnabled = edgePillEnabled,
+            edgePillSide = edgePillSide,
+            edgePillYPercent = edgePillY,
+            smoothnessEnabled = smoothnessEnabled,
+            previewTheme = previewTheme,
+            previewDark = previewDark
+        )
+    }
+
+    fun spreadFraction(spreadPercent: Int): Float =
+        spreadPercent.coerceIn(MIN_SPREAD, MAX_SPREAD) / 100f
+
+    fun spreadDensityMultiplier(spreadPercent: Int): Float {
+        val t = spreadFraction(spreadPercent)
+        return 1.0f + t * 1.2f
+    }
+
+    fun effectiveScale(sizeScale: Float): Float {
+        val safe = if (sizeScale.isFinite()) sizeScale else 1f
+        val clamped = safe.coerceIn(0.4f, 5.0f)
+        return if (clamped <= 1.5f) clamped else 1.5f + (clamped - 1.5f) * 0.42f
+    }
+
+    private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+    fun computeBandsPx(
+        usableW: Float,
+        usableH: Float,
+        isLandscape: Boolean,
+        spreadPercent: Int,
+        sizeScale: Float,
+        pxPerDp: Float
+    ): Pair<Float, Float> {
+        val safeW = if (usableW.isFinite()) usableW.coerceAtLeast(0f) else 0f
+        val safeH = if (usableH.isFinite()) usableH.coerceAtLeast(0f) else 0f
+        val safePxPerDp = if (pxPerDp.isFinite()) pxPerDp.coerceAtLeast(0.1f) else 1f
+
+        val t = spreadFraction(spreadPercent)
+        val eff = effectiveScale(sizeScale)
+        val extraDp = (eff - 1.5f).coerceAtLeast(0f) * 3.5f
+
+        val sideFrac: Float
+        val horizFrac: Float
+        val minSideDp: Float
+        val minHorizDp: Float
+        val maxSideFrac: Float
+        val maxHorizFrac: Float
+
+        if (isLandscape) {
+            sideFrac = lerp(0.075f, 0.265f, t)
+            horizFrac = lerp(0.100f, 0.275f, t)
+            minSideDp = lerp(34f, 110f, t)
+            minHorizDp = lerp(30f, 76f, t)
+            maxSideFrac = 0.31f
+            maxHorizFrac = 0.33f
+        } else {
+            sideFrac = lerp(0.085f, 0.305f, t)
+            horizFrac = lerp(0.072f, 0.185f, t)
+            minSideDp = lerp(30f, 96f, t)
+            minHorizDp = lerp(42f, 108f, t)
+            maxSideFrac = 0.35f
+            maxHorizFrac = 0.23f
+        }
+
+        val sidePx = (safeW * sideFrac + extraDp * safePxPerDp)
+            .coerceAtLeast(minSideDp * safePxPerDp)
+            .coerceAtMost(safeW * maxSideFrac)
+        val horizPx = (safeH * horizFrac + extraDp * 0.7f * safePxPerDp)
+            .coerceAtLeast(minHorizDp * safePxPerDp)
+            .coerceAtMost(safeH * maxHorizFrac)
+        return sidePx to horizPx
+    }
+
+    fun colorToHex(color: Int): String = String.format(Locale.ROOT, "#%06X", 0xFFFFFF and color)
+
+    fun buildShapePathInto(path: Path, rect: RectF, shapeMode: String, radius: Float) {
+        path.reset()
+        if (!radius.isFinite() || radius <= 0.01f) return
+        when (shapeMode) {
+            SHAPE_SQUARE -> {
+                val c = radius * 0.28f
+                rect.set(-radius, -radius, radius, radius)
+                path.addRoundRect(rect, c, c, Path.Direction.CW)
+            }
+            SHAPE_TRIANGLE -> {
+                for (i in 0 until 3) {
+                    val a = Math.toRadians((i * 120 - 90).toDouble())
+                    val px = (cos(a) * radius * 1.18f).toFloat()
+                    val py = (sin(a) * radius * 1.18f).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+            }
+            SHAPE_DIAMOND -> {
+                path.moveTo(0f, -radius * 1.18f)
+                path.lineTo(radius * 0.92f, 0f)
+                path.lineTo(0f, radius * 1.18f)
+                path.lineTo(-radius * 0.92f, 0f)
+                path.close()
+            }
+            SHAPE_STAR -> {
+                val outer = radius * 1.24f
+                val inner = radius * 0.54f
+                for (i in 0 until 10) {
+                    val r = if (i % 2 == 0) outer else inner
+                    val a = Math.toRadians((i * 36 - 90).toDouble())
+                    val px = (cos(a) * r).toFloat()
+                    val py = (sin(a) * r).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+            }
+            else -> {
+                path.addCircle(0f, 0f, radius, Path.Direction.CW)
+            }
+        }
+    }
+}
+
+internal object ShapeRenderer {
+    fun buildShapePath(shapeMode: String, radius: Float, outPath: Path, outRect: RectF) {
+        MotionConfig.buildShapePathInto(outPath, outRect, shapeMode, radius)
+    }
+}
+
+internal object RaindropLayout {
+    const val TILE_W_DP = 420f
+    const val TILE_H_DP = 480f
+    const val BASE_DOT_DP = 2.45f
+
+    data class DropPoint(
+        val u: Float,
+        val v: Float,
+        val sizeFactor: Float,
+        val alphaFactor: Float,
+        val seed: Int
+    )
+
+    fun spreadDensityMultiplier(spreadPercent: Int): Float =
+        MotionConfig.spreadDensityMultiplier(spreadPercent)
+
+    fun effectiveScale(sizeScale: Float): Float =
+        MotionConfig.effectiveScale(sizeScale)
+
+    fun computeBandsPx(
+        usableW: Float,
+        usableH: Float,
+        isLandscape: Boolean,
+        spreadPercent: Int,
+        sizeScale: Float,
+        pxPerDp: Float
+    ): Pair<Float, Float> = MotionConfig.computeBandsPx(
+        usableW = usableW,
+        usableH = usableH,
+        isLandscape = isLandscape,
+        spreadPercent = spreadPercent,
+        sizeScale = sizeScale,
+        pxPerDp = pxPerDp
+    )
+
+    fun generateTile(densityMode: String): List<DropPoint> {
+        val (targetCount, minBaseDp, gapPerSizeDp, maxAttempts, seedKey) = when (densityMode) {
+            MotionConfig.DENSITY_LOW -> Params(28, 42f, 10f, 1800, 11L)
+            MotionConfig.DENSITY_HIGH -> Params(64, 27f, 8f, 3400, 37L)
+            else -> Params(44, 33f, 9f, 2600, 23L)
+        }
+
+        val rng = Random(20261220L + seedKey * 997L)
+        val placed = ArrayList<Placed>(targetCount)
+        var attempts = 0
+
+        while (placed.size < targetCount && attempts < maxAttempts) {
+            attempts++
+            val x = rng.nextFloat() * TILE_W_DP
+            val y = rng.nextFloat() * TILE_H_DP
+            val roll = rng.nextFloat()
+            val sFactor = when {
+                roll < 0.44f -> 0.42f + rng.nextFloat() * 0.24f
+                roll < 0.85f -> 0.68f + rng.nextFloat() * 0.34f
+                else -> 1.04f + rng.nextFloat() * 0.34f
+            }
+
+            var ok = true
+            for (i in placed.indices) {
+                val other = placed[i]
+                var dx = abs(x - other.x)
+                if (dx > TILE_W_DP * 0.5f) dx = TILE_W_DP - dx
+                var dy = abs(y - other.y)
+                if (dy > TILE_H_DP * 0.5f) dy = TILE_H_DP - dy
+                val req = minBaseDp * 0.72f + (sFactor + other.sFactor) * gapPerSizeDp
+                if (dx * dx + dy * dy < req * req) {
+                    ok = false
+                    break
+                }
+            }
+            if (!ok) continue
+
+            val aFactor = (0.48f + (sFactor - 0.42f) / 0.96f * 0.52f).coerceIn(0.46f, 1.0f)
+            placed.add(Placed(x, y, sFactor, aFactor, rng.nextInt(1, 10_000)))
+        }
+
+        return placed.map { p ->
+            DropPoint(
+                u = p.x / TILE_W_DP,
+                v = p.y / TILE_H_DP,
+                sizeFactor = p.sFactor,
+                alphaFactor = p.aFactor,
+                seed = p.seed
             )
         }
     }
 
-    fun profileTuning(profile: VehicleProfile): VehicleProfileTuning = when (profile) {
-        VehicleProfile.STOP_GO -> VehicleProfileTuning(
-            sensitivity = 1.15f,
-            gain = 1.10f,
-            damping = 0.80f,
-            deadzone = 0.08f,
-            maxOffsetDp = 42f,
-            defaultMinSpeedKmh = 5f
-        )
-        VehicleProfile.CAR_MOTO -> VehicleProfileTuning(
-            sensitivity = 1.0f,
-            gain = 1.0f,
-            damping = 0.84f,
-            deadzone = 0.10f,
-            maxOffsetDp = 36f,
-            defaultMinSpeedKmh = 8f
-        )
-        VehicleProfile.RAIL -> VehicleProfileTuning(
-            sensitivity = 0.78f,
-            gain = 0.85f,
-            damping = 0.90f,
-            deadzone = 0.12f,
-            maxOffsetDp = 28f,
-            defaultMinSpeedKmh = 12f
-        )
-    }
-
-    fun applyPreset(preset: MotionPreset, current: MotionSettings): MotionSettings = when (preset) {
-        MotionPreset.HALUS -> current.copy(
-            preset = preset,
-            sensitivity = 0.75f,
-            gain = 0.80f,
-            damping = 0.90f,
-            extrudeIntensity = 0.45f
-        )
-        MotionPreset.SEIMBANG -> current.copy(
-            preset = preset,
-            sensitivity = 1.0f,
-            gain = 1.0f,
-            damping = 0.84f,
-            extrudeIntensity = 0.65f
-        )
-        MotionPreset.RESPONSIF -> current.copy(
-            preset = preset,
-            sensitivity = 1.40f,
-            gain = 1.30f,
-            damping = 0.76f,
-            extrudeIntensity = 0.85f
-        )
-        MotionPreset.CUSTOM -> current.copy(preset = preset)
-    }
-
-    // SharedPreferences Helpers
-    fun prefs(context: Context): SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    fun load(context: Context): MotionSettings {
-        val sp = prefs(context)
-        migrateIfNeeded(sp)
-        return MotionSettings(
-            preset = MotionPreset.fromId(safeString(sp, KEY_PRESET, MotionPreset.SEIMBANG.id)),
-            vehicleProfile = VehicleProfile.fromId(safeString(sp, KEY_VEHICLE_PROFILE, VehicleProfile.CAR_MOTO.id)),
-            sensitivity = safeFloat(sp, KEY_SENSITIVITY, 1.0f).coerceIn(0.3f, 2.5f),
-            gain = safeFloat(sp, KEY_GAIN, 1.0f).coerceIn(0.3f, 2.5f),
-            damping = safeFloat(sp, KEY_DAMPING, 0.84f).coerceIn(0.50f, 0.97f),
-            colorInt = safeInt(sp, KEY_COLOR, DEFAULT_COLOR),
-            opacityPercent = safeInt(sp, KEY_OPACITY, 85).coerceIn(15, 100),
-            dotSizePercent = safeInt(sp, KEY_SIZE, DEFAULT_DOT_SIZE_PERCENT)
-                .coerceIn(MIN_DOT_SIZE_PERCENT, MAX_DOT_SIZE_PERCENT),
-            edgeMode = EdgeMode.fromId(safeString(sp, KEY_EDGE_MODE, EdgeMode.PINGGIR.id)),
-            sideDotCount = SideDotCount.fromId(safeString(sp, KEY_SIDE_DOT_COUNT, SideDotCount.OTOMATIS.id)),
-            density = DotDensity.fromId(safeString(sp, KEY_DENSITY, DotDensity.NORMAL.id)),
-            dotShape = DotShape.fromId(safeString(sp, KEY_DOT_SHAPE, DotShape.CIRCLE.id)),
-            patternMode = PatternMode.fromId(safeString(sp, KEY_PATTERN_MODE, PatternMode.RAINDROP.id)),
-            staggerCycleSec = safeFloat(sp, KEY_STAGGER_CYCLE_SEC, 4.5f).coerceIn(3.0f, 6.0f),
-            clusterSize = safeInt(sp, KEY_CLUSTER_SIZE, 2).coerceIn(1, 3),
-            extrudeMode = ExtrudeMode.fromId(safeString(sp, KEY_EXTRUDE_MODE, ExtrudeMode.SMOOTH_TRAIL.id)),
-            extrudeIntensity = safeFloat(sp, KEY_EXTRUDE_INTENSITY, 0.65f).coerceIn(0.0f, 1.0f),
-            sensorMode = SensorMode.fromId(safeString(sp, KEY_SENSOR_MODE, SensorMode.AUTO.id)),
-            gpsMasterEnabled = safeBoolean(sp, KEY_GPS_MASTER_ENABLED, true),
-            gpsPillEnabled = safeBoolean(sp, KEY_GPS_PILL_ENABLED, true),
-            gpsPillSizePercent = safeInt(sp, KEY_GPS_PILL_SIZE, 100).coerceIn(60, 200),
-            gpsPillOpacityPercent = safeInt(sp, KEY_GPS_PILL_OPACITY, 85).coerceIn(20, 100),
-            gpsPillPosition = GpsPillPosition.fromId(safeString(sp, KEY_GPS_PILL_POSITION, GpsPillPosition.TOP_CENTER.id)),
-            gpsMinSpeedKmh = safeFloat(sp, KEY_GPS_MIN_SPEED_KMH, 8.0f).coerceIn(3.0f, 30.0f),
-            smartPauseEnabled = safeBoolean(sp, KEY_SMART_PAUSE_ENABLED, true),
-            smartPauseDelaySec = safeInt(sp, KEY_SMART_PAUSE_DELAY_SEC, 30).coerceIn(10, 120),
-            autoDisableEnabled = safeBoolean(sp, KEY_AUTO_DISABLE_ENABLED, false),
-            autoDisableMinutes = safeInt(sp, KEY_AUTO_DISABLE_MINUTES, 15).coerceIn(5, 60)
-        )
-    }
-
-    fun save(context: Context, settings: MotionSettings) {
-        prefs(context).edit()
-            .putInt(KEY_SCHEMA_VERSION, SCHEMA_VERSION)
-            .putString(KEY_PRESET, settings.preset.id)
-            .putString(KEY_VEHICLE_PROFILE, settings.vehicleProfile.id)
-            .putFloat(KEY_SENSITIVITY, settings.sensitivity.coerceIn(0.3f, 2.5f))
-            .putFloat(KEY_GAIN, settings.gain.coerceIn(0.3f, 2.5f))
-            .putFloat(KEY_DAMPING, settings.damping.coerceIn(0.50f, 0.97f))
-            .putInt(KEY_COLOR, settings.colorInt)
-            .putInt(KEY_OPACITY, settings.opacityPercent.coerceIn(15, 100))
-            .putInt(KEY_SIZE, settings.dotSizePercent.coerceIn(MIN_DOT_SIZE_PERCENT, MAX_DOT_SIZE_PERCENT))
-            .putString(KEY_EDGE_MODE, settings.edgeMode.id)
-            .putString(KEY_SIDE_DOT_COUNT, settings.sideDotCount.id)
-            .putString(KEY_DENSITY, settings.density.id)
-            .putString(KEY_DOT_SHAPE, settings.dotShape.id)
-            .putString(KEY_PATTERN_MODE, settings.patternMode.id)
-            .putFloat(KEY_STAGGER_CYCLE_SEC, settings.staggerCycleSec.coerceIn(3.0f, 6.0f))
-            .putInt(KEY_CLUSTER_SIZE, settings.clusterSize.coerceIn(1, 3))
-            .putString(KEY_EXTRUDE_MODE, settings.extrudeMode.id)
-            .putFloat(KEY_EXTRUDE_INTENSITY, settings.extrudeIntensity.coerceIn(0.0f, 1.0f))
-            .putString(KEY_SENSOR_MODE, settings.sensorMode.id)
-            .putBoolean(KEY_GPS_MASTER_ENABLED, settings.gpsMasterEnabled)
-            .putBoolean(KEY_GPS_PILL_ENABLED, settings.gpsPillEnabled)
-            .putInt(KEY_GPS_PILL_SIZE, settings.gpsPillSizePercent.coerceIn(60, 200))
-            .putInt(KEY_GPS_PILL_OPACITY, settings.gpsPillOpacityPercent.coerceIn(20, 100))
-            .putString(KEY_GPS_PILL_POSITION, settings.gpsPillPosition.id)
-            .putFloat(KEY_GPS_MIN_SPEED_KMH, settings.gpsMinSpeedKmh.coerceIn(3.0f, 30.0f))
-            .putBoolean(KEY_SMART_PAUSE_ENABLED, settings.smartPauseEnabled)
-            .putInt(KEY_SMART_PAUSE_DELAY_SEC, settings.smartPauseDelaySec.coerceIn(10, 120))
-            .putBoolean(KEY_AUTO_DISABLE_ENABLED, settings.autoDisableEnabled)
-            .putInt(KEY_AUTO_DISABLE_MINUTES, settings.autoDisableMinutes.coerceIn(5, 60))
-            .apply()
-    }
-
-    fun resetToDefaults(context: Context): MotionSettings {
-        val defaults = MotionSettings()
-        save(context, defaults)
-        return defaults
-    }
-
-    fun isServiceRunning(context: Context): Boolean =
-        safeBoolean(prefs(context), KEY_SERVICE_RUNNING, false)
-
-    fun setServiceRunning(context: Context, running: Boolean) {
-        prefs(context).edit().putBoolean(KEY_SERVICE_RUNNING, running).apply()
-    }
-
-    // Card UI state helper (accordion tetap konsisten antar restart)
-    fun isCardExpanded(context: Context, cardId: String, defaultExpanded: Boolean): Boolean =
-        safeBoolean(prefs(context), "card_expanded_$cardId", defaultExpanded)
-
-    fun setCardExpanded(context: Context, cardId: String, expanded: Boolean) {
-        prefs(context).edit().putBoolean("card_expanded_$cardId", expanded).apply()
-    }
-
-    private fun migrateIfNeeded(sp: SharedPreferences) {
-        val currentVersion = safeInt(sp, KEY_SCHEMA_VERSION, 1)
-        if (currentVersion >= SCHEMA_VERSION) return
-        val editor = sp.edit()
-        // Normalisasi nilai size dari versi lama yang masih dibatasi 230%
-        val oldSize = safeInt(sp, KEY_SIZE, DEFAULT_DOT_SIZE_PERCENT)
-        editor.putInt(KEY_SIZE, oldSize.coerceIn(MIN_DOT_SIZE_PERCENT, MAX_DOT_SIZE_PERCENT))
-        editor.putInt(KEY_SCHEMA_VERSION, SCHEMA_VERSION)
-        editor.apply()
-    }
-
-    private fun safeInt(sp: SharedPreferences, key: String, fallback: Int): Int = try {
-        sp.getInt(key, fallback)
-    } catch (_: ClassCastException) {
-        fallback
-    }
-
-    private fun safeFloat(sp: SharedPreferences, key: String, fallback: Float): Float = try {
-        sp.getFloat(key, fallback)
-    } catch (_: ClassCastException) {
-        fallback
-    }
-
-    private fun safeBoolean(sp: SharedPreferences, key: String, fallback: Boolean): Boolean = try {
-        sp.getBoolean(key, fallback)
-    } catch (_: ClassCastException) {
-        fallback
-    }
-
-    private fun safeString(sp: SharedPreferences, key: String, fallback: String): String = try {
-        sp.getString(key, fallback) ?: fallback
-    } catch (_: ClassCastException) {
-        fallback
-    }
-
-    // Hex Color Utilities (mendukung #RGB, RRGGBB, #RRGGBB, #AARRGGBB)
-    fun normalizeHexColor(input: String): String? {
-        val clean = input.trim().removePrefix("#").uppercase(Locale.US)
-        if (!clean.all { it in '0'..'9' || it in 'A'..'F' }) return null
-        return when (clean.length) {
-            3 -> "#${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}"
-            6 -> "#$clean"
-            8 -> "#${clean.substring(2)}"
-            else -> null
-        }
-    }
-
-    fun parseHexColor(input: String, fallback: Int = DEFAULT_COLOR): Int {
-        val normalized = normalizeHexColor(input) ?: return fallback
-        return try {
-            Color.parseColor(normalized)
-        } catch (_: IllegalArgumentException) {
-            fallback
-        }
-    }
-
-    fun toHexString(color: Int): String =
-        String.format(Locale.US, "#%06X", 0xFFFFFF and color)
-
-    // Helper skala: besar di sisi luar, mengecil halus ke arah tengah layar
-    fun edgeScaleFactor(inwardProgress: Float): Float {
-        val clamped = inwardProgress.coerceIn(0f, 1f)
-        return 1.0f - (0.65f * clamped)
-    }
-}
-
-/**
- * Builder path bentuk titik tanpa alokasi objek per frame (aman untuk 120Hz).
- * Dipanggil dari main/UI thread.
- */
-object ShapeRenderer {
-    private val rect = RectF()
-    private val matrix = Matrix()
-
-    fun buildShapePath(
-        outPath: Path,
-        shape: MotionConfig.DotShape,
-        cx: Float,
-        cy: Float,
-        radius: Float,
-        rotationDeg: Float = 0f
-    ) {
-        val r = max(1f, radius)
-        outPath.reset()
-        when (shape) {
-            MotionConfig.DotShape.CIRCLE -> {
-                outPath.addCircle(cx, cy, r, Path.Direction.CW)
-            }
-            MotionConfig.DotShape.ROUNDED_SQUARE -> {
-                val half = r * 0.88f
-                val corner = half * 0.38f
-                rect.set(cx - half, cy - half, cx + half, cy + half)
-                outPath.addRoundRect(rect, corner, corner, Path.Direction.CW)
-                if (rotationDeg != 0f) rotateAround(outPath, cx, cy, rotationDeg)
-            }
-            MotionConfig.DotShape.DIAMOND -> {
-                val d = r * 1.12f
-                outPath.moveTo(cx, cy - d)
-                outPath.lineTo(cx + d, cy)
-                outPath.lineTo(cx, cy + d)
-                outPath.lineTo(cx - d, cy)
-                outPath.close()
-                if (rotationDeg != 0f) rotateAround(outPath, cx, cy, rotationDeg)
-            }
-            MotionConfig.DotShape.STAR -> {
-                val outerR = r * 1.18f
-                val innerR = r * 0.48f
-                val points = 4
-                val step = PI / points
-                for (i in 0 until points * 2) {
-                    val angle = i * step - PI / 2.0
-                    val rad = if (i % 2 == 0) outerR else innerR
-                    val px = cx + (cos(angle) * rad).toFloat()
-                    val py = cy + (sin(angle) * rad).toFloat()
-                    if (i == 0) outPath.moveTo(px, py) else outPath.lineTo(px, py)
-                }
-                outPath.close()
-                if (rotationDeg != 0f) rotateAround(outPath, cx, cy, rotationDeg)
-            }
-            MotionConfig.DotShape.CAPSULE -> {
-                val rx = r * 0.68f
-                val ry = r * 1.25f
-                rect.set(cx - rx, cy - ry, cx + rx, cy + ry)
-                outPath.addRoundRect(rect, rx, rx, Path.Direction.CW)
-                if (rotationDeg != 0f) rotateAround(outPath, cx, cy, rotationDeg)
-            }
-        }
-    }
-
-    private fun rotateAround(path: Path, cx: Float, cy: Float, rotationDeg: Float) {
-        matrix.setRotate(rotationDeg, cx, cy)
-        path.transform(matrix)
-    }
-}
-
-/**
- * Generator posisi titik pinggir layar dengan dukungan Pinggir / Tanpa Atas / Full Sisi
- * serta klaster rintik (1-3 titik) agar tetap rapi dan bebas overlap.
- */
-object RaindropLayout {
-    enum class EdgeSide { LEFT, RIGHT, TOP, BOTTOM }
-
-    data class DotAnchor(
-        val id: Int,
-        val baseX: Float,
-        val baseY: Float,
-        val edge: EdgeSide,
-        val phaseOffset: Float,
-        val clusterIndex: Int,
-        val clusterScale: Float
+    private data class Params(
+        val targetCount: Int,
+        val minBaseDp: Float,
+        val gapPerSizeDp: Float,
+        val maxAttempts: Int,
+        val seedKey: Long
     )
 
-    fun generateAnchors(
-        width: Float,
-        height: Float,
-        edgeMode: MotionConfig.EdgeMode,
-        sideDotCount: MotionConfig.SideDotCount,
-        density: MotionConfig.DotDensity,
-        paddingLeft: Float = 0f,
-        paddingTop: Float = 0f,
-        paddingRight: Float = 0f,
-        paddingBottom: Float = 0f,
-        marginPx: Float = 24f,
-        innerOffsetPx: Float = 44f,
-        clusterSize: Int = 2
-    ): List<DotAnchor> {
-        if (width <= 0f || height <= 0f) return emptyList()
-
-        val safeCluster = clusterSize.coerceIn(1, 3)
-        val leftX = (paddingLeft + marginPx).coerceAtMost(width * 0.42f)
-        val rightX = (width - paddingRight - marginPx).coerceAtLeast(width * 0.58f)
-        val topY = (paddingTop + marginPx).coerceAtMost(height * 0.42f)
-        val bottomY = (height - paddingBottom - marginPx).coerceAtLeast(height * 0.58f)
-
-        val rawRows = when (density) {
-            MotionConfig.DotDensity.SEDIKIT -> 4
-            MotionConfig.DotDensity.NORMAL -> 6
-            MotionConfig.DotDensity.BANYAK -> 9
-        }
-        val minSpacingY = max(48f, height * 0.08f)
-        val usableHeight = max(1f, bottomY - topY)
-        val rows = min(rawRows, max(2, (usableHeight / minSpacingY).toInt() + 1))
-
-        val columns = when (sideDotCount) {
-            MotionConfig.SideDotCount.SATU -> 1
-            MotionConfig.SideDotCount.DUA -> 2
-            MotionConfig.SideDotCount.OTOMATIS -> if (density == MotionConfig.DotDensity.SEDIKIT) 1 else 2
-        }
-
-        val anchors = ArrayList<DotAnchor>(rows * columns * 2 + 8)
-        var idCounter = 0
-
-        fun addAnchor(x: Float, y: Float, edge: EdgeSide, localIndex: Int, isInner: Boolean) {
-            val clusterIdx = idCounter / safeCluster
-            val phase = ((clusterIdx * 0.6180339f) + (if (isInner) 0.14f else 0f)) % 1f
-            val scale = when (localIndex % 3) {
-                0 -> 1.0f
-                1 -> 0.88f
-                else -> 0.78f
-            }
-            anchors.add(DotAnchor(idCounter, x, y, edge, phase, clusterIdx, scale))
-            idCounter++
-        }
-
-        // Sisi kiri & kanan
-        for (row in 0 until rows) {
-            val t = if (rows == 1) 0.5f else row.toFloat() / (rows - 1).toFloat()
-            val y = topY + usableHeight * t
-            addAnchor(leftX, y, EdgeSide.LEFT, row, isInner = false)
-            addAnchor(rightX, y, EdgeSide.RIGHT, row, isInner = false)
-
-            if (columns == 2 && row < rows - 1) {
-                val staggerY = y + (usableHeight / (rows - 1).toFloat()) * 0.5f
-                val leftInner = min(leftX + innerOffsetPx, width * 0.45f)
-                val rightInner = max(rightX - innerOffsetPx, width * 0.55f)
-                addAnchor(leftInner, staggerY, EdgeSide.LEFT, row + 1, isInner = true)
-                addAnchor(rightInner, staggerY, EdgeSide.RIGHT, row + 1, isInner = true)
-            }
-        }
-
-        // Sisi bawah (Tanpa Atas & Full Sisi)
-        if (edgeMode == MotionConfig.EdgeMode.TANPA_ATAS || edgeMode == MotionConfig.EdgeMode.FULL_SISI) {
-            val hCount = when (density) {
-                MotionConfig.DotDensity.SEDIKIT -> 2
-                MotionConfig.DotDensity.NORMAL -> 3
-                MotionConfig.DotDensity.BANYAK -> 5
-            }
-            val spanX = max(1f, rightX - leftX)
-            for (i in 1..hCount) {
-                val bx = leftX + spanX * (i.toFloat() / (hCount + 1).toFloat())
-                addAnchor(bx, bottomY, EdgeSide.BOTTOM, i, isInner = false)
-            }
-        }
-
-        // Sisi atas (Full Sisi saja)
-        if (edgeMode == MotionConfig.EdgeMode.FULL_SISI) {
-            val hCount = when (density) {
-                MotionConfig.DotDensity.SEDIKIT -> 2
-                MotionConfig.DotDensity.NORMAL -> 3
-                MotionConfig.DotDensity.BANYAK -> 5
-            }
-            val spanX = max(1f, rightX - leftX)
-            for (i in 1..hCount) {
-                val tx = leftX + spanX * (i.toFloat() / (hCount + 1).toFloat())
-                addAnchor(tx, topY, EdgeSide.TOP, i, isInner = false)
-            }
-        }
-
-        return anchors
-    }
+    private class Placed(
+        val x: Float,
+        val y: Float,
+        val sFactor: Float,
+        val aFactor: Float,
+        val seed: Int
+    )
 }
 
-/**
- * Renderer jejak gerak (extrude trail) berbasis ring buffer tanpa alokasi per frame.
- */
-class SmoothExtrudeRenderer(private val capacity: Int = 24) {
-    private val dxBuf = FloatArray(capacity)
-    private val dyBuf = FloatArray(capacity)
-    private val impulseBuf = FloatArray(capacity)
-    private val timeBuf = LongArray(capacity)
-
-    private var head = 0
-    private var count = 0
-
-    private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
+internal class SmoothExtrudeState {
+    companion object {
+        const val MAX_SAMPLES = 64
+        const val SAMPLE_MASK = MAX_SAMPLES - 1
+        const val LAYER_COUNT = 6
+        const val MAX_STAMPS = 22
     }
 
-    fun pushSample(dx: Float, dy: Float, impulseNorm: Float, nowMs: Long) {
-        dxBuf[head] = dx
-        dyBuf[head] = dy
-        impulseBuf[head] = impulseNorm.coerceIn(0f, 1f)
-        timeBuf[head] = nowMs
-        head = (head + 1) % capacity
-        if (count < capacity) count++
+    val bufOffX = FloatArray(MAX_SAMPLES)
+    val bufOffY = FloatArray(MAX_SAMPLES)
+    val bufAge = FloatArray(MAX_SAMPLES)
+    var head: Int = 0
+    var count: Int = 0
+    var timeSincePushSec: Float = 0f
+
+    var lastMoveDirX: Float = 0f
+    var lastMoveDirY: Float = 0f
+
+    var smoothVx: Float = 0f
+    var smoothVy: Float = 0f
+    var velocityInitialized: Boolean = false
+    var energy: Float = 0f
+
+    val layerPaths = Array(LAYER_COUNT) { Path() }
+
+    val stampX = FloatArray(MAX_STAMPS)
+    val stampY = FloatArray(MAX_STAMPS)
+    val stampFrac = FloatArray(MAX_STAMPS)
+    val stampAngleDeg = FloatArray(MAX_STAMPS)
+    var stampCount: Int = 0
+
+    var hasRenderablePath: Boolean = false
+    var effectiveTailLenPx: Float = 0f
+
+    fun slotAt(logicalIndex: Int): Int = (head - logicalIndex) and SAMPLE_MASK
+
+    fun pushFront(offX: Float, offY: Float, age: Float) {
+        if (count == 0) {
+            head = 0
+            count = 1
+        } else {
+            head = (head + 1) and SAMPLE_MASK
+            if (count < MAX_SAMPLES) count++
+        }
+        bufOffX[head] = offX
+        bufOffY[head] = offY
+        bufAge[head] = age
     }
 
     fun reset() {
         head = 0
         count = 0
+        timeSincePushSec = 0f
+        lastMoveDirX = 0f
+        lastMoveDirY = 0f
+        smoothVx = 0f
+        smoothVy = 0f
+        velocityInitialized = false
+        energy = 0f
+        stampCount = 0
+        hasRenderablePath = false
+        effectiveTailLenPx = 0f
+        for (i in 0 until LAYER_COUNT) layerPaths[i].reset()
+    }
+}
+
+internal object SmoothExtrudeRenderer {
+    private val LEN_FRACS = floatArrayOf(1.00f, 0.82f, 0.64f, 0.46f, 0.30f, 0.16f)
+    private val WIDTH_FRACS = floatArrayOf(0.22f, 0.36f, 0.50f, 0.66f, 0.82f, 1.00f)
+    private val TARGET_CUM_ALPHA = floatArrayOf(0.12f, 0.26f, 0.42f, 0.60f, 0.80f, 1.00f)
+    private val FULL_LAYERS = intArrayOf(0, 1, 2, 3, 4, 5)
+    private val COMPACT_LAYERS = intArrayOf(0, 2, 4, 5)
+
+    fun update(
+        state: SmoothExtrudeState,
+        dxPx: Float,
+        dyPx: Float,
+        vxPx: Float,
+        vyPx: Float,
+        dtSec: Float,
+        density: Float,
+        enabled: Boolean,
+        mode: String,
+        style: String = MotionConfig.EXTRUDE_STYLE_SOLID,
+        intensityPercent: Int = MotionConfig.DEFAULT_EXTRUDE_INTENSITY,
+        lengthPercent: Int = MotionConfig.DEFAULT_EXTRUDE_LENGTH,
+        thicknessPercent: Int = MotionConfig.DEFAULT_EXTRUDE_THICKNESS
+    ) {
+        if (!enabled) {
+            state.reset()
+            return
+        }
+        if (
+            !dxPx.isFinite() || !dyPx.isFinite() ||
+            !vxPx.isFinite() || !vyPx.isFinite() ||
+            !dtSec.isFinite() || !density.isFinite()
+        ) {
+            return
+        }
+
+        val dt = dtSec.coerceIn(0.001f, 0.05f)
+        val safeDensity = density.coerceAtLeast(0.08f)
+        val intensity = intensityPercent.coerceIn(
+            MotionConfig.MIN_EXTRUDE_INTENSITY,
+            MotionConfig.MAX_EXTRUDE_INTENSITY
+        ) / 100f
+        val lengthNorm = ((lengthPercent.coerceIn(
+            MotionConfig.MIN_EXTRUDE_LENGTH,
+            MotionConfig.MAX_EXTRUDE_LENGTH
+        ) - MotionConfig.MIN_EXTRUDE_LENGTH).toFloat() /
+            (MotionConfig.MAX_EXTRUDE_LENGTH - MotionConfig.MIN_EXTRUDE_LENGTH).toFloat()).coerceIn(0f, 1f)
+        val thicknessNorm = ((thicknessPercent.coerceIn(
+            MotionConfig.MIN_EXTRUDE_THICKNESS,
+            MotionConfig.MAX_EXTRUDE_THICKNESS
+        ) - MotionConfig.MIN_EXTRUDE_THICKNESS).toFloat() /
+            (MotionConfig.MAX_EXTRUDE_THICKNESS - MotionConfig.MIN_EXTRUDE_THICKNESS).toFloat()).coerceIn(0f, 1f)
+
+        val maxAgeSec = 0.24f + 0.38f * lengthNorm
+
+        val speed = hypot(vxPx, vyPx)
+        if (!state.velocityInitialized) {
+            state.smoothVx = vxPx
+            state.smoothVy = vyPx
+            state.velocityInitialized = true
+        }
+
+        val dvx = vxPx - state.smoothVx
+        val dvy = vyPx - state.smoothVy
+        val impulseMag = hypot(dvx, dvy)
+
+        val baselineAlpha = 1f - exp(-dt * 2.6f)
+        state.smoothVx += dvx * baselineAlpha
+        state.smoothVy += dvy * baselineAlpha
+
+        val rawEnergy = if (mode == MotionConfig.EXTRUDE_MODE_SPEED) {
+            val thresholdPx = 8f * safeDensity
+            val maxSpeedPx = 170f * safeDensity
+            ((speed - thresholdPx) / (maxSpeedPx - thresholdPx)).coerceIn(0f, 1f)
+        } else {
+            val impulseThresholdPx = 9f * safeDensity
+            val impulseMaxPx = 110f * safeDensity
+            ((impulseMag - impulseThresholdPx) / (impulseMaxPx - impulseThresholdPx)).coerceIn(0f, 1f)
+        }
+
+        val targetEnergy = if (rawEnergy.isFinite() && rawEnergy > 0f) rawEnergy.pow(0.68f) else 0f
+        val attackRate = if (mode == MotionConfig.EXTRUDE_MODE_IMPULSE) 14f else 11f
+        val releaseRate = if (mode == MotionConfig.EXTRUDE_MODE_IMPULSE) 5.8f else 5.0f
+        val rate = if (targetEnergy > state.energy) attackRate else releaseRate
+
+        state.energy += (targetEnergy - state.energy) * (1f - exp(-dt * rate))
+        if (!state.energy.isFinite() || state.energy < 0.008f) state.energy = 0f
+
+        for (i in 0 until state.count) {
+            val s = state.slotAt(i)
+            state.bufOffX[s] -= dxPx
+            state.bufOffY[s] -= dyPx
+            state.bufAge[s] += dt
+        }
+        state.timeSincePushSec += dt
+
+        val frameDist = hypot(dxPx, dyPx)
+        if (frameDist.isFinite() && frameDist > 0.05f * safeDensity) {
+            val nx = dxPx / frameDist
+            val ny = dyPx / frameDist
+            val turned = (state.lastMoveDirX != 0f || state.lastMoveDirY != 0f) &&
+                (state.lastMoveDirX * nx + state.lastMoveDirY * ny < 0.82f)
+            state.lastMoveDirX = nx
+            state.lastMoveDirY = ny
+
+            val distToPrev = if (state.count > 0) {
+                val latest = state.slotAt(0)
+                hypot(-dxPx - state.bufOffX[latest], -dyPx - state.bufOffY[latest])
+            } else {
+                Float.MAX_VALUE
+            }
+            val shouldPush = state.count == 0 ||
+                turned ||
+                distToPrev >= 1.5f * safeDensity ||
+                state.timeSincePushSec >= 0.015f
+
+            if (shouldPush) {
+                state.pushFront(-dxPx, -dyPx, dt)
+                state.timeSincePushSec = 0f
+            }
+        }
+
+        while (state.count > 0 && state.bufAge[state.slotAt(state.count - 1)] > maxAgeSec) {
+            if (state.count >= 2 && state.bufAge[state.slotAt(state.count - 2)] <= maxAgeSec) break
+            state.count--
+        }
+        if (state.count == 1 && state.bufAge[state.slotAt(0)] > maxAgeSec) {
+            state.count = 0
+        }
+
+        if (state.count == 0 || state.energy <= 0.008f) {
+            state.hasRenderablePath = false
+            state.stampCount = 0
+            state.effectiveTailLenPx = 0f
+            return
+        }
+
+        var totalArcLen = 0f
+        var px = 0f
+        var py = 0f
+        var pa = 0f
+        for (i in 0 until state.count) {
+            val s = state.slotAt(i)
+            val rawX = state.bufOffX[s]
+            val rawY = state.bufOffY[s]
+            val rawA = state.bufAge[s]
+            val cx: Float
+            val cy: Float
+            val stopAfter: Boolean
+            if (rawA >= maxAgeSec) {
+                val denom = (rawA - pa).coerceAtLeast(0.0001f)
+                val f = ((maxAgeSec - pa) / denom).coerceIn(0f, 1f)
+                cx = px + (rawX - px) * f
+                cy = py + (rawY - py) * f
+                stopAfter = true
+            } else {
+                cx = rawX
+                cy = rawY
+                stopAfter = false
+            }
+            totalArcLen += hypot(cx - px, cy - py)
+            px = cx
+            py = cy
+            pa = rawA
+            if (stopAfter) break
+        }
+
+        val maxTailPx = (18f + 78f * lengthNorm) * safeDensity * (0.45f + 0.55f * intensity)
+        val effectiveLen = minOf(totalArcLen, maxTailPx) * state.energy.pow(0.40f)
+        if (!effectiveLen.isFinite() || effectiveLen <= 0.5f * safeDensity) {
+            state.hasRenderablePath = false
+            state.stampCount = 0
+            state.effectiveTailLenPx = 0f
+            return
+        }
+
+        state.effectiveTailLenPx = effectiveLen
+        state.hasRenderablePath = true
+
+        if (style == MotionConfig.EXTRUDE_STYLE_DASHED) {
+            for (k in 0 until SmoothExtrudeState.LAYER_COUNT) {
+                state.layerPaths[k].reset()
+            }
+            buildStamps(
+                state = state,
+                maxAgeSec = maxAgeSec,
+                targetLenPx = effectiveLen,
+                safeDensity = safeDensity,
+                thicknessNorm = thicknessNorm
+            )
+        } else {
+            state.stampCount = 0
+            for (k in 0 until SmoothExtrudeState.LAYER_COUNT) {
+                buildTrimmedPath(
+                    path = state.layerPaths[k],
+                    state = state,
+                    maxAgeSec = maxAgeSec,
+                    targetLenPx = effectiveLen * LEN_FRACS[k]
+                )
+            }
+        }
     }
 
-    fun drawTrail(
-        canvas: Canvas,
-        anchorX: Float,
-        anchorY: Float,
-        baseRadiusPx: Float,
-        baseColor: Int,
-        baseAlpha: Int,
-        intensity: Float,
-        mode: MotionConfig.ExtrudeMode,
-        nowMs: Long,
-        maxAgeMs: Long = 320L,
-        motionScale: Float = 1f
+    private fun buildTrimmedPath(
+        path: Path,
+        state: SmoothExtrudeState,
+        maxAgeSec: Float,
+        targetLenPx: Float
     ) {
-        val safeIntensity = intensity.coerceIn(0f, 1f)
-        if (mode == MotionConfig.ExtrudeMode.OFF || safeIntensity <= 0.01f || count < 2) return
+        path.reset()
+        if (!targetLenPx.isFinite() || targetLenPx <= 0.05f || state.count == 0) return
 
-        val latestIdx = (head - 1 + capacity) % capacity
-        val red = Color.red(baseColor)
-        val green = Color.green(baseColor)
-        val blue = Color.blue(baseColor)
-        val scaledMaxAge = (maxAgeMs * (0.55f + 0.65f * safeIntensity)).toLong().coerceAtLeast(100L)
+        path.moveTo(0f, 0f)
+        var px = 0f
+        var py = 0f
+        var pa = 0f
+        var accLen = 0f
 
-        for (i in 0 until count - 1) {
-            val idxCurr = ((latestIdx - i) % capacity + capacity) % capacity
-            val idxPrev = ((latestIdx - i - 1) % capacity + capacity) % capacity
-
-            val ageMs = nowMs - timeBuf[idxPrev]
-            if (ageMs < 0L) continue
-            if (ageMs > scaledMaxAge) break
-
-            val normAge = (ageMs.toFloat() / scaledMaxAge.toFloat()).coerceIn(0f, 1f)
-            val fade = (1f - normAge) * (1f - normAge)
-            val impulseFactor = if (mode == MotionConfig.ExtrudeMode.IMPULSE_ONLY) {
-                impulseBuf[idxCurr]
+        for (i in 0 until state.count) {
+            val s = state.slotAt(i)
+            val rawX = state.bufOffX[s]
+            val rawY = state.bufOffY[s]
+            val rawA = state.bufAge[s]
+            val cx: Float
+            val cy: Float
+            val stopAfter: Boolean
+            if (rawA >= maxAgeSec) {
+                val denom = (rawA - pa).coerceAtLeast(0.0001f)
+                val f = ((maxAgeSec - pa) / denom).coerceIn(0f, 1f)
+                cx = px + (rawX - px) * f
+                cy = py + (rawY - py) * f
+                stopAfter = true
             } else {
-                1f
+                cx = rawX
+                cy = rawY
+                stopAfter = false
             }
-            if (impulseFactor <= 0.02f) continue
 
-            val x1 = anchorX + dxBuf[idxCurr] * motionScale
-            val y1 = anchorY + dyBuf[idxCurr] * motionScale
-            val x2 = anchorX + dxBuf[idxPrev] * motionScale
-            val y2 = anchorY + dyBuf[idxPrev] * motionScale
-
-            val distSq = (x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2)
-            if (distSq < 0.25f) continue
-
-            val alpha = (baseAlpha * fade * safeIntensity * impulseFactor * 0.72f)
-                .roundToInt()
-                .coerceIn(0, 255)
-            if (alpha <= 1) continue
-
-            trailPaint.color = Color.argb(alpha, red, green, blue)
-            trailPaint.strokeWidth = (baseRadiusPx * 2f * (1f - normAge * 0.72f)).coerceAtLeast(1.5f)
-            canvas.drawLine(x1, y1, x2, y2, trailPaint)
+            val segLen = hypot(cx - px, cy - py)
+            if (segLen.isFinite() && segLen > 0.0001f) {
+                if (accLen + segLen >= targetLenPx) {
+                    val f = ((targetLenPx - accLen) / segLen).coerceIn(0f, 1f)
+                    path.lineTo(px + (cx - px) * f, py + (cy - py) * f)
+                    break
+                }
+                path.lineTo(cx, cy)
+                accLen += segLen
+            }
+            px = cx
+            py = cy
+            pa = rawA
+            if (stopAfter) break
         }
+    }
+
+    private fun buildStamps(
+        state: SmoothExtrudeState,
+        maxAgeSec: Float,
+        targetLenPx: Float,
+        safeDensity: Float,
+        thicknessNorm: Float
+    ) {
+        state.stampCount = 0
+        if (!targetLenPx.isFinite() || targetLenPx <= 0.5f || state.count == 0) return
+
+        val minStep = (1.6f + 0.8f * thicknessNorm) * safeDensity
+        val stepLen = maxOf(targetLenPx / SmoothExtrudeState.MAX_STAMPS.toFloat(), minStep)
+        var nextDist = stepLen * 0.7f
+        var accLen = 0f
+        var px = 0f
+        var py = 0f
+        var pa = 0f
+
+        for (i in 0 until state.count) {
+            val s = state.slotAt(i)
+            val rawX = state.bufOffX[s]
+            val rawY = state.bufOffY[s]
+            val rawA = state.bufAge[s]
+            val cx: Float
+            val cy: Float
+            val stopAfter: Boolean
+            if (rawA >= maxAgeSec) {
+                val denom = (rawA - pa).coerceAtLeast(0.0001f)
+                val f = ((maxAgeSec - pa) / denom).coerceIn(0f, 1f)
+                cx = px + (rawX - px) * f
+                cy = py + (rawY - py) * f
+                stopAfter = true
+            } else {
+                cx = rawX
+                cy = rawY
+                stopAfter = false
+            }
+
+            val segLen = hypot(cx - px, cy - py)
+            if (segLen.isFinite() && segLen > 0.0001f) {
+                while (accLen + segLen >= nextDist && nextDist <= targetLenPx && state.stampCount < SmoothExtrudeState.MAX_STAMPS) {
+                    val f = ((nextDist - accLen) / segLen).coerceIn(0f, 1f)
+                    val idx = state.stampCount
+                    state.stampX[idx] = px + (cx - px) * f
+                    state.stampY[idx] = py + (cy - py) * f
+                    state.stampFrac[idx] = (nextDist / targetLenPx).coerceIn(0f, 1f)
+                    state.stampAngleDeg[idx] =
+                        Math.toDegrees(atan2((py - cy).toDouble(), (px - cx).toDouble())).toFloat() + 90f
+                    state.stampCount++
+                    nextDist += stepLen
+                }
+                accLen += segLen
+            }
+            if (accLen >= targetLenPx || state.stampCount >= SmoothExtrudeState.MAX_STAMPS || stopAfter) break
+            px = cx
+            py = cy
+            pa = rawA
+        }
+    }
+
+    fun draw(
+        canvas: Canvas,
+        paint: Paint,
+        state: SmoothExtrudeState,
+        shapeMode: String,
+        shapePath: Path,
+        shapeRect: RectF,
+        dotX: Float,
+        dotY: Float,
+        dotRadiusPx: Float,
+        dotColorRgb: Int,
+        dotAlphaInt: Int,
+        dotLifeAlpha: Float,
+        dotRotDeg: Float,
+        density: Float,
+        enabled: Boolean,
+        style: String,
+        intensityPercent: Int,
+        thicknessPercent: Int,
+        compactLayers: Boolean = false
+    ) {
+        if (!enabled || !state.hasRenderablePath || state.energy <= 0.008f || dotAlphaInt < 3) return
+        if (
+            !dotX.isFinite() || !dotY.isFinite() ||
+            !dotRadiusPx.isFinite() || dotRadiusPx <= 0.01f ||
+            !dotLifeAlpha.isFinite() || !dotRotDeg.isFinite() ||
+            !density.isFinite()
+        ) {
+            return
+        }
+
+        val safeDensity = density.coerceAtLeast(0.08f)
+        val intensity = intensityPercent.coerceIn(
+            MotionConfig.MIN_EXTRUDE_INTENSITY,
+            MotionConfig.MAX_EXTRUDE_INTENSITY
+        ) / 100f
+        val thicknessNorm = ((thicknessPercent.coerceIn(
+            MotionConfig.MIN_EXTRUDE_THICKNESS,
+            MotionConfig.MAX_EXTRUDE_THICKNESS
+        ) - MotionConfig.MIN_EXTRUDE_THICKNESS).toFloat() /
+            (MotionConfig.MAX_EXTRUDE_THICKNESS - MotionConfig.MIN_EXTRUDE_THICKNESS).toFloat()).coerceIn(0f, 1f)
+
+        val life = dotLifeAlpha.coerceIn(0f, 1f)
+        val fasterFade = life * life
+
+        val dotAlphaNorm = (dotAlphaInt / 255f).coerceIn(0f, 1f)
+        val maxBaseRatio = 0.24f + 0.56f * intensity
+        val targetHeadAlpha = (dotAlphaNorm * maxBaseRatio * state.energy.pow(0.85f) * fasterFade)
+            .coerceIn(0f, dotAlphaNorm * 0.85f)
+        if (targetHeadAlpha < 0.01f) return
+
+        val r = Color.red(dotColorRgb)
+        val g = Color.green(dotColorRgb)
+        val b = Color.blue(dotColorRgb)
+        paint.shader = null
+
+        if (style == MotionConfig.EXTRUDE_STYLE_DASHED) {
+            if (state.stampCount == 0) return
+            paint.style = Paint.Style.FILL
+            val minGapPx = maxOf(dotRadiusPx * (1.15f + 0.65f * thicknessNorm), 2.8f * safeDensity)
+            var lastX = 0f
+            var lastY = 0f
+
+            for (i in 0 until state.stampCount) {
+                val sx = state.stampX[i]
+                val sy = state.stampY[i]
+                if (!sx.isFinite() || !sy.isFinite()) continue
+                if (hypot(sx - lastX, sy - lastY) < minGapPx) continue
+                lastX = sx
+                lastY = sy
+
+                val frac = state.stampFrac[i]
+                val taper = (1f - 0.72f * frac).coerceIn(0.20f, 1f)
+                val miniR = maxOf(
+                    0.45f * safeDensity,
+                    dotRadiusPx * (0.24f + 0.56f * thicknessNorm) * taper
+                )
+                val aInt = (targetHeadAlpha * (1f - frac).pow(1.15f) * 255f).roundToInt().coerceIn(0, 255)
+                if (aInt <= 2) continue
+
+                paint.color = Color.argb(aInt, r, g, b)
+                val drawX = dotX + sx
+                val drawY = dotY + sy
+                if (shapeMode == MotionConfig.SHAPE_CIRCLE) {
+                    canvas.drawCircle(drawX, drawY, miniR, paint)
+                } else {
+                    canvas.save()
+                    canvas.translate(drawX, drawY)
+                    val rot = if (shapeMode == MotionConfig.SHAPE_SQUARE || shapeMode == MotionConfig.SHAPE_STAR) {
+                        dotRotDeg * 0.6f + i * 10f
+                    } else {
+                        state.stampAngleDeg[i]
+                    }
+                    canvas.rotate(rot)
+                    ShapeRenderer.buildShapePath(shapeMode, miniR, shapePath, shapeRect)
+                    canvas.drawPath(shapePath, paint)
+                    canvas.restore()
+                }
+            }
+            return
+        }
+
+        val headWidthPx = minOf(
+            dotRadiusPx * 1.35f,
+            maxOf(dotRadiusPx * (0.24f + 0.96f * thicknessNorm), 0.45f * safeDensity)
+        )
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+
+        canvas.save()
+        canvas.translate(dotX, dotY)
+
+        val layers = if (compactLayers) COMPACT_LAYERS else FULL_LAYERS
+        var cumAlpha = 0f
+        for (k in layers) {
+            val desiredCum = TARGET_CUM_ALPHA[k] * targetHeadAlpha
+            val denom = (1f - cumAlpha).coerceAtLeast(0.001f)
+            val layerAlphaF = ((desiredCum - cumAlpha) / denom).coerceIn(0f, 1f)
+            cumAlpha = 1f - (1f - cumAlpha) * (1f - layerAlphaF)
+
+            val layerAlphaInt = (layerAlphaF * 255f).roundToInt().coerceIn(0, 255)
+            if (layerAlphaInt <= 0) continue
+
+            paint.strokeWidth = (headWidthPx * WIDTH_FRACS[k]).coerceAtLeast(0.4f)
+            paint.color = Color.argb(layerAlphaInt, r, g, b)
+            canvas.drawPath(state.layerPaths[k], paint)
+        }
+
+        canvas.restore()
     }
 }
