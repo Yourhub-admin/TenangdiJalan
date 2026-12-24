@@ -17,6 +17,7 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Region
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -38,9 +39,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -51,6 +50,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -83,7 +83,7 @@ class MainActivity : AppCompatActivity() {
             "https://api.github.com/repos/Yourhub-admin/TenangdiJalan/releases/latest"
         private const val TRIP_HISTORY_FILENAME = "trip_smoothness_history.json"
 
-        // UI-only accordion persistence keys (tidak menyentuh MotionConfig)
+        // UI-only persistence keys (tidak menyentuh MotionConfig)
         private const val UI_CARD_PROFILE = "ui_card_profile_expanded"
         private const val UI_CARD_APPEARANCE = "ui_card_appearance_expanded"
         private const val UI_CARD_EXTRUDE = "ui_card_extrude_expanded"
@@ -91,6 +91,7 @@ class MainActivity : AppCompatActivity() {
         private const val UI_CARD_POWER = "ui_card_power_expanded"
         private const val UI_CARD_HISTORY = "ui_card_history_expanded"
         private const val UI_CARD_SYSTEM = "ui_card_system_expanded"
+        private const val UI_NOTIF_PERM_REQUESTED = "ui_notif_perm_requested"
 
         // Palette bersih & minimalis (dark neutral + aksen biru tegas)
         private const val COL_BG = 0xFF0B1020.toInt()
@@ -455,7 +456,7 @@ class MainActivity : AppCompatActivity() {
 
         mainScrollView.addView(
             listContainer,
-            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         root.addView(
             mainScrollView,
@@ -570,9 +571,8 @@ class MainActivity : AppCompatActivity() {
         val paletteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         MotionConfig.previewThemes.forEachIndexed { idx, palette ->
             if (idx > 0) paletteRow.addView(spacerH(6))
-            val chip = makeCompactChip(palette.label.replace(" ", "\n").let {
-                if (palette.id == MotionConfig.PREVIEW_THEME_MIDNIGHT) "Midnight" else "Obsidian"
-            }) {
+            val chipLabel = if (palette.id == MotionConfig.PREVIEW_THEME_MIDNIGHT) "Midnight" else "Obsidian"
+            val chip = makeCompactChip(chipLabel) {
                 updatePrefsAndReload {
                     putBoolean(MotionConfig.KEY_PREVIEW_DARK, true)
                     putString(MotionConfig.KEY_PREVIEW_THEME, palette.id)
@@ -817,6 +817,10 @@ class MainActivity : AppCompatActivity() {
             body.addView(spacerV(6))
 
             spectrumView = ColorSpectrumView(this) { hue, sat ->
+                if (hexInput.hasFocus()) {
+                    hexInput.clearFocus()
+                    hideKeyboard(hexInput)
+                }
                 val v = settings.dotVal.coerceIn(0f, 1f)
                 val newColor = Color.HSVToColor(floatArrayOf(hue, sat, v))
                 updatePrefsAndReload {
@@ -840,6 +844,10 @@ class MainActivity : AppCompatActivity() {
                 unit = "%"
             ) { newPct, fromUser ->
                 if (fromUser && !isBindingUi) {
+                    if (hexInput.hasFocus()) {
+                        hexInput.clearFocus()
+                        hideKeyboard(hexInput)
+                    }
                     val v = newPct / 100f
                     val h = settings.dotHue.coerceIn(0f, 360f)
                     val s = settings.dotSat.coerceIn(0f, 1f)
@@ -881,7 +889,7 @@ class MainActivity : AppCompatActivity() {
                 typeface = Typeface.MONOSPACE
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 imeOptions = EditorInfo.IME_ACTION_DONE
-                filters = arrayOf(InputFilter.LengthFilter(7))
+                filters = arrayOf(InputFilter.LengthFilter(10))
                 isSingleLine = true
                 setPadding(dp(12), dp(8), dp(12), dp(8))
                 background = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
@@ -1727,8 +1735,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission()) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATION)
-            return
+            val alreadyAsked = prefs.getBoolean(UI_NOTIF_PERM_REQUESTED, false)
+            if (!alreadyAsked) {
+                prefs.edit().putBoolean(UI_NOTIF_PERM_REQUESTED, true).apply()
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATION)
+                return
+            }
         }
 
         startOverlayServiceInternal()
@@ -1875,19 +1887,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestNotificationPermissionOrSettings() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission()) {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                REQ_NOTIFICATION
-            )
-        } else {
-            try {
-                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-                }
-                startActivity(intent)
-            } catch (_: Throwable) {}
+            val alreadyAsked = prefs.getBoolean(UI_NOTIF_PERM_REQUESTED, false)
+            if (!alreadyAsked || ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.POST_NOTIFICATIONS)) {
+                prefs.edit().putBoolean(UI_NOTIF_PERM_REQUESTED, true).apply()
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_NOTIFICATION
+                )
+                return
+            }
         }
+        try {
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {}
     }
 
     // --- Defensive Trip History Viewer ---
@@ -2120,6 +2136,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     isCheckingUpdate = false
                     btnCheckUpdate.text = "Cek Pembaruan"
                     btnCheckUpdate.alpha = 1f
@@ -2148,6 +2165,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (t: Throwable) {
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     isCheckingUpdate = false
                     btnCheckUpdate.text = "Cek Pembaruan"
                     btnCheckUpdate.alpha = 1f
@@ -2311,12 +2329,18 @@ class MainActivity : AppCompatActivity() {
         return row to right
     }
 
-    private fun setContainerEnabled(container: ViewGroup, enabled: Boolean) {
-        container.alpha = if (enabled) 1f else 0.42f
+    private fun setContainerEnabled(
+        container: ViewGroup,
+        enabled: Boolean,
+        applyAlpha: Boolean = true
+    ) {
+        if (applyAlpha) {
+            container.alpha = if (enabled) 1f else 0.42f
+        }
         for (i in 0 until container.childCount) {
             val child = container.getChildAt(i)
             child.isEnabled = enabled
-            if (child is ViewGroup) setContainerEnabled(child, enabled)
+            if (child is ViewGroup) setContainerEnabled(child, enabled, applyAlpha = false)
         }
     }
 
@@ -2547,11 +2571,14 @@ class MainActivity : AppCompatActivity() {
         private var demoRemainingSec = 0f
         private var demoElapsedSec = 0f
 
-        private val frameCallback = Choreographer.FrameCallback { nanos ->
-            if (!loopRunning) return@FrameCallback
-            stepSimulation(nanos)
-            choreographer.postFrameCallback(frameCallback)
-        }
+        private val frameCallback: Choreographer.FrameCallback =
+            object : Choreographer.FrameCallback {
+                override fun doFrame(nanos: Long) {
+                    if (!loopRunning) return
+                    stepSimulation(nanos)
+                    choreographer.postFrameCallback(this)
+                }
+            }
 
         fun applyState(s: MotionConfig.MotionSettings, pillSize: Int, pillOpacity: Int) {
             activeSettings = s
@@ -2805,13 +2832,18 @@ class MainActivity : AppCompatActivity() {
 
             // Dots clipped outside sterile zone
             canvas.save()
-            canvas.clipOutPath(sterilePath)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                canvas.clipOutPath(sterilePath)
+            } else {
+                @Suppress("DEPRECATION")
+                canvas.clipPath(sterilePath, Region.Op.DIFFERENCE)
+            }
 
             val baseAlpha = (s.opacity / 100f * 255f).roundToInt().coerceIn(0, 255)
             val r = Color.red(s.dotColor)
             val g = Color.green(s.dotColor)
             val b = Color.blue(s.dotColor)
-            val haloRgb = if (Color.luminance(s.dotColor) < 0.35f) 255 else 0
+            val haloRgb = if (ColorUtils.calculateLuminance(s.dotColor) < 0.35) 255 else 0
             val effScale = RaindropLayout.effectiveScale((s.size / 100f).coerceIn(0.4f, 5.0f))
             val basePx = RaindropLayout.BASE_DOT_DP * simDensity * effScale
             val shapeReach = if (s.shape == MotionConfig.SHAPE_CIRCLE) 1.0f else 1.24f
@@ -2917,9 +2949,12 @@ class MainActivity : AppCompatActivity() {
                     screenRect.right - marginX - pw
                 }
                 val rawPy = screenRect.top + screenRect.height() * (s.edgePillYPercent / 100f)
-                val py = rawPy.coerceIn(screenRect.top + 12f * density, (screenRect.bottom - ph - 4f * density).coerceAtLeast(screenRect.top + 12f * density))
+                val py = rawPy.coerceIn(
+                    screenRect.top + 12f * density,
+                    (screenRect.bottom - ph - 4f * density).coerceAtLeast(screenRect.top + 12f * density)
+                )
                 val alphaFactor = (pillOpacityPct / 100f).coerceIn(0.2f, 1f)
-                val pillTextColor = if (Color.luminance(s.dotColor) < 0.35f) Color.WHITE else s.dotColor
+                val pillTextColor = if (ColorUtils.calculateLuminance(s.dotColor) < 0.35) Color.WHITE else s.dotColor
 
                 pillRect.set(px, py, px + pw, py + ph)
                 val corner = 12f * simDensity * scale * 1.45f
