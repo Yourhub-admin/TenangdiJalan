@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -54,6 +55,7 @@ import androidx.core.graphics.ColorUtils
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -83,6 +85,9 @@ class MainActivity : AppCompatActivity() {
             "https://api.github.com/repos/Yourhub-admin/TenangdiJalan/releases/latest"
         private const val TRIP_HISTORY_FILENAME = "trip_smoothness_history.json"
 
+        private const val SERVICE_SYNC_INTERVAL_MS = 120L
+        private const val SERVICE_SYNC_MAX_POLLS = 6
+
         // UI-only persistence keys (tidak menyentuh MotionConfig)
         private const val UI_CARD_PROFILE = "ui_card_profile_expanded"
         private const val UI_CARD_APPEARANCE = "ui_card_appearance_expanded"
@@ -92,6 +97,17 @@ class MainActivity : AppCompatActivity() {
         private const val UI_CARD_HISTORY = "ui_card_history_expanded"
         private const val UI_CARD_SYSTEM = "ui_card_system_expanded"
         private const val UI_NOTIF_PERM_REQUESTED = "ui_notif_perm_requested"
+        private const val UI_LOC_PERM_REQUESTED = "ui_loc_perm_requested"
+
+        private val CARD_PREF_KEYS = listOf(
+            UI_CARD_PROFILE,
+            UI_CARD_APPEARANCE,
+            UI_CARD_EXTRUDE,
+            UI_CARD_GPS,
+            UI_CARD_POWER,
+            UI_CARD_HISTORY,
+            UI_CARD_SYSTEM
+        )
 
         // Palette bersih & minimalis (dark neutral + aksen biru tegas)
         private const val COL_BG = 0xFF0B1020.toInt()
@@ -114,6 +130,7 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // Extra prefs (dikelola bersama MotionOverlayService)
+    private var autoStartEnabled = true
     private var edgePillSizePercent = MotionOverlayService.DEFAULT_EDGE_PILL_SIZE
     private var edgePillOpacityPercent = MotionOverlayService.DEFAULT_EDGE_PILL_OPACITY
     private var autoStopEnabled = true
@@ -122,8 +139,17 @@ class MainActivity : AppCompatActivity() {
 
     private var isBindingUi = false
     private var historyReceiverRegistered = false
+    private var prefsListenerRegistered = false
     private var styleBroadcastScheduled = false
     private var isCheckingUpdate = false
+    private var cachedOverlayGranted = false
+
+    // Service state polling & double-tap guard
+    private var isServiceActionPending = false
+    private var expectedServiceRunning: Boolean? = null
+    private var expectedServicePaused: Boolean? = null
+    private var serviceSyncPollCount = 0
+    private var serviceSyncRunnable: Runnable? = null
 
     private val styleBroadcastRunnable = Runnable {
         styleBroadcastScheduled = false
@@ -136,6 +162,17 @@ class MainActivity : AppCompatActivity() {
     private val historyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             refreshHistorySection()
+        }
+    }
+
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (isBindingUi || isServiceActionPending) return@OnSharedPreferenceChangeListener
+        if (key == MotionConfig.KEY_SERVICE_ENABLED || key == MotionConfig.KEY_PAUSED) {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed && !isServiceActionPending) {
+                    refreshServiceStatusAndPermissions()
+                }
+            }
         }
     }
 
@@ -204,6 +241,7 @@ class MainActivity : AppCompatActivity() {
 
     // Card 4: GPS & Edge Pill
     private lateinit var swGpsMaster: Switch
+    private lateinit var swAutoStart: Switch
     private lateinit var swEdgePill: Switch
     private val pillSideChipMap = LinkedHashMap<String, TextView>()
     private lateinit var sbPillY: SeekBar
@@ -229,6 +267,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var swSmoothness: Switch
     private lateinit var historyListContainer: LinearLayout
     private lateinit var historyEmptyText: TextView
+    private lateinit var historyMoreText: TextView
     private lateinit var btnClearHistory: TextView
 
     // Card 7: System & Update
@@ -241,6 +280,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences(MotionConfig.PREFS_NAME, Context.MODE_PRIVATE)
+        cachedOverlayGranted = Settings.canDrawOverlays(this)
         loadAllPrefs()
 
         buildRootUi()
@@ -263,6 +303,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        cancelServiceSync()
+        cachedOverlayGranted = Settings.canDrawOverlays(this)
+        if (!prefsListenerRegistered) {
+            prefs.registerOnSharedPreferenceChangeListener(prefsListener)
+            prefsListenerRegistered = true
+        }
         loadAllPrefs()
         bindStateToUi()
         refreshServiceStatusAndPermissions()
@@ -271,13 +317,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        cancelServiceSync()
+        if (prefsListenerRegistered) {
+            prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+            prefsListenerRegistered = false
+        }
         livePreview.stopLoop()
         super.onPause()
     }
 
     override fun onDestroy() {
+        cancelServiceSync()
         mainHandler.removeCallbacksAndMessages(null)
         livePreview.stopLoop()
+        if (prefsListenerRegistered) {
+            prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+            prefsListenerRegistered = false
+        }
         if (historyReceiverRegistered) {
             try { unregisterReceiver(historyReceiver) } catch (_: Exception) {}
             historyReceiverRegistered = false
@@ -327,6 +383,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadAllPrefs() {
         settings = MotionConfig.loadAndMigrate(prefs)
+        autoStartEnabled = prefs.getBoolean(MotionConfig.KEY_AUTO_START, settings.gpsMasterEnabled)
+
         edgePillSizePercent = prefs.getInt(
             MotionOverlayService.KEY_EDGE_PILL_SIZE,
             MotionOverlayService.DEFAULT_EDGE_PILL_SIZE
@@ -397,33 +455,50 @@ class MainActivity : AppCompatActivity() {
         bindStateToUi()
     }
 
-    // --- UI Construction (dibangun sekali agar posisi scroll selalu stabil) ---
+    // --- UI Construction (dibangun sekali, adaptif untuk layar pendek/landscape) ---
     private fun buildRootUi() {
+        val config = resources.configuration
+        val isCompactLayout =
+            config.orientation == Configuration.ORIENTATION_LANDSCAPE || config.screenHeightDp < 640
+        val previewWidthDp = when {
+            isCompactLayout -> 96
+            config.screenHeightDp < 740 -> 102
+            else -> 116
+        }
+        val previewHeightDp = when {
+            isCompactLayout -> 162
+            config.screenHeightDp < 740 -> 172
+            else -> 196
+        }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(COL_BG)
             fitsSystemWindows = true
         }
 
-        // Fixed Top Header + Live Phone Mockup + Action Controls
+        val heroSection = buildHeroPreviewSection(previewWidthDp, previewHeightDp)
+        val actionStrip = buildActionStrip()
+        permissionBanner = buildPermissionBanner()
+
         val topContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(12), dp(16), dp(10))
             setBackgroundColor(COL_BG)
         }
         topContainer.addView(buildHeaderRow())
-        topContainer.addView(spacerV(10))
-        topContainer.addView(buildHeroPreviewSection())
-        topContainer.addView(spacerV(10))
-        topContainer.addView(buildActionStrip())
-        permissionBanner = buildPermissionBanner()
-        topContainer.addView(permissionBanner)
+        if (!isCompactLayout) {
+            topContainer.addView(spacerV(10))
+            topContainer.addView(heroSection)
+            topContainer.addView(spacerV(10))
+            topContainer.addView(actionStrip)
+            topContainer.addView(permissionBanner)
+        }
         root.addView(
             topContainer,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
-        // Subtle divider separating sticky preview from scrollable cards
         root.addView(
             View(this).apply { setBackgroundColor(COL_BORDER) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
@@ -438,6 +513,14 @@ class MainActivity : AppCompatActivity() {
         val listContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(12), dp(16), dp(28))
+        }
+
+        if (isCompactLayout) {
+            listContainer.addView(heroSection)
+            listContainer.addView(spacerV(10))
+            listContainer.addView(actionStrip)
+            listContainer.addView(permissionBanner)
+            listContainer.addView(spacerV(10))
         }
 
         listContainer.addView(buildProfileCard())
@@ -471,17 +554,20 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val titleCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val title = TextView(this).apply {
             text = "TenangdiJalan"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
         }
+        val installedVer = readInstalledVersionName()
         val versionText = TextView(this).apply {
-            text = "v${readInstalledVersionName()} · Kontrol Overlay Anti-Mual"
+            text = if (installedVer != "unknown") {
+                "v$installedVer · Kontrol Overlay Anti-Mual"
+            } else {
+                "Kontrol Overlay Anti-Mual"
+            }
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTextColor(COL_TEXT_SECONDARY)
         }
@@ -511,7 +597,7 @@ class MainActivity : AppCompatActivity() {
         return row
     }
 
-    private fun buildHeroPreviewSection(): View {
+    private fun buildHeroPreviewSection(previewWidthDp: Int, previewHeightDp: Int): View {
         val heroCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -519,16 +605,11 @@ class MainActivity : AppCompatActivity() {
             background = roundRect(COL_CARD, 16f, COL_BORDER, 1)
         }
 
-        // Interactive live phone mockup
         livePreview = LiveDotPreviewView(this)
-        val previewLp = LinearLayout.LayoutParams(dp(116), dp(196))
-        heroCard.addView(livePreview, previewLp)
+        heroCard.addView(livePreview, LinearLayout.LayoutParams(dp(previewWidthDp), dp(previewHeightDp)))
         heroCard.addView(spacerH(14))
 
-        // Right control column next to phone mockup
-        val controlsCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        val controlsCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         val previewTitle = TextView(this).apply {
             text = "Preview Langsung"
@@ -547,9 +628,7 @@ class MainActivity : AppCompatActivity() {
         controlsCol.addView(previewHint)
         controlsCol.addView(spacerV(10))
 
-        // Dark / Light mode pills
-        val modeLabel = miniLabel("Latar Preview")
-        controlsCol.addView(modeLabel)
+        controlsCol.addView(miniLabel("Latar Preview"))
         controlsCol.addView(spacerV(4))
 
         val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -567,7 +646,6 @@ class MainActivity : AppCompatActivity() {
         controlsCol.addView(modeRow)
         controlsCol.addView(spacerV(8))
 
-        // Dark theme palette selector (Midnight Slate / Obsidian Teal)
         val paletteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         MotionConfig.previewThemes.forEachIndexed { idx, palette ->
             if (idx > 0) paletteRow.addView(spacerH(6))
@@ -867,7 +945,6 @@ class MainActivity : AppCompatActivity() {
             body.addView(valRow)
             body.addView(spacerV(10))
 
-            // Manual HEX input row
             body.addView(miniLabel("Kode Warna HEX Manual"))
             body.addView(spacerV(5))
 
@@ -887,9 +964,11 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(COL_TEXT_PRIMARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 typeface = Typeface.MONOSPACE
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                inputType = InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or
+                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 imeOptions = EditorInfo.IME_ACTION_DONE
-                filters = arrayOf(InputFilter.LengthFilter(10))
+                filters = arrayOf(InputFilter.LengthFilter(16))
                 isSingleLine = true
                 setPadding(dp(12), dp(8), dp(12), dp(8))
                 background = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
@@ -932,7 +1011,7 @@ class MainActivity : AppCompatActivity() {
             body.addView(hexRow)
 
             hexErrorText = TextView(this).apply {
-                text = "Format HEX nggak valid. Contoh: #FFFFFF atau #2F80ED"
+                text = "Format HEX nggak valid. Contoh: #FFFFFF, #2F80ED, atau #FF2F80ED"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(COL_DANGER)
                 visibility = View.GONE
@@ -941,7 +1020,6 @@ class MainActivity : AppCompatActivity() {
             body.addView(hexErrorText)
             body.addView(spacerV(14))
 
-            // Pattern selector
             body.addView(miniLabel("Pola Gerak"))
             body.addView(spacerV(5))
             body.addView(buildSegmentedRow(
@@ -956,7 +1034,6 @@ class MainActivity : AppCompatActivity() {
             })
             body.addView(spacerV(10))
 
-            // Area mode selector
             body.addView(miniLabel("Area Titik"))
             body.addView(spacerV(5))
             body.addView(buildSegmentedRow(
@@ -975,7 +1052,6 @@ class MainActivity : AppCompatActivity() {
             })
             body.addView(spacerV(10))
 
-            // Density selector
             body.addView(miniLabel("Kepadatan"))
             body.addView(spacerV(5))
             body.addView(buildSegmentedRow(
@@ -995,7 +1071,6 @@ class MainActivity : AppCompatActivity() {
             })
             body.addView(spacerV(10))
 
-            // Shape selector (horizontal scroll agar tetap lega di layar sempit)
             body.addView(miniLabel("Bentuk Titik"))
             body.addView(spacerV(5))
             val shapeScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
@@ -1020,7 +1095,6 @@ class MainActivity : AppCompatActivity() {
             body.addView(shapeScroll)
             body.addView(spacerV(12))
 
-            // Opacity, Size, Spread sliders
             val (opRow, opSb, opTv) = buildSliderRow(
                 label = "Opasitas Titik",
                 min = MotionConfig.MIN_OPACITY,
@@ -1211,14 +1285,20 @@ class MainActivity : AppCompatActivity() {
             summarySetter = { sumGps = it }
         ) { body ->
             val (masterRow, masterSw) = buildSwitchRow(
-                title = "GPS Master & Auto-Start",
-                subtitle = "Aktifkan kecepatan live, bangun otomatis & pencatatan skor"
+                title = "GPS Master",
+                subtitle = "Aktifkan kecepatan live & pencatatan skor perjalanan"
             ) { checked ->
                 if (!isBindingUi) {
                     updatePrefsAndReload {
                         putBoolean(MotionConfig.KEY_GPS_MASTER_ENABLED, checked)
-                        putBoolean(MotionConfig.KEY_AUTO_START, checked)
+                        if (!checked) {
+                            putBoolean(MotionConfig.KEY_AUTO_START, false)
+                        }
                     }
+                    val prevBind = isBindingUi
+                    isBindingUi = true
+                    swAutoStart.isChecked = autoStartEnabled
+                    isBindingUi = prevBind
                     if (checked && !hasLocationPermission()) {
                         requestLocationPermission()
                     }
@@ -1229,6 +1309,18 @@ class MainActivity : AppCompatActivity() {
             }
             swGpsMaster = masterSw
             body.addView(masterRow)
+            body.addView(spacerV(10))
+
+            val (autoRow, autoSw) = buildSwitchRow(
+                title = "Bangun Otomatis (Auto-Start)",
+                subtitle = "Otomatis jalankan overlay saat GPS mendeteksi kendaraan bergerak"
+            ) { checked ->
+                if (!isBindingUi) {
+                    updatePrefsAndReload { putBoolean(MotionConfig.KEY_AUTO_START, checked) }
+                }
+            }
+            swAutoStart = autoSw
+            body.addView(autoRow)
             body.addView(spacerV(10))
 
             val (pillRow, pillSw) = buildSwitchRow(
@@ -1425,6 +1517,14 @@ class MainActivity : AppCompatActivity() {
 
             historyListContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             body.addView(historyListContainer)
+
+            historyMoreText = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(COL_TEXT_MUTED)
+                setPadding(0, dp(6), 0, 0)
+                visibility = View.GONE
+            }
+            body.addView(historyMoreText)
             body.addView(spacerV(8))
 
             btnClearHistory = TextView(this).apply {
@@ -1502,42 +1602,43 @@ class MainActivity : AppCompatActivity() {
             syncColorUi(updateHexText = !hexInput.hasFocus())
             bindAppearanceChipHighlights()
 
-            sbOpacity.progress = settings.opacity - MotionConfig.MIN_OPACITY
-            valOpacity.text = "${settings.opacity}%"
-            sbSize.progress = settings.size - MotionConfig.MIN_DOT_SIZE
-            valSize.text = "${settings.size}%"
-            sbSpread.progress = settings.spreadPercent - MotionConfig.MIN_SPREAD
-            valSpread.text = "${settings.spreadPercent}%"
+            sbOpacity.progress = (settings.opacity - MotionConfig.MIN_OPACITY).coerceIn(0, sbOpacity.max)
+            setTextIfChanged(valOpacity, "${settings.opacity}%")
+            sbSize.progress = (settings.size - MotionConfig.MIN_DOT_SIZE).coerceIn(0, sbSize.max)
+            setTextIfChanged(valSize, "${settings.size}%")
+            sbSpread.progress = (settings.spreadPercent - MotionConfig.MIN_SPREAD).coerceIn(0, sbSpread.max)
+            setTextIfChanged(valSpread, "${settings.spreadPercent}%")
 
             swExtrude.isChecked = settings.extrudeEnabled
             setContainerEnabled(extrudeControlsContainer, settings.extrudeEnabled)
             bindExtrudeChipHighlights()
-            sbExtrudeLength.progress = settings.extrudeLength - MotionConfig.MIN_EXTRUDE_LENGTH
-            valExtrudeLength.text = "${settings.extrudeLength}%"
-            sbExtrudeThickness.progress = settings.extrudeThickness - MotionConfig.MIN_EXTRUDE_THICKNESS
-            valExtrudeThickness.text = "${settings.extrudeThickness}%"
-            sbExtrudeIntensity.progress = settings.extrudeIntensity - MotionConfig.MIN_EXTRUDE_INTENSITY
-            valExtrudeIntensity.text = "${settings.extrudeIntensity}%"
+            sbExtrudeLength.progress = (settings.extrudeLength - MotionConfig.MIN_EXTRUDE_LENGTH).coerceIn(0, sbExtrudeLength.max)
+            setTextIfChanged(valExtrudeLength, "${settings.extrudeLength}%")
+            sbExtrudeThickness.progress = (settings.extrudeThickness - MotionConfig.MIN_EXTRUDE_THICKNESS).coerceIn(0, sbExtrudeThickness.max)
+            setTextIfChanged(valExtrudeThickness, "${settings.extrudeThickness}%")
+            sbExtrudeIntensity.progress = (settings.extrudeIntensity - MotionConfig.MIN_EXTRUDE_INTENSITY).coerceIn(0, sbExtrudeIntensity.max)
+            setTextIfChanged(valExtrudeIntensity, "${settings.extrudeIntensity}%")
 
             swGpsMaster.isChecked = settings.gpsMasterEnabled
+            swAutoStart.isChecked = autoStartEnabled
             swEdgePill.isChecked = settings.edgePillEnabled
             bindPillChipHighlights()
-            sbPillY.progress = settings.edgePillYPercent - MotionConfig.MIN_EDGE_PILL_Y
-            valPillY.text = "${settings.edgePillYPercent}%"
-            sbPillSize.progress = edgePillSizePercent - MotionOverlayService.MIN_EDGE_PILL_SIZE
-            valPillSize.text = "$edgePillSizePercent%"
-            sbPillOpacity.progress = edgePillOpacityPercent - MotionOverlayService.MIN_EDGE_PILL_OPACITY
-            valPillOpacity.text = "$edgePillOpacityPercent%"
+            sbPillY.progress = (settings.edgePillYPercent - MotionConfig.MIN_EDGE_PILL_Y).coerceIn(0, sbPillY.max)
+            setTextIfChanged(valPillY, "${settings.edgePillYPercent}%")
+            sbPillSize.progress = (edgePillSizePercent - MotionOverlayService.MIN_EDGE_PILL_SIZE).coerceIn(0, sbPillSize.max)
+            setTextIfChanged(valPillSize, "$edgePillSizePercent%")
+            sbPillOpacity.progress = (edgePillOpacityPercent - MotionOverlayService.MIN_EDGE_PILL_OPACITY).coerceIn(0, sbPillOpacity.max)
+            setTextIfChanged(valPillOpacity, "$edgePillOpacityPercent%")
             bindGpsEnabledState()
 
             swSmartPause.isChecked = settings.smartPauseEnabled
-            sbSoftPauseMin.progress = softPauseMinutes - MotionOverlayService.MIN_SOFT_PAUSE_MINUTES
-            valSoftPauseMin.text = "$softPauseMinutes mnt"
+            sbSoftPauseMin.progress = (softPauseMinutes - MotionOverlayService.MIN_SOFT_PAUSE_MINUTES).coerceIn(0, sbSoftPauseMin.max)
+            setTextIfChanged(valSoftPauseMin, "$softPauseMinutes mnt")
             setContainerEnabled(softPauseRowContainer, settings.smartPauseEnabled)
 
             swAutoStop.isChecked = autoStopEnabled
-            sbAutoStopMin.progress = autoStopMinutes - MotionOverlayService.MIN_AUTO_STOP_MINUTES
-            valAutoStopMin.text = "$autoStopMinutes mnt"
+            sbAutoStopMin.progress = (autoStopMinutes - MotionOverlayService.MIN_AUTO_STOP_MINUTES).coerceIn(0, sbAutoStopMin.max)
+            setTextIfChanged(valAutoStopMin, "$autoStopMinutes mnt")
             setContainerEnabled(autoStopRowContainer, autoStopEnabled)
             updatePowerHint()
 
@@ -1561,15 +1662,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindProfileControls() {
         bindProfileChipHighlights()
-        sbSensitivity.progress = settings.sensitivity - MotionConfig.MIN_SENSITIVITY
-        valSensitivity.text = "${settings.sensitivity}%"
+        sbSensitivity.progress = (settings.sensitivity - MotionConfig.MIN_SENSITIVITY).coerceIn(0, sbSensitivity.max)
+        setTextIfChanged(valSensitivity, "${settings.sensitivity}%")
     }
 
     private fun bindProfileChipHighlights() {
         presetChipMap.forEach { (id, tv) -> styleChip(tv, settings.preset == id) }
         val desc = MotionConfig.profileById(settings.preset)?.description
             ?: "Pengaturan kustom · disesuaikan manual"
-        profileDescText.text = desc
+        setTextIfChanged(profileDescText, desc)
     }
 
     private fun syncColorUi(updateHexText: Boolean) {
@@ -1581,11 +1682,14 @@ class MainActivity : AppCompatActivity() {
         val prevBind = isBindingUi
         isBindingUi = true
         sbColorValue.progress = pct
-        valColorValue.text = "$pct%"
+        setTextIfChanged(valColorValue, "$pct%")
         colorSwatchView.background = roundRect(settings.dotColor, 8f, COL_BORDER, 1)
         if (updateHexText) {
-            hexInput.setText(MotionConfig.colorToHex(settings.dotColor))
-            hexInput.setSelection(hexInput.text.length)
+            val hexStr = MotionConfig.colorToHex(settings.dotColor)
+            if (hexInput.text.toString() != hexStr) {
+                hexInput.setText(hexStr)
+                hexInput.setSelection(hexInput.text.length)
+            }
             hexErrorText.visibility = View.GONE
             hexInput.background = roundRect(COL_CARD_SUBTLE, 9f, if (hexInput.hasFocus()) COL_ACCENT else COL_BORDER, 1)
         }
@@ -1609,64 +1713,75 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindGpsEnabledState() {
-        val pillActive = settings.gpsMasterEnabled && settings.edgePillEnabled
-        swEdgePill.isEnabled = settings.gpsMasterEnabled
-        swEdgePill.alpha = if (settings.gpsMasterEnabled) 1f else 0.5f
-        setContainerEnabled(pillControlsContainer, pillActive)
+        val gpsOn = settings.gpsMasterEnabled
+        swAutoStart.isEnabled = gpsOn
+        swAutoStart.alpha = if (gpsOn) 1f else 0.5f
+        swEdgePill.isEnabled = gpsOn
+        swEdgePill.alpha = if (gpsOn) 1f else 0.5f
+        setContainerEnabled(pillControlsContainer, gpsOn && settings.edgePillEnabled)
     }
 
     private fun updatePowerHint() {
+        val isConflict = autoStopEnabled && settings.smartPauseEnabled &&
+            !settings.gpsMasterEnabled && autoStopMinutes <= softPauseMinutes
         val msg = when {
             autoStopEnabled && settings.gpsMasterEnabled ->
                 "Catatan: Auto-Stop nggak mematikan service saat GPS Master aktif supaya standby kendaraan tetap siaga."
-            autoStopEnabled && settings.smartPauseEnabled && autoStopMinutes <= softPauseMinutes ->
+            isConflict ->
                 "Perhatian: Waktu Auto-Stop ($autoStopMinutes mnt) lebih cepat atau sama dengan Jeda Otomatis ($softPauseMinutes mnt)."
             else ->
                 "Jeda Otomatis meredupkan overlay; Auto-Stop menghentikan service total."
         }
-        powerHintText.text = msg
-        powerHintText.setTextColor(
-            if (autoStopEnabled && settings.smartPauseEnabled && !settings.gpsMasterEnabled && autoStopMinutes <= softPauseMinutes) {
-                COL_WARNING
-            } else {
-                COL_TEXT_MUTED
-            }
-        )
+        setTextIfChanged(powerHintText, msg)
+        powerHintText.setTextColor(if (isConflict) COL_WARNING else COL_TEXT_MUTED)
     }
 
     private fun refreshSummaries() {
         val presetName = MotionConfig.profileById(settings.preset)?.label ?: "Kustom"
-        sumProfile.text = "$presetName · Sensitivitas ${settings.sensitivity}%"
+        setTextIfChanged(sumProfile, "$presetName · Sensitivitas ${settings.sensitivity}%")
 
         val hex = MotionConfig.colorToHex(settings.dotColor)
         val patName = if (settings.pattern == MotionConfig.PATTERN_RAINDROP) "Rintik" else "Dinamis"
         val areaName = if (settings.areaMode == MotionConfig.AREA_FULL) "Full Sisi" else "Pinggir"
-        sumAppearance.text = "$hex · $patName · $areaName · ${settings.size}% · ${settings.opacity}%"
+        setTextIfChanged(sumAppearance, "$hex · $patName · $areaName · ${settings.size}% · ${settings.opacity}%")
 
-        sumExtrude.text = if (settings.extrudeEnabled) {
+        val extrudeTxt = if (settings.extrudeEnabled) {
             val mode = if (settings.extrudeMode == MotionConfig.EXTRUDE_MODE_IMPULSE) "Impuls" else "Kecepatan"
             val style = if (settings.extrudeStyle == MotionConfig.EXTRUDE_STYLE_DASHED) "Putus-putus" else "Solid"
             "Aktif · $mode · $style · ${settings.extrudeIntensity}%"
         } else {
             "Nonaktif"
         }
+        setTextIfChanged(sumExtrude, extrudeTxt)
 
-        sumGps.text = when {
+        val gpsTxt = when {
             !settings.gpsMasterEnabled -> "GPS Master nonaktif"
-            !settings.edgePillEnabled -> "GPS aktif · Edge Pill disembunyikan"
-            else -> "GPS aktif · Pill ${if (settings.edgePillSide == MotionConfig.EDGE_PILL_LEFT) "Kiri" else "Kanan"} ($edgePillSizePercent% · $edgePillOpacityPercent%)"
+            !settings.edgePillEnabled -> {
+                val autoTag = if (autoStartEnabled) "Auto-Start on" else "Auto-Start off"
+                "GPS aktif · $autoTag · Pill off"
+            }
+            else -> {
+                val side = if (settings.edgePillSide == MotionConfig.EDGE_PILL_LEFT) "Kiri" else "Kanan"
+                "GPS aktif · Pill $side ($edgePillSizePercent% · $edgePillOpacityPercent%)"
+            }
         }
+        setTextIfChanged(sumGps, gpsTxt)
 
         val pauseTxt = if (settings.smartPauseEnabled) "Jeda ${softPauseMinutes}m" else "Jeda off"
         val stopTxt = if (autoStopEnabled) "Stop ${autoStopMinutes}m" else "Stop off"
-        sumPower.text = "$pauseTxt · $stopTxt"
+        setTextIfChanged(sumPower, "$pauseTxt · $stopTxt")
 
-        sumSystem.text = "v${readInstalledVersionName()} · ${if (Settings.canDrawOverlays(this)) "Overlay siap" else "Butuh izin overlay"}"
+        val installedVer = readInstalledVersionName()
+        val verLabel = if (installedVer != "unknown") "v$installedVer" else "App"
+        setTextIfChanged(
+            sumSystem,
+            "$verLabel · ${if (cachedOverlayGranted) "Overlay siap" else "Butuh izin overlay"}"
+        )
     }
 
-    // --- Manual HEX Parsing & Apply ---
+    // --- Manual HEX Parsing & Apply (termasuk paste 8-digit #AARRGGBB & spasi) ---
     private fun applyHexFromInput() {
-        val raw = hexInput.text?.toString()?.trim().orEmpty()
+        val raw = hexInput.text?.toString().orEmpty()
         val parsed = parseHexColor(raw)
         if (parsed == null) {
             hexErrorText.visibility = View.VISIBLE
@@ -1687,26 +1802,35 @@ class MainActivity : AppCompatActivity() {
         syncColorUi(updateHexText = true)
     }
 
+    private fun isHexChar(ch: Char): Boolean {
+        return ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+    }
+
     private fun parseHexColor(input: String): Int? {
-        val clean = input.removePrefix("#").trim()
-        val normalized = when (clean.length) {
+        val clean = input.replace("\\s+".toRegex(), "").removePrefix("#")
+        val rgbHex = when (clean.length) {
             3 -> buildString {
                 clean.forEach { ch ->
-                    if (ch !in '0'..'9' && ch !in 'a'..'f' && ch !in 'A'..'F') return null
+                    if (!isHexChar(ch)) return null
                     append(ch).append(ch)
                 }
             }
             6 -> {
-                if (clean.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) return null
+                if (clean.any { !isHexChar(it) }) return null
                 clean
+            }
+            8 -> {
+                if (clean.any { !isHexChar(it) }) return null
+                // Terima paste #AARRGGBB; opasitas tetap diatur oleh slider Opasitas Titik
+                clean.substring(2, 8)
             }
             else -> return null
         }
         return try {
             Color.rgb(
-                normalized.substring(0, 2).toInt(16),
-                normalized.substring(2, 4).toInt(16),
-                normalized.substring(4, 6).toInt(16)
+                rgbHex.substring(0, 2).toInt(16),
+                rgbHex.substring(2, 4).toInt(16),
+                rgbHex.substring(4, 6).toInt(16)
             )
         } catch (_: Exception) {
             null
@@ -1718,14 +1842,22 @@ class MainActivity : AppCompatActivity() {
         imm?.hideSoftInputFromWindow(view.windowToken, 0)
     }
 
-    // --- Service Controls & Permissions ---
+    // --- Service Controls, Polling Sync & Permissions ---
     private fun onPrimaryToggleClicked() {
+        if (isServiceActionPending) return
+
         if (MotionOverlayService.isRunning) {
             val stopIntent = Intent(this, MotionOverlayService::class.java).apply {
                 action = MotionConfig.ACTION_STOP_SERVICE
             }
-            startService(stopIntent)
-            mainHandler.postDelayed({ refreshServiceStatusAndPermissions() }, 200L)
+            try {
+                startService(stopIntent)
+            } catch (t: Throwable) {
+                Toast.makeText(this, "Gagal menghentikan overlay: ${t.message}", Toast.LENGTH_SHORT).show()
+                refreshServiceStatusAndPermissions()
+                return
+            }
+            awaitServiceState(expectedRunning = false, expectedPaused = null)
             return
         }
 
@@ -1756,82 +1888,140 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.startForegroundService(this, intent)
         } catch (t: Throwable) {
             Toast.makeText(this, "Gagal menjalankan overlay: ${t.message}", Toast.LENGTH_SHORT).show()
+            refreshServiceStatusAndPermissions()
             return
         }
-        MotionTileService.requestSync(this)
-        mainHandler.postDelayed({ refreshServiceStatusAndPermissions() }, 220L)
+        awaitServiceState(expectedRunning = true, expectedPaused = false)
     }
 
     private fun onPauseToggleClicked() {
-        if (!MotionOverlayService.isRunning) return
+        if (isServiceActionPending || !MotionOverlayService.isRunning) return
+        val targetPaused = !MotionOverlayService.isPaused
         val intent = Intent(this, MotionOverlayService::class.java).apply {
             action = MotionConfig.ACTION_TOGGLE_PAUSE
         }
-        startService(intent)
-        mainHandler.postDelayed({ refreshServiceStatusAndPermissions() }, 180L)
+        try {
+            startService(intent)
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Gagal mengubah jeda overlay: ${t.message}", Toast.LENGTH_SHORT).show()
+            refreshServiceStatusAndPermissions()
+            return
+        }
+        awaitServiceState(expectedRunning = true, expectedPaused = targetPaused)
+    }
+
+    private fun awaitServiceState(expectedRunning: Boolean, expectedPaused: Boolean?) {
+        cancelServiceSync()
+        isServiceActionPending = true
+        expectedServiceRunning = expectedRunning
+        expectedServicePaused = expectedPaused
+        serviceSyncPollCount = 0
+
+        btnPrimaryToggle.isEnabled = false
+        btnPrimaryToggle.alpha = 0.6f
+        btnPauseToggle.isEnabled = false
+        btnPauseToggle.alpha = 0.45f
+        setTextIfChanged(statusTextView, "Memproses...")
+        statusTextView.setTextColor(COL_TEXT_SECONDARY)
+
+        val runnable = object : Runnable {
+            override fun run() {
+                if (isFinishing || isDestroyed) {
+                    cancelServiceSync()
+                    return
+                }
+                val runningNow = MotionOverlayService.isRunning
+                val pausedNow = MotionOverlayService.isPaused
+                val matched = runningNow == expectedServiceRunning &&
+                    (expectedServicePaused == null || pausedNow == expectedServicePaused)
+                serviceSyncPollCount++
+                if (matched || serviceSyncPollCount >= SERVICE_SYNC_MAX_POLLS) {
+                    cancelServiceSync()
+                    MotionTileService.requestSync(this@MainActivity)
+                    refreshServiceStatusAndPermissions()
+                } else {
+                    mainHandler.postDelayed(this, SERVICE_SYNC_INTERVAL_MS)
+                }
+            }
+        }
+        serviceSyncRunnable = runnable
+        mainHandler.postDelayed(runnable, SERVICE_SYNC_INTERVAL_MS)
+    }
+
+    private fun cancelServiceSync() {
+        serviceSyncRunnable?.let { mainHandler.removeCallbacks(it) }
+        serviceSyncRunnable = null
+        isServiceActionPending = false
+        expectedServiceRunning = null
+        expectedServicePaused = null
+        serviceSyncPollCount = 0
     }
 
     private fun refreshServiceStatusAndPermissions() {
+        cachedOverlayGranted = Settings.canDrawOverlays(this)
         val running = MotionOverlayService.isRunning
         val paused = MotionOverlayService.isPaused
 
-        when {
-            running && paused -> {
-                statusDotView.background = roundRect(COL_WARNING, 8f)
-                statusTextView.text = "Dijeda"
-                statusTextView.setTextColor(COL_WARNING)
-                btnPrimaryToggle.text = "Berhenti"
-                btnPrimaryToggle.background = roundRect(COL_DANGER, 12f)
-                btnPauseToggle.text = "Lanjutkan"
-                btnPauseToggle.isEnabled = true
-                btnPauseToggle.alpha = 1f
-            }
-            running -> {
-                statusDotView.background = roundRect(COL_SUCCESS, 8f)
-                statusTextView.text = "Aktif"
-                statusTextView.setTextColor(COL_SUCCESS)
-                btnPrimaryToggle.text = "Berhenti"
-                btnPrimaryToggle.background = roundRect(COL_DANGER, 12f)
-                btnPauseToggle.text = "Jeda"
-                btnPauseToggle.isEnabled = true
-                btnPauseToggle.alpha = 1f
-            }
-            else -> {
-                statusDotView.background = roundRect(COL_TEXT_MUTED, 8f)
-                statusTextView.text = "Nonaktif"
-                statusTextView.setTextColor(COL_TEXT_SECONDARY)
-                btnPrimaryToggle.text = "Mulai Overlay"
-                btnPrimaryToggle.background = roundRect(COL_ACCENT, 12f)
-                btnPauseToggle.text = "Jeda"
-                btnPauseToggle.isEnabled = false
-                btnPauseToggle.alpha = 0.45f
+        if (!isServiceActionPending) {
+            btnPrimaryToggle.isEnabled = true
+            btnPrimaryToggle.alpha = 1f
+            when {
+                running && paused -> {
+                    statusDotView.background = roundRect(COL_WARNING, 8f)
+                    setTextIfChanged(statusTextView, "Dijeda")
+                    statusTextView.setTextColor(COL_WARNING)
+                    setTextIfChanged(btnPrimaryToggle, "Berhenti")
+                    btnPrimaryToggle.background = roundRect(COL_DANGER, 12f)
+                    setTextIfChanged(btnPauseToggle, "Lanjutkan")
+                    btnPauseToggle.isEnabled = true
+                    btnPauseToggle.alpha = 1f
+                }
+                running -> {
+                    statusDotView.background = roundRect(COL_SUCCESS, 8f)
+                    setTextIfChanged(statusTextView, "Aktif")
+                    statusTextView.setTextColor(COL_SUCCESS)
+                    setTextIfChanged(btnPrimaryToggle, "Berhenti")
+                    btnPrimaryToggle.background = roundRect(COL_DANGER, 12f)
+                    setTextIfChanged(btnPauseToggle, "Jeda")
+                    btnPauseToggle.isEnabled = true
+                    btnPauseToggle.alpha = 1f
+                }
+                else -> {
+                    statusDotView.background = roundRect(COL_TEXT_MUTED, 8f)
+                    setTextIfChanged(statusTextView, "Nonaktif")
+                    statusTextView.setTextColor(COL_TEXT_SECONDARY)
+                    setTextIfChanged(btnPrimaryToggle, "Mulai Overlay")
+                    btnPrimaryToggle.background = roundRect(COL_ACCENT, 12f)
+                    setTextIfChanged(btnPauseToggle, "Jeda")
+                    btnPauseToggle.isEnabled = false
+                    btnPauseToggle.alpha = 0.45f
+                }
             }
         }
 
-        val overlayOk = Settings.canDrawOverlays(this)
         val locOk = hasLocationPermission()
         val notifOk = hasNotificationPermission()
 
-        permOverlayStatus.text = if (overlayOk) "Diizinkan" else "Belum Aktif"
-        permOverlayStatus.setTextColor(if (overlayOk) COL_SUCCESS else COL_WARNING)
+        setTextIfChanged(permOverlayStatus, if (cachedOverlayGranted) "Diizinkan" else "Belum Aktif")
+        permOverlayStatus.setTextColor(if (cachedOverlayGranted) COL_SUCCESS else COL_WARNING)
 
-        permLocationStatus.text = if (locOk) "Diizinkan" else "Belum Aktif"
+        setTextIfChanged(permLocationStatus, if (locOk) "Diizinkan" else "Belum Aktif")
         permLocationStatus.setTextColor(if (locOk) COL_SUCCESS else COL_TEXT_SECONDARY)
 
-        permNotifStatus.text = if (notifOk) "Diizinkan" else "Belum Aktif"
+        setTextIfChanged(permNotifStatus, if (notifOk) "Diizinkan" else "Belum Aktif")
         permNotifStatus.setTextColor(if (notifOk) COL_SUCCESS else COL_TEXT_SECONDARY)
 
         when {
-            !overlayOk -> {
+            !cachedOverlayGranted -> {
                 permissionBanner.visibility = View.VISIBLE
-                permissionBannerText.text = "Izin 'Tampil di atas aplikasi' wajib aktif buat mulai."
-                permissionBannerBtn.text = "Aktifkan"
+                setTextIfChanged(permissionBannerText, "Izin 'Tampil di atas aplikasi' wajib aktif buat mulai.")
+                setTextIfChanged(permissionBannerBtn, "Aktifkan")
                 permissionBannerBtn.setOnClickListener { openOverlayPermissionSettings() }
             }
             settings.gpsMasterEnabled && !locOk -> {
                 permissionBanner.visibility = View.VISIBLE
-                permissionBannerText.text = "GPS Master nyala — kasih izin lokasi biar kecepatan akurat."
-                permissionBannerBtn.text = "Izinkan"
+                setTextIfChanged(permissionBannerText, "GPS Master nyala — kasih izin lokasi biar kecepatan akurat.")
+                setTextIfChanged(permissionBannerBtn, "Izinkan")
                 permissionBannerBtn.setOnClickListener { requestLocationPermission() }
             }
             else -> {
@@ -1873,16 +2063,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openAppDetailsSettings() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Buka Pengaturan > Aplikasi > TenangdiJalan > Izin", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun requestLocationPermission() {
         if (hasLocationPermission()) {
             Toast.makeText(this, "Izin lokasi sudah aktif", Toast.LENGTH_SHORT).show()
             return
         }
-        ActivityCompat.requestPermissions(
-            this,
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
-            REQ_LOCATION
-        )
+        val alreadyAsked = prefs.getBoolean(UI_LOC_PERM_REQUESTED, false)
+        val shouldShowRationale =
+            ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.ACCESS_FINE_LOCATION) ||
+                ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (!alreadyAsked || shouldShowRationale) {
+            prefs.edit().putBoolean(UI_LOC_PERM_REQUESTED, true).apply()
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                REQ_LOCATION
+            )
+        } else {
+            Toast.makeText(this, "Aktifkan izin Lokasi lewat Pengaturan Aplikasi", Toast.LENGTH_SHORT).show()
+            openAppDetailsSettings()
+        }
     }
 
     private fun requestNotificationPermissionOrSettings() {
@@ -1932,18 +2144,20 @@ class MainActivity : AppCompatActivity() {
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val score = when {
-                    item.has("score") -> item.optInt("score", 0)
-                    item.has("smoothnessScore") -> item.optInt("smoothnessScore", 0)
+                    item.has("score") -> item.optInt("score", -1)
+                    item.has("smoothnessScore") -> item.optInt("smoothnessScore", -1)
                     else -> -1
                 }
+                val rawDist = item.optDouble("distanceM", 0.0)
+                val rawAvg = item.optDouble("avgSpeedKmh", 0.0)
                 list.add(
                     TripPreviewItem(
                         startMs = item.optLong("startTimeMs", item.optLong("timestampMs", 0L)),
-                        durationMs = item.optLong("durationMs", 0L),
-                        distanceM = item.optDouble("distanceM", 0.0),
-                        avgSpeedKmh = item.optDouble("avgSpeedKmh", 0.0),
+                        durationMs = item.optLong("durationMs", 0L).coerceAtLeast(0L),
+                        distanceM = if (rawDist.isFinite() && rawDist >= 0.0) rawDist else 0.0,
+                        avgSpeedKmh = if (rawAvg.isFinite() && rawAvg >= 0.0) rawAvg else 0.0,
                         score = score,
-                        harshBrakeCount = item.optInt("harshBrakeCount", 0)
+                        harshBrakeCount = item.optInt("harshBrakeCount", 0).coerceAtLeast(0)
                     )
                 )
             }
@@ -1953,13 +2167,34 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun clearTripHistoryPreservingFormat() {
+        val file = File(filesDir, TRIP_HISTORY_FILENAME)
+        if (!file.exists()) return
+        val raw = file.readText().trim()
+        if (raw.startsWith("{")) {
+            val obj = JSONObject(raw)
+            when {
+                obj.has("trips") -> obj.put("trips", JSONArray())
+                obj.has("records") -> obj.put("records", JSONArray())
+                else -> {
+                    file.writeText("[]")
+                    return
+                }
+            }
+            file.writeText(obj.toString())
+        } else {
+            file.writeText("[]")
+        }
+    }
+
     private fun refreshHistorySection() {
         val items = readTripHistoryDefensively()
         historyListContainer.removeAllViews()
         if (items.isEmpty()) {
             historyEmptyText.visibility = View.VISIBLE
+            historyMoreText.visibility = View.GONE
             btnClearHistory.visibility = View.GONE
-            sumHistory.text = "Belum ada perjalanan"
+            setTextIfChanged(sumHistory, "Belum ada perjalanan")
             return
         }
 
@@ -1972,7 +2207,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             "${items.size} tercatat"
         }
-        sumHistory.text = "${items.size} perjalanan · $avgScoreText"
+        setTextIfChanged(sumHistory, "${items.size} perjalanan · $avgScoreText")
 
         val sdf = SimpleDateFormat("dd MMM · HH:mm", Locale.getDefault())
         items.take(5).forEachIndexed { idx, trip ->
@@ -2022,6 +2257,13 @@ class MainActivity : AppCompatActivity() {
             }
             historyListContainer.addView(row)
         }
+
+        if (items.size > 5) {
+            setTextIfChanged(historyMoreText, "Menampilkan 5 terbaru dari ${items.size} perjalanan.")
+            historyMoreText.visibility = View.VISIBLE
+        } else {
+            historyMoreText.visibility = View.GONE
+        }
     }
 
     private fun confirmClearHistory() {
@@ -2030,8 +2272,7 @@ class MainActivity : AppCompatActivity() {
             .setMessage("Semua catatan skor kehalusan lokal akan dihapus.")
             .setPositiveButton("Hapus") { _, _ ->
                 try {
-                    val file = File(filesDir, TRIP_HISTORY_FILENAME)
-                    if (file.exists()) file.writeText("[]")
+                    clearTripHistoryPreservingFormat()
                 } catch (_: Throwable) {}
                 refreshHistorySection()
                 Toast.makeText(this, "Riwayat dihapus", Toast.LENGTH_SHORT).show()
@@ -2047,10 +2288,22 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Reset") { _, _ ->
                 val keepService = prefs.getBoolean(MotionConfig.KEY_SERVICE_ENABLED, false)
                 val keepPaused = prefs.getBoolean(MotionConfig.KEY_PAUSED, false)
-                prefs.edit().clear()
+                val keepNotifAsked = prefs.getBoolean(UI_NOTIF_PERM_REQUESTED, false)
+                val keepLocAsked = prefs.getBoolean(UI_LOC_PERM_REQUESTED, false)
+                val keepCardStates = CARD_PREF_KEYS.associateWith { key ->
+                    prefs.getBoolean(key, key == UI_CARD_PROFILE)
+                }
+
+                val editor = prefs.edit().clear()
                     .putBoolean(MotionConfig.KEY_SERVICE_ENABLED, keepService)
                     .putBoolean(MotionConfig.KEY_PAUSED, keepPaused)
-                    .apply()
+                    .putBoolean(UI_NOTIF_PERM_REQUESTED, keepNotifAsked)
+                    .putBoolean(UI_LOC_PERM_REQUESTED, keepLocAsked)
+                keepCardStates.forEach { (key, expanded) ->
+                    editor.putBoolean(key, expanded)
+                }
+                editor.apply()
+
                 loadAllPrefs()
                 bindStateToUi()
                 refreshServiceStatusAndPermissions()
@@ -2061,7 +2314,7 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // --- Self-Contained GitHub Releases Check ---
+    // --- Leak-Safe GitHub Releases Check ---
     private fun readInstalledVersionName(): String {
         return try {
             val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -2070,9 +2323,9 @@ class MainActivity : AppCompatActivity() {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName ?: "2.0.0"
+            info.versionName?.takeIf { it.isNotBlank() } ?: "unknown"
         } catch (_: Throwable) {
-            "2.0.0"
+            "unknown"
         }
     }
 
@@ -2099,10 +2352,13 @@ class MainActivity : AppCompatActivity() {
     private fun checkLatestGitHubRelease() {
         if (isCheckingUpdate) return
         isCheckingUpdate = true
-        btnCheckUpdate.text = "Mengecek..."
+        setTextIfChanged(btnCheckUpdate, "Mengecek...")
         btnCheckUpdate.alpha = 0.7f
 
+        val activityRef = WeakReference(this)
+        val handler = mainHandler
         val currentVersion = readInstalledVersionName()
+
         Thread {
             var conn: HttpURLConnection? = null
             try {
@@ -2120,7 +2376,10 @@ class MainActivity : AppCompatActivity() {
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 val json = JSONObject(body)
                 val tag = json.optString("tag_name", "").trim()
-                val htmlUrl = json.optString("html_url", "https://github.com/Yourhub-admin/TenangdiJalan/releases")
+                val htmlUrl = json.optString(
+                    "html_url",
+                    "https://github.com/Yourhub-admin/TenangdiJalan/releases"
+                )
                 val notes = json.optString("body", "").take(500).trim()
                 var apkUrl = htmlUrl
                 val assets = json.optJSONArray("assets")
@@ -2134,46 +2393,52 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
+                val safeDownloadUrl = if (apkUrl.startsWith("https://") || apkUrl.startsWith("http://")) {
+                    apkUrl
+                } else {
+                    "https://github.com/Yourhub-admin/TenangdiJalan/releases"
+                }
 
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    isCheckingUpdate = false
-                    btnCheckUpdate.text = "Cek Pembaruan"
-                    btnCheckUpdate.alpha = 1f
-                    if (tag.isNotEmpty() && compareSemver(tag, currentVersion) > 0) {
+                handler.post {
+                    val act = activityRef.get() ?: return@post
+                    if (act.isFinishing || act.isDestroyed) return@post
+                    act.isCheckingUpdate = false
+                    act.setTextIfChanged(act.btnCheckUpdate, "Cek Pembaruan")
+                    act.btnCheckUpdate.alpha = 1f
+
+                    val isNewer = tag.isNotEmpty() &&
+                        (currentVersion == "unknown" || act.compareSemver(tag, currentVersion) > 0)
+
+                    if (isNewer) {
                         val msg = buildString {
-                            append("Versi terbaru: $tag (terpasang: v$currentVersion)")
+                            append("Versi terbaru: $tag")
+                            if (currentVersion != "unknown") append(" (terpasang: v$currentVersion)")
                             if (notes.isNotEmpty()) append("\n\n$notes")
                         }
-                        AlertDialog.Builder(this)
+                        AlertDialog.Builder(act)
                             .setTitle("Pembaruan Tersedia")
                             .setMessage(msg)
                             .setPositiveButton("Unduh") { _, _ ->
                                 try {
-                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl)))
+                                    act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeDownloadUrl)))
                                 } catch (_: Throwable) {}
                             }
                             .setNegativeButton("Nanti", null)
                             .show()
                     } else {
-                        Toast.makeText(
-                            this,
-                            "Sudah paling baru (v$currentVersion)",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        val label = if (currentVersion != "unknown") "v$currentVersion" else tag.ifEmpty { "terbaru" }
+                        Toast.makeText(act, "Sudah paling baru ($label)", Toast.LENGTH_SHORT).show()
                     }
                 }
             } catch (t: Throwable) {
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    isCheckingUpdate = false
-                    btnCheckUpdate.text = "Cek Pembaruan"
-                    btnCheckUpdate.alpha = 1f
-                    Toast.makeText(
-                        this,
-                        "Gagal cek pembaruan: ${t.message ?: "Cek koneksi"}",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                val errMsg = t.message ?: "Cek koneksi"
+                handler.post {
+                    val act = activityRef.get() ?: return@post
+                    if (act.isFinishing || act.isDestroyed) return@post
+                    act.isCheckingUpdate = false
+                    act.setTextIfChanged(act.btnCheckUpdate, "Cek Pembaruan")
+                    act.btnCheckUpdate.alpha = 1f
+                    Toast.makeText(act, "Gagal cek pembaruan: $errMsg", Toast.LENGTH_SHORT).show()
                 }
             } finally {
                 conn?.disconnect()
@@ -2255,7 +2520,7 @@ class MainActivity : AppCompatActivity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     val actual = min + progress
-                    valueTv.text = "$actual$unit"
+                    setTextIfChanged(valueTv, "$actual$unit")
                     onChange(actual, fromUser)
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) = Unit
@@ -2341,6 +2606,12 @@ class MainActivity : AppCompatActivity() {
             val child = container.getChildAt(i)
             child.isEnabled = enabled
             if (child is ViewGroup) setContainerEnabled(child, enabled, applyAlpha = false)
+        }
+    }
+
+    private fun setTextIfChanged(tv: TextView, value: String) {
+        if (tv.text.toString() != value) {
+            tv.text = value
         }
     }
 
@@ -2443,7 +2714,8 @@ class MainActivity : AppCompatActivity() {
             canvas.clipPath(clipPath)
             canvas.drawBitmap(hueSatBitmap, null, drawRect, bitmapPaint)
 
-            val darknessAlpha = ((1f - curVal) * 255f).roundToInt().coerceIn(0, 255)
+            // Batasi penggelapan visual di 210 agar peta Hue/Sat tetap terlihat saat kecerahan 0%
+            val darknessAlpha = ((1f - curVal) * 210f).roundToInt().coerceIn(0, 210)
             if (darknessAlpha > 0) {
                 shadePaint.color = Color.argb(darknessAlpha, 0, 0, 0)
                 canvas.drawRect(drawRect, shadePaint)
@@ -2543,6 +2815,8 @@ class MainActivity : AppCompatActivity() {
 
         private var cachedThemeKey = ""
         private var cachedDensityMode = ""
+        private var lastMetricKey = ""
+        private var lastAppliedSizePct = -1
         private var tilePoints: List<RaindropLayout.DropPoint> = emptyList()
         private var tileW = 100f
         private var tileH = 100f
@@ -2598,8 +2872,11 @@ class MainActivity : AppCompatActivity() {
                 globalExtrude.reset()
                 rintikEngine.resetExtrudes()
             }
-            rintikEngine.updateSizeScale(s.size / 100f)
-            rebuildMetrics()
+            if (lastAppliedSizePct != s.size) {
+                lastAppliedSizePct = s.size
+                rintikEngine.updateSizeScale(s.size / 100f)
+            }
+            rebuildMetricsIfNeeded()
             invalidate()
         }
 
@@ -2647,14 +2924,19 @@ class MainActivity : AppCompatActivity() {
             screenClipPath.reset()
             screenClipPath.addRoundRect(screenRect, 14f * density, 14f * density, Path.Direction.CW)
             cachedThemeKey = ""
-            rebuildMetrics()
+            lastMetricKey = ""
+            rebuildMetricsIfNeeded()
         }
 
-        private fun rebuildMetrics() {
+        private fun rebuildMetricsIfNeeded() {
             val s = activeSettings ?: return
             val w = screenRect.width()
             val h = screenRect.height()
             if (w <= 4f || h <= 4f) return
+
+            val metricKey = "${w.roundToInt()}_${h.roundToInt()}_${s.areaMode}_${s.density}_${s.spreadPercent}_${s.size}"
+            if (metricKey == lastMetricKey) return
+            lastMetricKey = metricKey
 
             simDensity = (w / 360f).coerceAtLeast(0.18f)
             tileW = RaindropLayout.TILE_W_DP * simDensity
@@ -2689,11 +2971,6 @@ class MainActivity : AppCompatActivity() {
 
             val spreadFrac = MotionConfig.spreadFraction(s.spreadPercent)
             innerGrowBandPx = minOf(sidePx, horizPx) * (0.28f + 0.06f * spreadFrac)
-
-            if (cachedDensityMode != s.density) {
-                cachedDensityMode = s.density
-                tilePoints = RaindropLayout.generateTile(s.density)
-            }
 
             rintikEngine.configure(
                 frameLeft = screenRect.left,
@@ -2803,7 +3080,6 @@ class MainActivity : AppCompatActivity() {
             val s = activeSettings ?: return
             if (screenRect.width() <= 2f) return
 
-            // Phone bezel frame
             canvas.drawRoundRect(bezelRect, 17f * density, 17f * density, bezelPaint)
             canvas.drawRoundRect(bezelRect, 17f * density, 17f * density, bezelStroke)
 
@@ -2826,11 +3102,9 @@ class MainActivity : AppCompatActivity() {
             canvas.clipPath(screenClipPath)
             canvas.drawRect(screenRect, bgPaint)
 
-            // Subtle sterile zone guide
             sterileGuidePaint.color = if (s.previewDark) 0x26FFFFFF else 0x220F172A
             canvas.drawPath(sterilePath, sterileGuidePaint)
 
-            // Dots clipped outside sterile zone
             canvas.save()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 canvas.clipOutPath(sterilePath)
@@ -2930,14 +3204,12 @@ class MainActivity : AppCompatActivity() {
             }
             canvas.restore()
 
-            // Top speaker/camera island
             val islandW = 28f * density
             val islandH = 5.5f * density
             val ix = screenRect.centerX() - islandW * 0.5f
             val iy = screenRect.top + 5f * density
             canvas.drawRoundRect(ix, iy, ix + islandW, iy + islandH, islandH, islandH, notchPaint)
 
-            // Live Edge Speed Pill preview
             if (s.edgePillEnabled) {
                 val scale = pillSizePct / 100f
                 val pw = 44f * simDensity * scale * 1.45f
@@ -2948,6 +3220,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     screenRect.right - marginX - pw
                 }
+                // Posisi Y mengacu pada tepi atas pill (samakan rumus ini dengan MotionOverlayService)
                 val rawPy = screenRect.top + screenRect.height() * (s.edgePillYPercent / 100f)
                 val py = rawPy.coerceIn(
                     screenRect.top + 12f * density,
