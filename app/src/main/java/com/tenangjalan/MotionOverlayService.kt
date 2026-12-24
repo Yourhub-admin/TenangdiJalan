@@ -48,7 +48,6 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -57,7 +56,6 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
-import kotlin.math.tanh
 import kotlin.random.Random
 
 private fun Float.finiteOrZero(): Float = if (isFinite()) this else 0f
@@ -548,478 +546,6 @@ internal class RintikEngine(seed: Long) {
     }
 }
 
-// --- Mode Standar Motion Sickness (12/8 Jangkar + Satelit Rintik + iOS Spring-Damper) ---
-internal class StandardMotionEngine(seed: Long) {
-    class Satellite(
-        var angleRad: Float = 0f,
-        var gapDp: Float = 3.6f,
-        var sizeFactor: Float = 0.36f,
-        var alphaWeight: Float = 0.84f,
-        var ageSec: Float = 0f,
-        var bloomSec: Float = 0.55f,
-        var totalLifeSec: Float = 3.4f,
-        var meltSec: Float = 1.0f,
-        var restSec: Float = 0.6f,
-        var resting: Boolean = false,
-        var seed: Int = 1
-    )
-
-    class Anchor(
-        var homeX: Float = 0f,
-        var homeY: Float = 0f,
-        val pulseFreqRad: Float = 1.3f,
-        val pulsePhase: Float = 0f,
-        val seed: Int = 1,
-        val satellites: ArrayList<Satellite> = ArrayList()
-    )
-
-    private val rng = Random(seed)
-    val anchors = ArrayList<Anchor>(12)
-    val extrudeState = SmoothExtrudeState()
-
-    private var frameW = 0f
-    private var frameH = 0f
-    private var statusBarTopPx = 0f
-    private var cutoutLeftPx = 0f
-    private var cutoutRightPx = 0f
-    private var isLandscape = false
-    private var areaMode = MotionConfig.AREA_FULL
-    private var densityMode = MotionConfig.DENSITY_NORMAL
-    private var spreadPercent = MotionConfig.DEFAULT_SPREAD
-    private var sizeScale = 1f
-    private var pxPerDp = 1f
-    private var edgeUnitPx = 1f
-    private var baseDotMultiplier = 1f
-    private var configured = false
-
-    private var animTimeSec = 0f
-    var offsetX: Float = 0f
-        private set
-    var offsetY: Float = 0f
-        private set
-    private var springVx = 0f
-    private var springVy = 0f
-
-    fun configure(
-        widthPx: Float,
-        heightPx: Float,
-        statusBarTopPx: Float,
-        cutoutLeftPx: Float,
-        cutoutRightPx: Float,
-        isLandscape: Boolean,
-        areaMode: String,
-        densityMode: String,
-        spreadPercent: Int,
-        sizeScale: Float,
-        pxPerDp: Float,
-        edgeUnitPx: Float = pxPerDp,
-        baseDotMultiplier: Float = 1.0f
-    ) {
-        if (widthPx <= 1f || heightPx <= 1f || !pxPerDp.isFinite() || pxPerDp <= 0.01f) return
-        val normalizedArea = if (areaMode == MotionConfig.AREA_SIDES) MotionConfig.AREA_SIDES else MotionConfig.AREA_FULL
-        val clampedSpread = spreadPercent.coerceIn(MotionConfig.MIN_SPREAD, MotionConfig.MAX_SPREAD)
-        val needRebuildAnchors = !configured || this.areaMode != normalizedArea
-
-        this.frameW = widthPx
-        this.frameH = heightPx
-        this.statusBarTopPx = statusBarTopPx.finiteOrZero().coerceAtLeast(0f)
-        this.cutoutLeftPx = cutoutLeftPx.finiteOrZero().coerceAtLeast(0f)
-        this.cutoutRightPx = cutoutRightPx.finiteOrZero().coerceAtLeast(0f)
-        this.isLandscape = isLandscape
-        this.areaMode = normalizedArea
-        this.densityMode = densityMode
-        this.spreadPercent = clampedSpread
-        this.sizeScale = sizeScale.finiteOrZero().coerceIn(0.4f, 5.0f)
-        this.pxPerDp = pxPerDp
-        this.edgeUnitPx = edgeUnitPx.finiteOrZero().coerceAtLeast(0.1f)
-        this.baseDotMultiplier = baseDotMultiplier.finiteOrZero().coerceIn(0.2f, 2.0f)
-
-        if (needRebuildAnchors) {
-            configured = true
-            rebuildAnchors()
-        } else {
-            updateAnchorPositions()
-            syncSatelliteCounts()
-        }
-    }
-
-    private fun targetSatelliteCount(): Int {
-        return when (densityMode) {
-            MotionConfig.DENSITY_LOW -> 1
-            MotionConfig.DENSITY_HIGH -> 3
-            else -> 2
-        }
-    }
-
-    private fun rebuildAnchors() {
-        anchors.clear()
-        val count = if (areaMode == MotionConfig.AREA_FULL) 12 else 8
-        for (i in 0 until count) {
-            anchors.add(
-                Anchor(
-                    pulseFreqRad = 1.05f + rng.nextFloat() * 0.60f,
-                    pulsePhase = rng.nextFloat() * TWO_PI,
-                    seed = rng.nextInt(1, 10_000)
-                )
-            )
-        }
-        updateAnchorPositions()
-        syncSatelliteCounts(randomizeInitialPhase = true)
-    }
-
-    private fun updateAnchorPositions() {
-        if (anchors.isEmpty() || frameW <= 1f || frameH <= 1f) return
-        val effScale = RaindropLayout.effectiveScale(sizeScale)
-        val baseRadius = RaindropLayout.BASE_DOT_DP * baseDotMultiplier * edgeUnitPx * effScale
-        val spreadFrac = MotionConfig.spreadFraction(spreadPercent)
-
-        val minLeft = maxOf(
-            cutoutLeftPx + baseRadius + 6f * edgeUnitPx,
-            baseRadius + 10f * edgeUnitPx
-        ).coerceAtMost(frameW * 0.22f)
-        val minRight = maxOf(
-            cutoutRightPx + baseRadius + 6f * edgeUnitPx,
-            baseRadius + 10f * edgeUnitPx
-        ).coerceAtMost(frameW * 0.22f)
-        val maxInwardX = (frameW * (if (isLandscape) 0.10f else 0.16f)).coerceAtLeast(10f * edgeUnitPx)
-        val leftX = (minLeft + maxInwardX * spreadFrac).coerceAtMost(frameW * 0.34f)
-        val rightX = (frameW - (minRight + maxInwardX * spreadFrac)).coerceAtLeast(frameW * 0.66f)
-
-        val topSafeBase = maxOf(
-            baseRadius + 8f * edgeUnitPx,
-            minOf(statusBarTopPx * 0.55f, 30f * edgeUnitPx)
-        ).coerceAtMost(frameH * 0.18f)
-        val bottomSafeBase = maxOf(baseRadius + 10f * edgeUnitPx, 12f * edgeUnitPx)
-            .coerceAtMost(frameH * 0.18f)
-        val maxInwardY = (frameH * (if (isLandscape) 0.11f else 0.08f)).coerceAtLeast(6f * edgeUnitPx)
-        val topY = (topSafeBase + maxInwardY * spreadFrac).coerceAtMost(frameH * 0.26f)
-        val bottomY = (frameH - (bottomSafeBase + maxInwardY * spreadFrac)).coerceAtLeast(frameH * 0.74f)
-
-        var idx = 0
-        if (areaMode == MotionConfig.AREA_FULL && anchors.size >= 12) {
-            // 2 titik atas (mengapit area kamera tengah)
-            anchors[idx].homeX = frameW * 0.31f
-            anchors[idx].homeY = topY
-            idx++
-            anchors[idx].homeX = frameW * 0.69f
-            anchors[idx].homeY = topY
-            idx++
-        }
-
-        // 4 titik kiri & 4 titik kanan tersebar simetris
-        val sideSpanTop = frameH * 0.19f
-        val sideSpanBot = frameH * 0.81f
-        val sideMinTop = maxOf(sideSpanTop, topY + baseRadius + 14f * edgeUnitPx).coerceAtMost(frameH * 0.28f)
-        val sideMaxBot = minOf(sideSpanBot, bottomY - baseRadius - 14f * edgeUnitPx).coerceAtLeast(frameH * 0.72f)
-        for (k in 0 until 4) {
-            val t = k / 3f
-            val y = sideMinTop + (sideMaxBot - sideMinTop) * t
-            if (idx < anchors.size) {
-                anchors[idx].homeX = leftX
-                anchors[idx].homeY = y
-                idx++
-            }
-            if (idx < anchors.size) {
-                anchors[idx].homeX = rightX
-                anchors[idx].homeY = y
-                idx++
-            }
-        }
-
-        if (areaMode == MotionConfig.AREA_FULL && idx + 1 < anchors.size) {
-            // 2 titik bawah
-            anchors[idx].homeX = frameW * 0.31f
-            anchors[idx].homeY = bottomY
-            idx++
-            anchors[idx].homeX = frameW * 0.69f
-            anchors[idx].homeY = bottomY
-        }
-    }
-
-    private fun syncSatelliteCounts(randomizeInitialPhase: Boolean = false) {
-        val wanted = targetSatelliteCount()
-        val effScale = RaindropLayout.effectiveScale(sizeScale)
-        val baseRadius = RaindropLayout.BASE_DOT_DP * baseDotMultiplier * edgeUnitPx * effScale
-
-        for (anchor in anchors) {
-            while (anchor.satellites.size > wanted) {
-                anchor.satellites.removeAt(anchor.satellites.size - 1)
-            }
-            while (anchor.satellites.size < wanted) {
-                val sat = Satellite()
-                spawnSatellite(anchor, sat, baseRadius, avoidAngle = Float.NaN)
-                if (randomizeInitialPhase || anchor.satellites.isEmpty()) {
-                    val cycle = sat.totalLifeSec + sat.restSec
-                    val pos = rng.nextFloat() * cycle
-                    if (pos < sat.totalLifeSec) {
-                        sat.resting = false
-                        sat.ageSec = pos
-                    } else {
-                        sat.resting = true
-                        sat.ageSec = pos - sat.totalLifeSec
-                    }
-                } else {
-                    sat.resting = false
-                    sat.ageSec = 0f
-                }
-                anchor.satellites.add(sat)
-            }
-        }
-    }
-
-    private fun spawnSatellite(
-        anchor: Anchor,
-        sat: Satellite,
-        anchorRadiusPx: Float,
-        avoidAngle: Float
-    ) {
-        // Wajib < 0.5x titik utama
-        val sizeFactor = 0.28f + rng.nextFloat() * 0.14f
-        val gapDp = 2.6f + rng.nextFloat() * 3.6f
-        val satRadius = maxOf(
-            anchorRadiusPx * sizeFactor,
-            minOf(1.25f * edgeUnitPx, anchorRadiusPx * 0.47f)
-        )
-        val testDist = anchorRadiusPx + satRadius + gapDp * edgeUnitPx
-        val edgePad = satRadius + 2f * edgeUnitPx
-
-        var bestAngle = rng.nextFloat() * TWO_PI
-        var bestScore = -Float.MAX_VALUE
-
-        for (attempt in 0 until 18) {
-            val cand = rng.nextFloat() * TWO_PI
-            val sx = anchor.homeX + cos(cand) * testDist
-            val sy = anchor.homeY + sin(cand) * testDist
-
-            var score = 0f
-            if (sx < edgePad || sx > frameW - edgePad || sy < edgePad || sy > frameH - edgePad) {
-                score -= 1000f
-            }
-
-            var minSiblingAng = PI_F
-            for (other in anchor.satellites) {
-                if (other === sat) continue
-                val d = angularDist(cand, other.angleRad)
-                if (d < minSiblingAng) minSiblingAng = d
-            }
-            score += minSiblingAng * 40f
-            if (minSiblingAng < 1.18f) { // ~68 derajat
-                score -= (1.18f - minSiblingAng) * 90f
-            }
-
-            if (!avoidAngle.isNaN()) {
-                val prevDiff = angularDist(cand, avoidAngle)
-                score += prevDiff * 14f
-            }
-
-            if (score > bestScore) {
-                bestScore = score
-                bestAngle = cand
-            }
-        }
-
-        val bloom = 0.45f + rng.nextFloat() * 0.22f
-        val hold = 1.40f + rng.nextFloat() * 1.60f
-        val melt = 0.85f + rng.nextFloat() * 0.45f
-
-        sat.angleRad = bestAngle
-        sat.gapDp = gapDp
-        sat.sizeFactor = sizeFactor
-        sat.alphaWeight = 0.72f + rng.nextFloat() * 0.20f
-        sat.bloomSec = bloom
-        sat.meltSec = melt
-        sat.totalLifeSec = bloom + hold + melt
-        sat.restSec = 0.35f + rng.nextFloat() * 0.85f
-        sat.ageSec = 0f
-        sat.resting = false
-        sat.seed = rng.nextInt(1, 10_000)
-    }
-
-    fun hasActiveSpring(): Boolean {
-        return abs(offsetX) > 0.08f * edgeUnitPx ||
-            abs(offsetY) > 0.08f * edgeUnitPx ||
-            abs(springVx) > 0.6f * edgeUnitPx ||
-            abs(springVy) > 0.6f * edgeUnitPx
-    }
-
-    fun resetExtrudes() {
-        extrudeState.reset()
-    }
-
-    fun resetMotion() {
-        offsetX = 0f
-        offsetY = 0f
-        springVx = 0f
-        springVy = 0f
-        extrudeState.reset()
-    }
-
-    fun computeAnchorDrawRadius(anchor: Anchor, basePx: Float, energy: Float, effScale: Float): Float {
-        val rawWave = sin(animTimeSec * anchor.pulseFreqRad + anchor.pulsePhase)
-        val pulseNorm = ((rawWave - 0.35f) / 0.65f).coerceIn(0f, 1f)
-        val smoothPulse = pulseNorm * pulseNorm * (3f - 2f * pulseNorm)
-        val boost = edgeUnitPx * energy * 0.85f * effScale.coerceAtMost(1.6f)
-        return basePx * (1.0f + 0.11f * smoothPulse) + boost
-    }
-
-    fun computeAnchorDrawPos(anchor: Anchor, anchorRadiusPx: Float, out: FloatArray) {
-        val minMargin = anchorRadiusPx + 2f * edgeUnitPx
-        val maxX = (frameW - minMargin).coerceAtLeast(minMargin)
-        val maxY = (frameH - minMargin).coerceAtLeast(minMargin)
-        out[0] = (anchor.homeX + offsetX).coerceIn(minMargin, maxX)
-        out[1] = (anchor.homeY + offsetY).coerceIn(minMargin, maxY)
-    }
-
-    fun computeSatelliteRadius(anchorRadiusPx: Float, sat: Satellite): Float {
-        return maxOf(
-            anchorRadiusPx * sat.sizeFactor,
-            minOf(1.25f * edgeUnitPx, anchorRadiusPx * 0.47f)
-        )
-    }
-
-    fun getEdgeUnitPx(): Float = edgeUnitPx
-    fun getBaseDotMultiplier(): Float = baseDotMultiplier
-
-    fun step(
-        dtSec: Float,
-        effAx: Float,
-        effAy: Float,
-        effYaw: Float,
-        tuning: MotionConfig.PhysicsTuning,
-        sensScale: Float,
-        settings: MotionConfig.MotionSettings
-    ) {
-        if (!configured || anchors.isEmpty()) return
-        val dt = dtSec.finiteOrZero().coerceIn(0.001f, 0.05f)
-        animTimeSec = (animTimeSec + dt) % 10_000f
-
-        val clampedSens = sensScale.finiteOrZero().coerceIn(0.4f, 1.8f)
-        val maxDispX = minOf(24f * edgeUnitPx * clampedSens.coerceIn(0.6f, 1.5f), frameW * 0.085f)
-        val maxDispY = minOf(24f * edgeUnitPx * clampedSens.coerceIn(0.6f, 1.5f), frameH * 0.055f)
-
-        val driveX = ((-effAx.finiteOrZero()) * tuning.lateralGainScale * 0.42f +
-            effYaw.finiteOrZero() * 1.15f) * clampedSens
-        val driveY = (effAy.finiteOrZero() * tuning.longitudinalGainScale * 0.42f) * clampedSens
-
-        val targetX = maxDispX * tanh(driveX)
-        val targetY = maxDispY * tanh(driveY)
-
-        // Critically damped spring: responsif saat bergerak, balik mulus tanpa memantul saat stabil
-        val driveMag = hypot(driveX, driveY)
-        val omega = 3.6f + (driveMag / 0.25f).coerceIn(0f, 1f) * 4.6f
-        val expTerm = exp(-omega * dt)
-
-        val prevOffsetX = offsetX
-        val prevOffsetY = offsetY
-
-        val errX = offsetX - targetX
-        val tmpX = springVx + omega * errX
-        offsetX = (targetX + (errX + tmpX * dt) * expTerm).finiteOrZero()
-        springVx = ((springVx - omega * tmpX * dt) * expTerm).finiteOrZero()
-
-        val errY = offsetY - targetY
-        val tmpY = springVy + omega * errY
-        offsetY = (targetY + (errY + tmpY * dt) * expTerm).finiteOrZero()
-        springVy = ((springVy - omega * tmpY * dt) * expTerm).finiteOrZero()
-
-        if (abs(targetX) < 0.01f && abs(offsetX) < 0.05f * edgeUnitPx && abs(springVx) < 0.4f * edgeUnitPx) {
-            offsetX = 0f
-            springVx = 0f
-        }
-        if (abs(targetY) < 0.01f && abs(offsetY) < 0.05f * edgeUnitPx && abs(springVy) < 0.4f * edgeUnitPx) {
-            offsetY = 0f
-            springVy = 0f
-        }
-
-        // Kalibrasi kecepatan pegas supaya panjang ekor di SmoothExtrudeRenderer tetap terasa hidup
-        val rawDx = (offsetX - prevOffsetX).finiteOrZero()
-        val rawDy = (offsetY - prevOffsetY).finiteOrZero()
-        val velScale = EXTRUDE_VEL_GAIN
-        SmoothExtrudeRenderer.update(
-            state = extrudeState,
-            dxPx = rawDx * velScale,
-            dyPx = rawDy * velScale,
-            vxPx = springVx * velScale,
-            vyPx = springVy * velScale,
-            dtSec = dt,
-            density = edgeUnitPx,
-            enabled = settings.extrudeEnabled,
-            mode = settings.extrudeMode,
-            style = settings.extrudeStyle,
-            intensityPercent = settings.extrudeIntensity,
-            lengthPercent = settings.extrudeLength,
-            thicknessPercent = settings.extrudeThickness
-        )
-
-        val effScale = RaindropLayout.effectiveScale(sizeScale)
-        val baseRadius = RaindropLayout.BASE_DOT_DP * baseDotMultiplier * edgeUnitPx * effScale
-        val rate = tuning.rintikTimeScale.finiteOrZero().coerceIn(0.45f, 1.8f)
-
-        for (anchor in anchors) {
-            for (sat in anchor.satellites) {
-                sat.ageSec += dt * rate
-                if (sat.resting) {
-                    if (sat.ageSec >= sat.restSec) {
-                        spawnSatellite(anchor, sat, baseRadius, avoidAngle = sat.angleRad)
-                    }
-                } else if (sat.ageSec >= sat.totalLifeSec) {
-                    sat.resting = true
-                    sat.ageSec = 0f
-                }
-            }
-        }
-    }
-
-    companion object {
-        private const val PI_F = PI.toFloat()
-        private const val TWO_PI = (PI * 2.0).toFloat()
-        private const val EXTRUDE_VEL_GAIN = 2.6f
-
-        private fun angularDist(a: Float, b: Float): Float {
-            var d = abs(a - b) % TWO_PI
-            if (d > PI_F) d = TWO_PI - d
-            return d
-        }
-
-        fun evaluateSatellite(ageSec: Float, sat: Satellite, out: FloatArray): Boolean {
-            if (sat.resting || ageSec <= 0f || ageSec >= sat.totalLifeSec || sat.totalLifeSec <= 0.05f) {
-                return false
-            }
-            var bloom = sat.bloomSec
-            var melt = sat.meltSec
-            val cap = sat.totalLifeSec * 0.85f
-            if (bloom + melt > cap) {
-                val k = cap / (bloom + melt)
-                bloom *= k
-                melt *= k
-            }
-            val alpha: Float
-            val scale: Float
-            when {
-                ageSec < bloom -> {
-                    val u = (ageSec / bloom).coerceIn(0f, 1f)
-                    val s = u * u * (3f - 2f * u)
-                    alpha = s
-                    scale = 0.65f + 0.35f * s
-                }
-                ageSec > sat.totalLifeSec - melt -> {
-                    val u = ((ageSec - (sat.totalLifeSec - melt)) / melt).coerceIn(0f, 1f)
-                    val s = u * u * (3f - 2f * u)
-                    alpha = 1f - s
-                    scale = 1f - 0.28f * s
-                }
-                else -> {
-                    alpha = 1f
-                    scale = 1f
-                }
-            }
-            out[0] = alpha
-            out[1] = scale
-            return alpha > 0.004f
-        }
-    }
-}
-
 class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     companion object {
@@ -1028,8 +554,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private const val AUTO_STOP_NOTIF_ID = 1002
         private const val SENSOR_SAMPLING_US = 10_000 // ~100Hz untuk overlay mulus di 90/120Hz
 
-        private const val SOFT_PAUSE_MS = 3L * 60L * 1000L
-        private const val AUTO_STOP_MS = 15L * 60L * 1000L
         private const val SMART_CHECK_MS = 10_000L
         private const val GPS_TICK_MS = 1_000L
         private const val WAKE_EFF_THRESHOLD = 0.055f
@@ -1044,9 +568,28 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         const val KEY_SMART_PAUSE = MotionConfig.KEY_SMART_PAUSE
         const val KEY_AUTO_START = MotionConfig.KEY_AUTO_START
 
-        // Tambahan Mode Standar (tanpa mengubah MotionConfig.kt)
-        const val PATTERN_STANDARD = "standard"
-        const val KEY_STANDARD_MODE = "pattern_standard_enabled"
+        // Key tambahan (disimpan langsung di SharedPreferences agar tidak memutus MotionConfig.kt)
+        const val KEY_EDGE_PILL_SIZE = "edge_pill_size"
+        const val KEY_EDGE_PILL_OPACITY = "edge_pill_opacity"
+        const val KEY_AUTO_STOP_ENABLED = "auto_stop_enabled"
+        const val KEY_SOFT_PAUSE_MINUTES = "soft_pause_minutes"
+        const val KEY_AUTO_STOP_MINUTES = "auto_stop_minutes"
+
+        const val MIN_EDGE_PILL_SIZE = 60
+        const val MAX_EDGE_PILL_SIZE = 180
+        const val DEFAULT_EDGE_PILL_SIZE = 100
+
+        const val MIN_EDGE_PILL_OPACITY = 25
+        const val MAX_EDGE_PILL_OPACITY = 100
+        const val DEFAULT_EDGE_PILL_OPACITY = 100
+
+        const val MIN_SOFT_PAUSE_MINUTES = 1
+        const val MAX_SOFT_PAUSE_MINUTES = 30
+        const val DEFAULT_SOFT_PAUSE_MINUTES = 3
+
+        const val MIN_AUTO_STOP_MINUTES = 5
+        const val MAX_AUTO_STOP_MINUTES = 60
+        const val DEFAULT_AUTO_STOP_MINUTES = 15
 
         const val AREA_SIDES = MotionConfig.AREA_SIDES
         const val AREA_FULL = MotionConfig.AREA_FULL
@@ -1089,9 +632,13 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private var pillParams: WindowManager.LayoutParams? = null
 
     private var settings: MotionConfig.MotionSettings? = null
-    private var isStandardMode = false
     private var smartPauseEnabled = true
     private var autoStartEnabled = false
+    private var autoStopEnabled = true
+    private var softPauseMinutes = DEFAULT_SOFT_PAUSE_MINUTES
+    private var autoStopMinutes = DEFAULT_AUTO_STOP_MINUTES
+    private var edgePillSizePercent = DEFAULT_EDGE_PILL_SIZE
+    private var edgePillOpacityPercent = DEFAULT_EDGE_PILL_OPACITY
 
     private var isScreenInteractive = true
     private var manualPaused = false
@@ -1391,7 +938,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private fun applyUpdatedStyle() {
         val prevGpsEnabled = settings?.gpsMasterEnabled == true
-        val wasStandardMode = isStandardMode
         reloadSettings()
         val nowGpsEnabled = settings?.gpsMasterEnabled == true
 
@@ -1408,10 +954,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
 
         settings?.let { s ->
-            if (isStandardMode && !wasStandardMode) {
-                overlayView?.resetStandardExtrudeOnly()
-            }
-            overlayView?.applySettings(s, isStandardMode)
+            overlayView?.applySettings(s)
             scrollX = wrapModulo(scrollX, overlayView?.getTileW() ?: 1f)
             scrollY = wrapModulo(scrollY, overlayView?.getTileH() ?: 1f)
         }
@@ -1421,22 +964,20 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             exitSoftPause()
         } else {
             lastMotionElapsedMs = SystemClock.elapsedRealtime()
-            if (!isStandardMode) {
-                settings?.let { s ->
-                    overlayView?.updateMotion(
-                        offsetX = scrollX,
-                        offsetY = scrollY,
-                        dxPx = 0f,
-                        dyPx = 0f,
-                        vxPx = velX,
-                        vyPx = velY,
-                        dtSec = 0.016f,
-                        motionEnergy = motionEnergy,
-                        angle = shapeAngle,
-                        phase = dynamicPhase,
-                        s = s
-                    )
-                }
+            settings?.let { s ->
+                overlayView?.updateMotion(
+                    offsetX = scrollX,
+                    offsetY = scrollY,
+                    dxPx = 0f,
+                    dyPx = 0f,
+                    vxPx = velX,
+                    vyPx = velY,
+                    dtSec = 0.016f,
+                    motionEnergy = motionEnergy,
+                    angle = shapeAngle,
+                    phase = dynamicPhase,
+                    s = s
+                )
             }
         }
 
@@ -1501,11 +1042,19 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val loaded = MotionConfig.loadAndMigrate(prefs)
         settings = loaded
-        isStandardMode = prefs.getBoolean(KEY_STANDARD_MODE, false)
         manualPaused = prefs.getBoolean(KEY_PAUSED, false)
         isPaused = manualPaused
         smartPauseEnabled = loaded.smartPauseEnabled
         autoStartEnabled = loaded.gpsMasterEnabled
+        autoStopEnabled = prefs.getBoolean(KEY_AUTO_STOP_ENABLED, true)
+        softPauseMinutes = prefs.getInt(KEY_SOFT_PAUSE_MINUTES, DEFAULT_SOFT_PAUSE_MINUTES)
+            .coerceIn(MIN_SOFT_PAUSE_MINUTES, MAX_SOFT_PAUSE_MINUTES)
+        autoStopMinutes = prefs.getInt(KEY_AUTO_STOP_MINUTES, DEFAULT_AUTO_STOP_MINUTES)
+            .coerceIn(MIN_AUTO_STOP_MINUTES, MAX_AUTO_STOP_MINUTES)
+        edgePillSizePercent = prefs.getInt(KEY_EDGE_PILL_SIZE, DEFAULT_EDGE_PILL_SIZE)
+            .coerceIn(MIN_EDGE_PILL_SIZE, MAX_EDGE_PILL_SIZE)
+        edgePillOpacityPercent = prefs.getInt(KEY_EDGE_PILL_OPACITY, DEFAULT_EDGE_PILL_OPACITY)
+            .coerceIn(MIN_EDGE_PILL_OPACITY, MAX_EDGE_PILL_OPACITY)
     }
 
     private fun updateMetrics() {
@@ -1548,6 +1097,18 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
     }
 
+    private fun pillTargetHeightPx(): Int =
+        (42f * density * (edgePillSizePercent / 100f)).roundToInt().coerceAtLeast(1)
+
+    private fun clampedPillY(rawY: Int): Int {
+        val minY = (screenH * MotionConfig.MIN_EDGE_PILL_Y / 100f).roundToInt()
+        val maxY = minOf(
+            (screenH * MotionConfig.MAX_EDGE_PILL_Y / 100f).roundToInt(),
+            (screenH - pillTargetHeightPx() - (8f * density).roundToInt()).coerceAtLeast(minY)
+        )
+        return rawY.coerceIn(minY, maxY)
+    }
+
     private fun setupOverlayViews() {
         val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
@@ -1579,7 +1140,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val view = MotionCanvasView(this).apply {
             fitsSystemWindows = false
             onScreenSizeChanged(screenW, screenH, density, isLandscape)
-            settings?.let { applySettings(it, isStandardMode) }
+            settings?.let { applySettings(it) }
         }
         overlayParams = canvasParams
         try {
@@ -1602,7 +1163,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         ).apply {
             gravity = Gravity.TOP or if (s.edgePillSide == MotionConfig.EDGE_PILL_LEFT) Gravity.START else Gravity.END
             x = (10 * density).roundToInt()
-            y = ((screenH * s.edgePillYPercent) / 100f).roundToInt()
+            y = clampedPillY(((screenH * s.edgePillYPercent) / 100f).roundToInt())
         }
 
         val pill = EdgeSpeedPillView(this, density).apply {
@@ -1649,9 +1210,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 MotionEvent.ACTION_MOVE -> {
                     val dy = event.rawY - initialTouchY
                     if (abs(dy) > 6 * density) moved = true
-                    val minY = (screenH * MotionConfig.MIN_EDGE_PILL_Y / 100f).roundToInt()
-                    val maxY = (screenH * MotionConfig.MAX_EDGE_PILL_Y / 100f).roundToInt()
-                    params.y = (initialY + dy.roundToInt()).coerceIn(minY, maxY)
+                    params.y = clampedPillY(initialY + dy.roundToInt())
                     pillView?.let {
                         try {
                             if (it.isAttachedToWindow) windowManager.updateViewLayout(it, params)
@@ -1690,7 +1249,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val view = pillView ?: return
         params.gravity = Gravity.TOP or if (s.edgePillSide == MotionConfig.EDGE_PILL_LEFT) Gravity.START else Gravity.END
         params.x = (10 * density).roundToInt()
-        params.y = ((screenH * s.edgePillYPercent) / 100f).roundToInt()
+        params.y = clampedPillY(((screenH * s.edgePillYPercent) / 100f).roundToInt())
         try {
             if (view.isAttachedToWindow) windowManager.updateViewLayout(view, params)
         } catch (_: Exception) {}
@@ -1698,7 +1257,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private fun updatePillAppearance() {
         val s = settings ?: return
-        pillView?.updateStyle(s.dotColor)
+        pillView?.updateStyle(s.dotColor, edgePillSizePercent, edgePillOpacityPercent)
         updatePillPosition()
         updatePillVisibility()
     }
@@ -2153,9 +1712,11 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     }
 
     private fun checkSmartPause() {
-        if (!smartPauseEnabled || manualPaused) return
+        if (manualPaused) return
         val idleMs = SystemClock.elapsedRealtime() - lastMotionElapsedMs
-        if (idleMs >= AUTO_STOP_MS && !autoStartEnabled) {
+        val softPauseMs = softPauseMinutes * 60L * 1000L
+        val autoStopMs = autoStopMinutes * 60L * 1000L
+        if (autoStopEnabled && !autoStartEnabled && idleMs >= autoStopMs) {
             stoppedExplicitly = true
             flushActiveTripSync()
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -2166,7 +1727,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             postAutoStopNotification()
             stopForegroundCompat()
             stopSelf()
-        } else if (idleMs >= SOFT_PAUSE_MS && !softPaused) {
+        } else if (smartPauseEnabled && idleMs >= softPauseMs && !softPaused) {
             enterSoftPause()
         }
     }
@@ -2233,8 +1794,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             stopFrameLoop()
             return
         }
-        val isAnimated = isStandardMode || settings?.pattern == MotionConfig.PATTERN_RAINDROP
-        if (isAnimated || !isSettled) {
+        val isRaindrop = settings?.pattern == MotionConfig.PATTERN_RAINDROP
+        if (isRaindrop || !isSettled) {
             startFrameLoop()
         } else {
             stopFrameLoop()
@@ -2295,62 +1856,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             lastMotionElapsedMs = SystemClock.elapsedRealtime()
         }
 
-        val targetEnergy = (effMag / 2.6f).coerceIn(0f, 1f)
-        val energySpeed = if (targetEnergy > motionEnergy) 14f else 7.5f
-        motionEnergy = (motionEnergy + (dtSec * energySpeed).coerceAtMost(1f) * (targetEnergy - motionEnergy))
-            .finiteOrZero()
-            .coerceIn(0f, 1f)
-
-        // Mode Standar: iOS-style critically damped spring-damper + satelit + denyut
-        if (isStandardMode) {
-            val moving = motionEnergy > 0.02f ||
-                effAx != 0f ||
-                effAy != 0f ||
-                effYaw != 0f ||
-                view.hasActiveStandardMotion() ||
-                view.hasActiveExtrude()
-
-            if (moving) {
-                shapeAngle = (shapeAngle + (effYaw * 24f - effAx * 6f) * dtSec) % 360f
-                lastDrawNanos = frameTimeNanos
-                view.stepStandard(
-                    dtSec = dtSec,
-                    effAx = effAx,
-                    effAy = effAy,
-                    effYaw = effYaw,
-                    energy = motionEnergy,
-                    angle = shapeAngle,
-                    tuning = tuning,
-                    sensScale = sensScale,
-                    s = s
-                )
-            } else {
-                // Saat stabil tetap ~60Hz halus agar hemat daya di layar 120Hz
-                val calmElapsedNs = frameTimeNanos - lastDrawNanos
-                if (lastDrawNanos == 0L || calmElapsedNs >= 15_500_000L) {
-                    val stepDt = if (lastDrawNanos == 0L) {
-                        dtSec
-                    } else {
-                        (calmElapsedNs / 1_000_000_000f).coerceIn(0.008f, 0.05f)
-                    }
-                    lastDrawNanos = frameTimeNanos
-                    view.stepStandard(
-                        dtSec = stepDt,
-                        effAx = 0f,
-                        effAy = 0f,
-                        effYaw = 0f,
-                        energy = 0f,
-                        angle = shapeAngle,
-                        tuning = tuning,
-                        sensScale = sensScale,
-                        s = s
-                    )
-                }
-            }
-            if (isRunningFrameLoop) choreographer?.postFrameCallback(frameCallback)
-            return
-        }
-
         // Fisika inersia konsisten: percepatan +X -> titik kiri (-dx), +Y -> titik turun (+dy), yaw -> selaras
         val maxVelPx = (tuning.maxSpeedDp * density * sensScale.coerceIn(0.6f, 1.8f)).coerceAtLeast(10f)
         if (effAx != 0f || effYaw != 0f) {
@@ -2379,6 +1884,12 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             shapeAngle = (shapeAngle + velRot * dtSec) % 360f
             dynamicPhase += dtSec * (1.2f + motionEnergy * 2.2f)
         }
+
+        val targetEnergy = (effMag / 2.6f).coerceIn(0f, 1f)
+        val energySpeed = if (targetEnergy > motionEnergy) 14f else 7.5f
+        motionEnergy = (motionEnergy + (dtSec * energySpeed).coerceAtMost(1f) * (targetEnergy - motionEnergy))
+            .finiteOrZero()
+            .coerceIn(0f, 1f)
 
         if (s.pattern == MotionConfig.PATTERN_RAINDROP) {
             val moving = motionEnergy > 0.02f ||
@@ -2523,7 +2034,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             val notif = NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_menu_compass)
                 .setContentTitle("TenangdiJalan dijeda otomatis")
-                .setContentText("Tidak ada pergerakan terdeteksi selama 15 menit.")
+                .setContentText("Tidak ada pergerakan terdeteksi selama $autoStopMinutes menit.")
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .build()
@@ -2572,7 +2083,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         } catch (_: Throwable) {}
     }
 
-    // --- Canvas View: Sterile Screen + WindowInsets Dim + RintikEngine + StandardMotionEngine + Extrude ---
+    // --- Canvas View: Sterile Screen + WindowInsets Dim + RintikEngine + Extrude ---
     private class MotionCanvasView(context: Context) : View(context) {
         private var widthPx = 1080
         private var heightPx = 2400
@@ -2591,14 +2102,12 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private val sterilePath = Path()
 
         private var activeSettings: MotionConfig.MotionSettings? = null
-        private var standardMode = false
         private var cachedDensityMode: String = ""
         private var tileW = RaindropLayout.TILE_W_DP * pxPerDp
         private var tileH = RaindropLayout.TILE_H_DP * pxPerDp
         private var tilePoints: List<RaindropLayout.DropPoint> = emptyList()
 
         private val rintikEngine = RintikEngine(20261220L)
-        private val standardEngine = StandardMotionEngine(20261224L)
         private val globalExtrude = SmoothExtrudeState()
         private val evalOut = FloatArray(2)
         private val offsetOut = FloatArray(2)
@@ -2662,27 +2171,16 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         fun getTileH(): Float = tileH.coerceAtLeast(1f)
         fun getFadeAlpha(): Float = fadeAlpha
 
-        fun hasActiveStandardMotion(): Boolean = standardEngine.hasActiveSpring()
-
         fun hasActiveExtrude(): Boolean {
             val s = activeSettings ?: return false
             if (!s.extrudeEnabled) return false
-            val st = when {
-                standardMode -> standardEngine.extrudeState
-                s.pattern == MotionConfig.PATTERN_RAINDROP -> rintikEngine.extrudeState
-                else -> globalExtrude
-            }
+            val st = if (s.pattern == MotionConfig.PATTERN_RAINDROP) rintikEngine.extrudeState else globalExtrude
             return st.energy > 0.008f || st.hasRenderablePath
-        }
-
-        fun resetStandardExtrudeOnly() {
-            standardEngine.resetExtrudes()
         }
 
         fun resetExtrude() {
             globalExtrude.reset()
             rintikEngine.resetExtrudes()
-            standardEngine.resetMotion()
             invalidate()
         }
 
@@ -2699,9 +2197,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             rebuildMetrics()
         }
 
-        fun applySettings(s: MotionConfig.MotionSettings, isStandard: Boolean = standardMode) {
+        fun applySettings(s: MotionConfig.MotionSettings) {
             activeSettings = s
-            standardMode = isStandard
             if (cachedDensityMode != s.density) {
                 cachedDensityMode = s.density
                 tilePoints = RaindropLayout.generateTile(s.density)
@@ -2709,7 +2206,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             if (!s.extrudeEnabled) {
                 globalExtrude.reset()
                 rintikEngine.resetExtrudes()
-                standardEngine.resetExtrudes()
             }
             rintikEngine.updateSizeScale(s.size / 100f)
             rebuildMetrics()
@@ -2783,22 +2279,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 sizeScale = sizeScale,
                 pxPerDp = pxPerDp
             )
-
-            standardEngine.configure(
-                widthPx = w,
-                heightPx = h,
-                statusBarTopPx = statusBarTopPx,
-                cutoutLeftPx = cutoutLeftPx,
-                cutoutRightPx = cutoutRightPx,
-                isLandscape = isLand,
-                areaMode = s.areaMode,
-                densityMode = s.density,
-                spreadPercent = s.spreadPercent,
-                sizeScale = sizeScale,
-                pxPerDp = pxPerDp,
-                edgeUnitPx = pxPerDp,
-                baseDotMultiplier = 1.0f
-            )
         }
 
         fun updateMotion(
@@ -2866,32 +2346,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 vyPx = vyPx,
                 timeScale = timeScale,
                 targetCalmDim = targetCalmDim,
-                settings = s
-            )
-            invalidate()
-        }
-
-        fun stepStandard(
-            dtSec: Float,
-            effAx: Float,
-            effAy: Float,
-            effYaw: Float,
-            energy: Float,
-            angle: Float,
-            tuning: MotionConfig.PhysicsTuning,
-            sensScale: Float,
-            s: MotionConfig.MotionSettings
-        ) {
-            if (activeSettings !== s) activeSettings = s
-            this.energy = energy
-            this.rotDeg = angle
-            standardEngine.step(
-                dtSec = dtSec,
-                effAx = effAx,
-                effAy = effAy,
-                effYaw = effYaw,
-                tuning = tuning,
-                sensScale = sensScale,
                 settings = s
             )
             invalidate()
@@ -2988,111 +2442,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             val shadowShiftY = dp(0.5f) * padScale
             val innerPad = dp(0.7f) * padScale
             val outerPad = dp(1.5f) * padScale
-            val useCompactLayers = s.density == MotionConfig.DENSITY_HIGH
-
-            // --- Render Mode Standar (tanpa clipOutPath sterilePath agar titik & satelit tak terpotong saat geser) ---
-            if (standardMode) {
-                canvas.save()
-                canvas.clipRect(0f, 0f, viewW, viewH)
-
-                val anchors = standardEngine.anchors
-                for (ai in anchors.indices) {
-                    val anchor = anchors[ai]
-                    val anchorR = standardEngine.computeAnchorDrawRadius(anchor, basePx, energy, effScale)
-                    standardEngine.computeAnchorDrawPos(anchor, anchorR, offsetOut)
-                    val ax = offsetOut[0]
-                    val ay = offsetOut[1]
-                    val anchorRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else rotDeg + (anchor.seed % 360) * 0.25f
-
-                    // 1) Gambar satelit dulu di belakang jangkar utama
-                    for (si in anchor.satellites.indices) {
-                        val sat = anchor.satellites[si]
-                        if (!StandardMotionEngine.evaluateSatellite(sat.ageSec, sat, evalOut)) continue
-                        val lifeAlpha = evalOut[0]
-                        val lifeScale = evalOut[1]
-
-                        val satFullR = standardEngine.computeSatelliteRadius(anchorR, sat)
-                        val satR = satFullR * lifeScale
-                        if (satR < dp(0.45f)) continue
-
-                        val dist = anchorR + satFullR + sat.gapDp * pxPerDp
-                        val sx = ax + cos(sat.angleRad) * dist
-                        val sy = ay + sin(sat.angleRad) * dist
-
-                        val satAlpha = (userAlpha * sat.alphaWeight * lifeAlpha)
-                            .roundToInt()
-                            .coerceIn(0, 255)
-                        if (satAlpha < 4) continue
-
-                        val satRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else rotDeg + (sat.seed % 360) * 0.25f
-
-                        SmoothExtrudeRenderer.draw(
-                            canvas = canvas,
-                            paint = trailPaint,
-                            state = standardEngine.extrudeState,
-                            shapeMode = s.shape,
-                            shapePath = shapePath,
-                            shapeRect = shapeRect,
-                            dotX = sx,
-                            dotY = sy,
-                            dotRadiusPx = satR,
-                            dotColorRgb = s.dotColor,
-                            dotAlphaInt = satAlpha,
-                            dotLifeAlpha = lifeAlpha,
-                            dotRotDeg = satRot,
-                            density = pxPerDp,
-                            enabled = s.extrudeEnabled,
-                            style = s.extrudeStyle,
-                            intensityPercent = s.extrudeIntensity,
-                            thicknessPercent = s.extrudeThickness,
-                            compactLayers = useCompactLayers
-                        )
-
-                        val satSh = lifeScale.coerceIn(0.2f, 1f) * 0.72f
-                        drawDotWithHalo(
-                            canvas, s.shape, sx, sy, satR, satAlpha,
-                            r, g, b, haloRgb, shadowShiftY * satSh,
-                            innerPad * satSh, outerPad * satSh, satRot
-                        )
-                    }
-
-                    // 2) Gambar jangkar utama di atas satelit
-                    SmoothExtrudeRenderer.draw(
-                        canvas = canvas,
-                        paint = trailPaint,
-                        state = standardEngine.extrudeState,
-                        shapeMode = s.shape,
-                        shapePath = shapePath,
-                        shapeRect = shapeRect,
-                        dotX = ax,
-                        dotY = ay,
-                        dotRadiusPx = anchorR,
-                        dotColorRgb = s.dotColor,
-                        dotAlphaInt = userAlpha,
-                        dotLifeAlpha = 1f,
-                        dotRotDeg = anchorRot,
-                        density = pxPerDp,
-                        enabled = s.extrudeEnabled,
-                        style = s.extrudeStyle,
-                        intensityPercent = s.extrudeIntensity,
-                        thicknessPercent = s.extrudeThickness,
-                        compactLayers = useCompactLayers
-                    )
-
-                    drawDotWithHalo(
-                        canvas, s.shape, ax, ay, anchorR, userAlpha,
-                        r, g, b, haloRgb, shadowShiftY,
-                        innerPad, outerPad, anchorRot
-                    )
-                }
-
-                canvas.restore()
-                return
-            }
-
             val shapeReach = if (s.shape == MotionConfig.SHAPE_CIRCLE) 1.0f else 1.24f
             // Blend mulus di sebaran 65%–95% agar tidak loncat saat geser slider
             val wideBlend = ((s.spreadPercent - 65f) / 30f).coerceIn(0f, 1f)
+            val useCompactLayers = s.density == MotionConfig.DENSITY_HIGH
 
             val innerLeft = sterileRect.left + sterileCornerRadius
             val innerRight = sterileRect.right - sterileCornerRadius
@@ -3322,19 +2675,44 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private val rect = RectF()
         private var accentColor = Color.WHITE
         private var pillTextColor = Color.WHITE
+        private var sizePercent = DEFAULT_EDGE_PILL_SIZE
+        private var opacityPercent = DEFAULT_EDGE_PILL_OPACITY
 
-        fun updateStyle(color: Int) {
-            if (accentColor == color) return
-            accentColor = color
-            // Jaga keterbacaan teks & border di atas background gelap saat warna titik gelap
-            pillTextColor = if (Color.luminance(color) < 0.35f) Color.WHITE else color
-            borderPaint.color = Color.argb(
-                110,
-                Color.red(pillTextColor),
-                Color.green(pillTextColor),
-                Color.blue(pillTextColor)
-            )
-            textPaint.color = if (isStale) 0x99FFFFFF.toInt() else pillTextColor
+        fun updateStyle(color: Int, newSizePercent: Int, newOpacityPercent: Int) {
+            val clampedSize = newSizePercent.coerceIn(MIN_EDGE_PILL_SIZE, MAX_EDGE_PILL_SIZE)
+            val clampedOpacity = newOpacityPercent.coerceIn(MIN_EDGE_PILL_OPACITY, MAX_EDGE_PILL_OPACITY)
+            val colorChanged = accentColor != color
+            val sizeChanged = sizePercent != clampedSize
+            val opacityChanged = opacityPercent != clampedOpacity
+            if (!colorChanged && !sizeChanged && !opacityChanged) return
+
+            if (colorChanged) {
+                accentColor = color
+                // Jaga keterbacaan teks & border di atas background gelap saat warna titik gelap
+                pillTextColor = if (Color.luminance(color) < 0.35f) Color.WHITE else color
+                borderPaint.color = Color.argb(
+                    110,
+                    Color.red(pillTextColor),
+                    Color.green(pillTextColor),
+                    Color.blue(pillTextColor)
+                )
+                textPaint.color = if (isStale) 0x99FFFFFF.toInt() else pillTextColor
+            }
+
+            if (sizeChanged) {
+                sizePercent = clampedSize
+                val scale = sizePercent / 100f
+                textPaint.textSize = 12f * density * scale
+                unitPaint.textSize = 8f * density * scale
+                borderPaint.strokeWidth = 1f * density * scale.coerceAtLeast(0.8f)
+                requestLayout()
+            }
+
+            if (opacityChanged) {
+                opacityPercent = clampedOpacity
+                alpha = (opacityPercent / 100f).coerceIn(0.2f, 1f)
+            }
+
             invalidate()
         }
 
@@ -3348,16 +2726,18 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val w = (44 * density).roundToInt()
-            val h = (42 * density).roundToInt()
+            val scale = sizePercent / 100f
+            val w = (44f * density * scale).roundToInt().coerceAtLeast(1)
+            val h = (42f * density * scale).roundToInt().coerceAtLeast(1)
             setMeasuredDimension(w, h)
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val pad = 1.5f * density
+            val scale = sizePercent / 100f
+            val pad = 1.5f * density * scale
             rect.set(pad, pad, width - pad, height - pad)
-            val r = 14f * density
+            val r = 14f * density * scale
             canvas.drawRoundRect(rect, r, r, bgPaint)
             canvas.drawRoundRect(rect, r, r, borderPaint)
 
