@@ -51,10 +51,12 @@ import androidx.core.content.ContextCompat
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 class MainActivity : AppCompatActivity() {
 
@@ -2021,7 +2023,7 @@ class MainActivity : AppCompatActivity() {
         override fun performClick(): Boolean = super.performClick()
     }
 
-    // --- Minimalist Phone Frame Live Preview + Simulasi Gerak + Mini Edge Pill ---
+    // --- Minimalist Phone Frame Live Preview (synced to RintikEngine + Sterile SDF) ---
     private class PhoneOverlayPreviewView(context: Context) : View(context) {
         var onSimulationStateChanged: ((Boolean) -> Unit)? = null
 
@@ -2032,10 +2034,26 @@ class MainActivity : AppCompatActivity() {
         private var pillOpacityPercent = MotionOverlayService.DEFAULT_EDGE_PILL_OPACITY
         private var gpsMode = MotionOverlayService.GPS_MODE_ADAPTIVE
 
-        private val pxPerDp = context.resources.displayMetrics.density
+        private val pxPerDp = context.resources.displayMetrics.density.coerceAtLeast(1f)
+        private var previewScale = 0.22f
+        private var vPxPerDp = pxPerDp * 0.22f
+        private var sideBandW = 0f
+        private var horizBandH = 0f
+        private var innerGrowBandPx = 0f
+        private var sterileCornerRadius = 0f
+        private var tileW = 1f
+        private var tileH = 1f
+        private var metricsReady = false
+
+        private val rintikEngine = RintikEngine(20261224L)
+        private val evalOut = FloatArray(2)
+        private val offsetOut = FloatArray(2)
+
         private val frameRect = RectF()
         private val screenRect = RectF()
         private val screenClip = Path()
+        private val sterileRect = RectF()
+        private val sterilePath = Path()
         private val shapePath = Path()
         private val shapeRect = RectF()
         private val pillRect = RectF()
@@ -2050,6 +2068,7 @@ class MainActivity : AppCompatActivity() {
             strokeWidth = 1.6f * pxPerDp
         }
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -2073,17 +2092,33 @@ class MainActivity : AppCompatActivity() {
         private var lastDashKey = -1f
 
         private var animTime = 0f
+        private var lastTickMs = 0L
         private var simActive = false
         private var simStartMs = 0L
         private val simDurationMs = 2_600L
 
+        private var resetDriftDelta = true
+        private var prevDriftX = 0f
+        private var prevDriftY = 0f
+        private var curVelX = 0f
+        private var curVelY = 0f
+        private var worldOffsetX = 0f
+        private var worldOffsetY = 0f
+        private var dynamicPhase = 0f
+        private var rotDeg = 0f
+        private var energy = 0f
+        private var simSpeedKmh = 0
+
         private val ticker = object : Runnable {
             override fun run() {
-                animTime += 0.032f
-                if (simActive && (SystemClock.uptimeMillis() - simStartMs) >= simDurationMs) {
-                    simActive = false
-                    onSimulationStateChanged?.invoke(false)
+                val nowMs = SystemClock.uptimeMillis()
+                val dtSec = if (lastTickMs == 0L) {
+                    0.032f
+                } else {
+                    ((nowMs - lastTickMs) / 1000f).coerceIn(0.008f, 0.05f)
                 }
+                lastTickMs = nowMs
+                stepSimulation(nowMs, dtSec)
                 invalidate()
                 postDelayed(this, 32L)
             }
@@ -2091,12 +2126,21 @@ class MainActivity : AppCompatActivity() {
 
         override fun onAttachedToWindow() {
             super.onAttachedToWindow()
+            lastTickMs = 0L
+            removeCallbacks(ticker)
             post(ticker)
         }
 
         override fun onDetachedFromWindow() {
             removeCallbacks(ticker)
             super.onDetachedFromWindow()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (w > 4 && h > 4) {
+                rebuildMetrics()
+            }
         }
 
         fun applySettings(
@@ -2113,14 +2157,262 @@ class MainActivity : AppCompatActivity() {
                 cachedDensity = s.density
                 points = RaindropLayout.generateTile(s.density)
             }
+            rintikEngine.updateSizeScale((s.size / 100f).coerceIn(0.4f, 5.0f))
+            if (width > 4 && height > 4) {
+                rebuildMetrics()
+            }
             invalidate()
         }
 
         fun triggerSimulation() {
             simActive = true
             simStartMs = SystemClock.uptimeMillis()
+            resetDriftDelta = true
             onSimulationStateChanged?.invoke(true)
             invalidate()
+        }
+
+        private fun wrapMod(value: Float, mod: Float): Float {
+            if (!value.isFinite() || !mod.isFinite() || mod <= 0f) return 0f
+            val m = value % mod
+            return if (m < 0f) m + mod else m
+        }
+
+        private fun updateScreenRects(w: Float, h: Float) {
+            val bezelPad = 1.5f * pxPerDp
+            val inset = 4.2f * pxPerDp
+            frameRect.set(bezelPad, bezelPad, w - bezelPad, h - bezelPad)
+            screenRect.set(
+                frameRect.left + inset,
+                frameRect.top + inset,
+                frameRect.right - inset,
+                frameRect.bottom - inset
+            )
+            val innerR = 13.5f * pxPerDp
+            screenClip.reset()
+            screenClip.addRoundRect(screenRect, innerR, innerR, Path.Direction.CW)
+        }
+
+        private fun rebuildMetrics() {
+            val s = activeSettings ?: return
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 4f || h <= 4f) return
+
+            updateScreenRects(w, h)
+            val sw = screenRect.width().coerceAtLeast(10f)
+            val sh = screenRect.height().coerceAtLeast(10f)
+
+            val dm = resources.displayMetrics
+            val realW = minOf(dm.widthPixels, dm.heightPixels).toFloat().coerceAtLeast(1f)
+            previewScale = (sw / realW).coerceIn(0.12f, 1.0f)
+            vPxPerDp = (pxPerDp * previewScale).coerceAtLeast(0.1f)
+
+            tileW = (RaindropLayout.TILE_W_DP * vPxPerDp).coerceAtLeast(1f)
+            tileH = (RaindropLayout.TILE_H_DP * vPxPerDp).coerceAtLeast(1f)
+
+            val sizeScale = (s.size / 100f).coerceIn(0.4f, 5.0f)
+            val (sidePx, horizPx) = RaindropLayout.computeBandsPx(
+                usableW = sw,
+                usableH = sh,
+                isLandscape = false,
+                spreadPercent = s.spreadPercent,
+                sizeScale = sizeScale,
+                pxPerDp = vPxPerDp
+            )
+            sideBandW = sidePx
+            horizBandH = horizPx
+
+            val offscreenPad = 500f * vPxPerDp
+            val sLeft = minOf(sideBandW, sw * 0.5f - 20f * vPxPerDp)
+            val sRight = maxOf(sw - sideBandW, sw * 0.5f + 20f * vPxPerDp)
+            val sTop = if (s.areaMode == MotionConfig.AREA_SIDES) {
+                -offscreenPad
+            } else {
+                minOf(horizBandH, sh * 0.5f - 20f * vPxPerDp)
+            }
+            val sBottom = if (s.areaMode == MotionConfig.AREA_SIDES) {
+                sh + offscreenPad
+            } else {
+                maxOf(sh - horizBandH, sh * 0.5f + 20f * vPxPerDp)
+            }
+            sterileRect.set(sLeft, sTop, sRight, sBottom)
+            sterileCornerRadius = minOf(
+                28f * vPxPerDp,
+                minOf(sterileRect.width(), sterileRect.height()) * 0.4f
+            ).coerceAtLeast(0f)
+            sterilePath.reset()
+            sterilePath.addRoundRect(
+                sterileRect,
+                sterileCornerRadius,
+                sterileCornerRadius,
+                Path.Direction.CW
+            )
+
+            val spreadFrac = MotionConfig.spreadFraction(s.spreadPercent)
+            innerGrowBandPx = minOf(sideBandW, horizBandH) * (0.28f + 0.06f * spreadFrac)
+
+            rintikEngine.configure(
+                frameLeft = 0f,
+                frameTop = 0f,
+                frameRight = sw,
+                frameBottom = sh,
+                sideBandW = sideBandW,
+                horizBandH = horizBandH,
+                sterileLeft = sterileRect.left,
+                sterileTop = sterileRect.top,
+                sterileRight = sterileRect.right,
+                sterileBottom = sterileRect.bottom,
+                sterileCornerRadius = sterileCornerRadius,
+                areaMode = s.areaMode,
+                densityMode = s.density,
+                spreadPercent = s.spreadPercent,
+                sizeScale = sizeScale,
+                pxPerDp = vPxPerDp
+            )
+            metricsReady = true
+        }
+
+        private fun stepSimulation(nowMs: Long, dtSec: Float) {
+            val s = activeSettings ?: return
+            if (!metricsReady) rebuildMetrics()
+            if (!metricsReady) return
+
+            animTime += dtSec
+            val sensScale = (s.sensitivity / 100f).coerceIn(0.4f, 1.8f)
+
+            val driftX: Float
+            val driftY: Float
+            val targetEnergy: Float
+
+            if (simActive) {
+                val u = ((nowMs - simStartMs).toFloat() / simDurationMs).coerceIn(0f, 1f)
+                if (u >= 1f) {
+                    simActive = false
+                    simSpeedKmh = 0
+                    resetDriftDelta = true
+                    targetEnergy = 0f
+                    onSimulationStateChanged?.invoke(false)
+                    driftX = 0f
+                    driftY = 0f
+                } else {
+                    val envelope = sin(u * PI).toFloat()
+                    driftX = sin(u * PI * 3.0).toFloat() * envelope * 62f * vPxPerDp * sensScale
+                    driftY = cos(u * PI * 2.0).toFloat() * envelope * 36f * vPxPerDp * sensScale
+                    simSpeedKmh = (envelope * 48f).roundToInt()
+                    targetEnergy = envelope.coerceIn(0f, 1f)
+                }
+            } else {
+                driftX = sin(animTime * 0.85f) * 14f * vPxPerDp * sensScale
+                driftY = 0f
+                simSpeedKmh = 0
+                targetEnergy = 0.08f
+            }
+
+            val maxStep = 18f * vPxPerDp
+            val dxPx: Float
+            val dyPx: Float
+            if (resetDriftDelta) {
+                dxPx = 0f
+                dyPx = 0f
+                resetDriftDelta = false
+            } else {
+                dxPx = (driftX - prevDriftX).coerceIn(-maxStep, maxStep)
+                dyPx = (driftY - prevDriftY).coerceIn(-maxStep, maxStep)
+            }
+            prevDriftX = driftX
+            prevDriftY = driftY
+
+            val rawVx = dxPx / dtSec
+            val rawVy = dyPx / dtSec
+            curVelX += (rawVx - curVelX) * 0.45f
+            curVelY += (rawVy - curVelY) * 0.45f
+            energy += (targetEnergy - energy) * 0.2f
+
+            worldOffsetX = wrapMod(worldOffsetX + dxPx, tileW)
+            worldOffsetY = wrapMod(worldOffsetY + dyPx, tileH)
+
+            val speedNormX = curVelX / (260f * vPxPerDp).coerceAtLeast(1f)
+            val speedNormY = curVelY / (260f * vPxPerDp).coerceAtLeast(1f)
+            val velRot = speedNormX * 55f + speedNormY * 22f
+            if (abs(velRot) > 0.25f) {
+                rotDeg = (rotDeg + velRot * dtSec) % 360f
+            }
+            dynamicPhase += dtSec * (1.2f + energy * 2.2f)
+
+            if (s.pattern == MotionConfig.PATTERN_RAINDROP) {
+                val rawRate = MotionConfig.physicsForPreset(s.preset).rintikTimeScale
+                val rintikRate = (if (rawRate.isFinite()) rawRate else 1.0f).coerceIn(0.4f, 2.0f)
+                rintikEngine.step(
+                    dtSec = dtSec,
+                    dxPx = dxPx,
+                    dyPx = dyPx,
+                    vxPx = curVelX,
+                    vyPx = curVelY,
+                    timeScale = (if (simActive) 0.88f else 1.0f) * rintikRate,
+                    targetCalmDim = if (simActive) 1.0f else 0.88f,
+                    settings = s
+                )
+            }
+        }
+
+        private fun distanceToSterile(px: Float, py: Float): Float {
+            val cx = sterileRect.centerX()
+            val cy = sterileRect.centerY()
+            val hx = sterileRect.width() * 0.5f
+            val hy = sterileRect.height() * 0.5f
+            val cr = sterileCornerRadius
+            val dx = abs(px - cx) - (hx - cr)
+            val dy = abs(py - cy) - (hy - cr)
+            val outX = maxOf(dx, 0f)
+            val outY = maxOf(dy, 0f)
+            return sqrt(outX * outX + outY * outY) + minOf(maxOf(dx, dy), 0f) - cr
+        }
+
+        private fun drawDotWithHalo(
+            canvas: Canvas,
+            shapeMode: String,
+            px: Float,
+            py: Float,
+            radius: Float,
+            alphaInt: Int,
+            r: Int,
+            g: Int,
+            b: Int,
+            haloRgb: Int,
+            shiftY: Float,
+            pInner: Float,
+            pOuter: Float,
+            localRot: Float
+        ) {
+            val outerHaloA = (alphaInt * 0.16f).roundToInt().coerceIn(0, 96)
+            val innerHaloA = (alphaInt * 0.28f).roundToInt().coerceIn(0, 140)
+            dotPaint.color = Color.argb(alphaInt, r, g, b)
+            haloPaint.color = Color.argb(outerHaloA, haloRgb, haloRgb, haloRgb)
+
+            if (shapeMode == MotionConfig.SHAPE_CIRCLE) {
+                canvas.drawCircle(px, py + shiftY, radius + pOuter, haloPaint)
+                haloPaint.color = Color.argb(innerHaloA, haloRgb, haloRgb, haloRgb)
+                canvas.drawCircle(px, py + shiftY, radius + pInner, haloPaint)
+                canvas.drawCircle(px, py, radius, dotPaint)
+            } else {
+                canvas.save()
+                canvas.translate(px, py)
+                canvas.rotate(localRot)
+
+                canvas.save()
+                canvas.translate(0f, shiftY)
+                ShapeRenderer.buildShapePath(shapeMode, radius + pOuter, shapePath, shapeRect)
+                canvas.drawPath(shapePath, haloPaint)
+                haloPaint.color = Color.argb(innerHaloA, haloRgb, haloRgb, haloRgb)
+                ShapeRenderer.buildShapePath(shapeMode, radius + pInner, shapePath, shapeRect)
+                canvas.drawPath(shapePath, haloPaint)
+                canvas.restore()
+
+                ShapeRenderer.buildShapePath(shapeMode, radius, shapePath, shapeRect)
+                canvas.drawPath(shapePath, dotPaint)
+                canvas.restore()
+            }
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -2129,24 +2421,13 @@ class MainActivity : AppCompatActivity() {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 4f || h <= 4f) return
+            if (!metricsReady) rebuildMetrics()
+            if (!metricsReady) return
 
             // Phone bezel & inner screen
-            val bezelPad = 1.5f * pxPerDp
             val outerR = 17f * pxPerDp
-            frameRect.set(bezelPad, bezelPad, w - bezelPad, h - bezelPad)
             canvas.drawRoundRect(frameRect, outerR, outerR, bezelPaint)
             canvas.drawRoundRect(frameRect, outerR, outerR, bezelStrokePaint)
-
-            val inset = 4.2f * pxPerDp
-            val innerR = 13.5f * pxPerDp
-            screenRect.set(
-                frameRect.left + inset,
-                frameRect.top + inset,
-                frameRect.right - inset,
-                frameRect.bottom - inset
-            )
-            screenClip.reset()
-            screenClip.addRoundRect(screenRect, innerR, innerR, Path.Direction.CW)
 
             canvas.save()
             canvas.clipPath(screenClip)
@@ -2160,65 +2441,45 @@ class MainActivity : AppCompatActivity() {
             )
             canvas.drawRect(screenRect, bgPaint)
 
-            // Motion simulation curve (idle gentle drift vs burst test)
             val sw = screenRect.width()
             val sh = screenRect.height()
-            val sensScale = (s.sensitivity / 100f).coerceIn(0.4f, 1.8f)
-
-            val driftX: Float
-            val driftY: Float
-            val velX: Float
-            val velY: Float
-            val simSpeedKmh: Int
-
-            if (simActive) {
-                val u = ((SystemClock.uptimeMillis() - simStartMs).toFloat() / simDurationMs).coerceIn(0f, 1f)
-                val envelope = sin(u * PI).toFloat()
-                val wave = sin(u * PI * 3.0).toFloat()
-                driftX = wave * envelope * 26f * pxPerDp * sensScale
-                driftY = cos(u * PI * 2.0).toFloat() * envelope * 16f * pxPerDp * sensScale
-                velX = cos(u * PI * 3.0).toFloat() * envelope * 1.1f * sensScale
-                velY = -sin(u * PI * 2.0).toFloat() * envelope * 0.7f * sensScale
-                simSpeedKmh = (envelope * 48f).roundToInt()
-            } else {
-                driftX = sin(animTime * 0.8f) * 6f * pxPerDp * sensScale
-                driftY = 0f
-                velX = cos(animTime * 0.8f) * 0.25f * sensScale
-                velY = 0f
-                simSpeedKmh = 0
-            }
-
-            // Peripheral band widths proportional to real screen
-            val spreadFrac = (s.spreadPercent.coerceIn(0, 100) / 100f)
-            val sideBand = (sw * (0.19f + 0.12f * spreadFrac))
-            val horizBand = (sh * (0.11f + 0.08f * spreadFrac))
 
             val r = Color.red(s.dotColor)
             val g = Color.green(s.dotColor)
             val b = Color.blue(s.dotColor)
-            val baseAlpha = (s.opacity / 100f) * 255f
-            val baseRadius = (RaindropLayout.BASE_DOT_DP * 0.44f * pxPerDp *
-                RaindropLayout.effectiveScale(s.size / 100f)).coerceIn(1.2f * pxPerDp, 6.2f * pxPerDp)
+            val haloRgb = if (Color.luminance(s.dotColor) < 0.35f) 255 else 0
+            val userAlpha = (s.opacity / 100f * 255f).roundToInt().coerceIn(0, 255)
 
-            // Trail styling for Running Extrude
-            val speedMag = hypot(velX, velY)
+            val sizeScale = (s.size / 100f).coerceIn(0.4f, 5.0f)
+            val effScale = RaindropLayout.effectiveScale(sizeScale)
+            val basePx = RaindropLayout.BASE_DOT_DP * vPxPerDp * effScale
+            val padScale = effScale.coerceAtMost(1.6f)
+            val shadowShiftY = 0.5f * vPxPerDp * padScale
+            val innerPad = 0.7f * vPxPerDp * padScale
+            val outerPad = 1.5f * vPxPerDp * padScale
+            val shapeReach = if (s.shape == MotionConfig.SHAPE_CIRCLE) 1.0f else 1.24f
+            val wideBlend = ((s.spreadPercent - 65f) / 30f).coerceIn(0f, 1f)
+
+            val velMag = hypot(curVelX, curVelY)
+            val speedNorm = velMag / (260f * vPxPerDp).coerceAtLeast(1f)
             val extrudeBoost = if (s.extrudeMode == MotionConfig.EXTRUDE_MODE_IMPULSE) {
                 if (simActive) 1.25f else 0.35f
             } else {
                 0.85f
             }
-            val tailLen = if (s.extrudeEnabled && speedMag > 0.05f) {
+            val tailLen = if (s.extrudeEnabled && speedNorm > 0.06f) {
                 val lenFactor = (s.extrudeLength / 100f).coerceIn(0.3f, 3.0f)
-                (speedMag * 12f * pxPerDp * lenFactor * extrudeBoost).coerceAtMost(28f * pxPerDp)
+                (speedNorm * 52f * vPxPerDp * lenFactor * extrudeBoost).coerceAtMost(16f * pxPerDp)
             } else {
                 0f
             }
-            val tailStroke = (baseRadius * 0.72f * (s.extrudeThickness / 100f).coerceIn(0.4f, 2.2f))
-                .coerceAtLeast(1f)
+            val thickFactor = (s.extrudeThickness / 100f).coerceIn(0.4f, 2.2f)
             val intScale = (s.extrudeIntensity / 100f).coerceIn(0.25f, 2.0f)
+            val dirX = if (velMag > 0.001f) -curVelX / velMag else 0f
+            val dirY = if (velMag > 0.001f) -curVelY / velMag else 0f
 
             if (s.extrudeEnabled && s.extrudeStyle == MotionConfig.EXTRUDE_STYLE_DASHED) {
-                val dashKey = tailStroke
+                val dashKey = (basePx * 0.72f * thickFactor).coerceAtLeast(0.8f)
                 if (abs(dashKey - lastDashKey) > 0.1f || dashEffect == null) {
                     lastDashKey = dashKey
                     dashEffect = DashPathEffect(floatArrayOf(dashKey * 2.2f, dashKey * 1.8f), 0f)
@@ -2228,53 +2489,170 @@ class MainActivity : AppCompatActivity() {
                 trailPaint.pathEffect = null
             }
 
-            val dirX = if (speedMag > 0.001f) -velX / speedMag else 0f
-            val dirY = if (speedMag > 0.001f) -velY / speedMag else 0f
+            val innerLeft = sterileRect.left + sterileCornerRadius
+            val innerRight = sterileRect.right - sterileCornerRadius
+            val innerTop = sterileRect.top + sterileCornerRadius
+            val innerBottom = sterileRect.bottom - sterileCornerRadius
+            val hasInnerReject = innerLeft < innerRight && innerTop < innerBottom
 
-            for (pt in points) {
-                val lx = ((pt.u * sw + driftX) % sw + sw) % sw
-                val ly = ((pt.v * sh + driftY) % sh + sh) % sh
-                val inSide = lx <= sideBand || lx >= sw - sideBand
-                val inHoriz = s.areaMode == MotionConfig.AREA_FULL &&
-                    (ly <= horizBand || ly >= sh - horizBand)
-                if (!inSide && !inHoriz) continue
+            canvas.save()
+            canvas.translate(screenRect.left, screenRect.top)
+            canvas.clipOutPath(sterilePath)
 
-                val drawX = screenRect.left + lx
-                val drawY = screenRect.top + ly
+            if (userAlpha >= 2) {
+                if (s.pattern == MotionConfig.PATTERN_RAINDROP) {
+                    val boost = energy * 1.1f * vPxPerDp * effScale.coerceAtMost(1.6f)
+                    val calmDim = rintikEngine.calmDimFactor
+                    val clusters = rintikEngine.clusters
 
-                val life = if (s.pattern == MotionConfig.PATTERN_RAINDROP) {
-                    (0.42f + 0.58f * sin(animTime * 1.15f + (pt.seed % 67) * 0.25f)).coerceIn(0.15f, 1f)
-                } else {
-                    1f
-                }
-                val alphaInt = (baseAlpha * pt.alphaFactor * life).roundToInt().coerceIn(0, 255)
-                if (alphaInt < 6) continue
-                val rad = baseRadius * pt.sizeFactor
+                    for (ci in clusters.indices) {
+                        val c = clusters[ci]
+                        if (c.resting || c.members.isEmpty()) continue
+                        val mainFullR = basePx * c.members[0].sizeFactor + boost
 
-                if (tailLen > 1.5f) {
-                    val tAlpha = (alphaInt * 0.55f * intScale).roundToInt().coerceIn(0, 220)
-                    trailPaint.color = Color.argb(tAlpha, r, g, b)
-                    trailPaint.strokeWidth = tailStroke
-                    canvas.drawLine(
-                        drawX,
-                        drawY,
-                        drawX + dirX * tailLen * pt.sizeFactor.coerceAtLeast(0.6f),
-                        drawY + dirY * tailLen * pt.sizeFactor.coerceAtLeast(0.6f),
-                        trailPaint
-                    )
-                }
+                        for (mi in c.members.indices) {
+                            val m = c.members[mi]
+                            if (!RintikEngine.evaluateMember(c.ageSec, m, evalOut)) continue
+                            val lifeAlpha = evalOut[0]
+                            val lifeScale = evalOut[1]
 
-                dotPaint.color = Color.argb(alphaInt, r, g, b)
-                if (s.shape == MotionConfig.SHAPE_CIRCLE) {
-                    canvas.drawCircle(drawX, drawY, rad, dotPaint)
-                } else {
-                    canvas.save()
-                    canvas.translate(drawX, drawY)
-                    ShapeRenderer.buildShapePath(s.shape, rad, shapePath, shapeRect)
-                    canvas.drawPath(shapePath, dotPaint)
-                    canvas.restore()
+                            val memberFullR = basePx * m.sizeFactor + boost
+                            RintikEngine.computeMemberOffset(m, mainFullR, memberFullR, vPxPerDp, offsetOut)
+                            val drawX = c.xPx + offsetOut[0]
+                            val drawY = c.yPx + offsetOut[1]
+
+                            if (hasInnerReject &&
+                                drawX > innerLeft && drawX < innerRight &&
+                                drawY > innerTop && drawY < innerBottom
+                            ) {
+                                continue
+                            }
+
+                            val sdf = distanceToSterile(drawX, drawY)
+                            if (sdf <= 0f) continue
+
+                            val radiusBeforeEdge = memberFullR * lifeScale
+                            val growDist = maxOf(innerGrowBandPx, radiusBeforeEdge * shapeReach * 1.15f)
+                            val tNorm = (sdf / growDist).coerceIn(0f, 1f)
+                            val smoothScale = tNorm * tNorm * (3f - 2f * tNorm)
+                            val roundFitScale = (sdf / (radiusBeforeEdge * shapeReach)).coerceIn(0f, 1f)
+                            val sterileScale = minOf(smoothScale, roundFitScale)
+                            if (sterileScale <= 0.04f) continue
+
+                            val radius = radiusBeforeEdge * sterileScale
+                            if (radius < 0.35f) continue
+
+                            val narrowAlpha = if (sterileScale < 0.35f) sterileScale / 0.35f else 1f
+                            val edgeAlpha = narrowAlpha + (smoothScale - narrowAlpha) * wideBlend
+                            val dotAlpha = (userAlpha * m.alphaWeight * lifeAlpha * calmDim * edgeAlpha)
+                                .roundToInt()
+                                .coerceIn(0, 255)
+                            if (dotAlpha < 4) continue
+
+                            if (tailLen > 1.0f && velMag > 0.001f) {
+                                val sizeMul = (radius / basePx.coerceAtLeast(0.5f)).coerceIn(0.45f, 1.4f)
+                                val tAlpha = (dotAlpha * 0.55f * intScale).roundToInt().coerceIn(0, 220)
+                                trailPaint.color = Color.argb(tAlpha, r, g, b)
+                                trailPaint.strokeWidth = (radius * 0.72f * thickFactor).coerceAtLeast(0.8f)
+                                canvas.drawLine(
+                                    drawX,
+                                    drawY,
+                                    drawX + dirX * tailLen * sizeMul,
+                                    drawY + dirY * tailLen * sizeMul,
+                                    trailPaint
+                                )
+                            }
+
+                            val localRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else rotDeg + (m.seed % 360) * 0.25f
+                            val shScale = (sterileScale * lifeScale).coerceIn(0.2f, 1f)
+                            drawDotWithHalo(
+                                canvas, s.shape, drawX, drawY, radius, dotAlpha,
+                                r, g, b, haloRgb, shadowShiftY * shScale,
+                                innerPad * shScale, outerPad * shScale, localRot
+                            )
+                        }
+                    }
+                } else if (points.isNotEmpty()) {
+                    val bleedMargin = 20f * vPxPerDp * effScale.coerceAtMost(2.5f)
+                    val baseOriginX = -bleedMargin + wrapMod(worldOffsetX, tileW) - tileW
+                    val baseOriginY = -bleedMargin + wrapMod(worldOffsetY, tileH) - tileH
+                    val txCount = ceil((sw + bleedMargin * 2f) / tileW).toInt() + 2
+                    val tyCount = ceil((sh + bleedMargin * 2f) / tileH).toInt() + 2
+                    val boost = energy * 1.4f * vPxPerDp * effScale.coerceAtMost(1.8f)
+
+                    for (ty in 0 until tyCount) {
+                        val tileY = baseOriginY + ty * tileH
+                        for (tx in 0 until txCount) {
+                            val tileX = baseOriginX + tx * tileW
+                            for (i in points.indices) {
+                                val p = points[i]
+                                val drawX = tileX + p.u * tileW + 2.4f * vPxPerDp * sin(dynamicPhase * 0.85f + p.seed * 1.13f)
+                                val drawY = tileY + p.v * tileH + 2.4f * vPxPerDp * cos(dynamicPhase * 0.8f + p.seed * 1.47f)
+
+                                if (drawX < -bleedMargin || drawX > sw + bleedMargin ||
+                                    drawY < -bleedMargin || drawY > sh + bleedMargin
+                                ) {
+                                    continue
+                                }
+                                if (hasInnerReject &&
+                                    drawX > innerLeft && drawX < innerRight &&
+                                    drawY > innerTop && drawY < innerBottom
+                                ) {
+                                    continue
+                                }
+
+                                val sdf = distanceToSterile(drawX, drawY)
+                                if (sdf <= 0f) continue
+
+                                val dynScale = 0.90f + 0.20f * sin(dynamicPhase + p.seed * 1.37f)
+                                val fullRadius = basePx * p.sizeFactor * dynScale + boost
+                                if (fullRadius < 0.35f) continue
+
+                                val growDist = maxOf(innerGrowBandPx, fullRadius * shapeReach * 1.15f)
+                                val tNorm = (sdf / growDist).coerceIn(0f, 1f)
+                                val smoothScale = tNorm * tNorm * (3f - 2f * tNorm)
+                                val roundFitScale = (sdf / (fullRadius * shapeReach)).coerceIn(0f, 1f)
+                                val sterileScale = minOf(smoothScale, roundFitScale)
+                                if (sterileScale <= 0.04f) continue
+
+                                val radius = fullRadius * sterileScale
+                                if (radius < 0.35f) continue
+
+                                val narrowAlpha = if (sterileScale < 0.35f) sterileScale / 0.35f else 1f
+                                val edgeAlpha = narrowAlpha + (smoothScale - narrowAlpha) * wideBlend
+                                val dotAlpha = (userAlpha * p.alphaFactor * edgeAlpha)
+                                    .roundToInt()
+                                    .coerceIn(0, 255)
+                                if (dotAlpha < 4) continue
+
+                                if (tailLen > 1.0f && velMag > 0.001f) {
+                                    val sizeMul = (radius / basePx.coerceAtLeast(0.5f)).coerceIn(0.45f, 1.4f)
+                                    val tAlpha = (dotAlpha * 0.55f * intScale).roundToInt().coerceIn(0, 220)
+                                    trailPaint.color = Color.argb(tAlpha, r, g, b)
+                                    trailPaint.strokeWidth = (radius * 0.72f * thickFactor).coerceAtLeast(0.8f)
+                                    canvas.drawLine(
+                                        drawX,
+                                        drawY,
+                                        drawX + dirX * tailLen * sizeMul,
+                                        drawY + dirY * tailLen * sizeMul,
+                                        trailPaint
+                                    )
+                                }
+
+                                val localRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else rotDeg + (p.seed % 360) * 0.25f + p.seed * 6f
+                                val shScale = sterileScale.coerceIn(0.2f, 1f)
+                                drawDotWithHalo(
+                                    canvas, s.shape, drawX, drawY, radius, dotAlpha,
+                                    r, g, b, haloRgb, shadowShiftY * shScale,
+                                    innerPad * shScale, outerPad * shScale, localRot
+                                )
+                            }
+                        }
+                    }
                 }
             }
+
+            canvas.restore()
 
             // Punch-hole camera at top center
             canvas.drawCircle(
@@ -2298,7 +2676,10 @@ class MainActivity : AppCompatActivity() {
                     screenRect.right - margin - pillW
                 }
                 val rawTop = screenRect.top + sh * (s.edgePillYPercent / 100f)
-                val pTop = rawTop.coerceIn(screenRect.top + 14f * pxPerDp, (screenRect.bottom - margin - pillH).coerceAtLeast(screenRect.top + 14f * pxPerDp))
+                val pTop = rawTop.coerceIn(
+                    screenRect.top + 14f * pxPerDp,
+                    (screenRect.bottom - margin - pillH).coerceAtLeast(screenRect.top + 14f * pxPerDp)
+                )
                 pillRect.set(pLeft, pTop, pLeft + pillW, pTop + pillH)
 
                 val txtCol = if (Color.luminance(s.dotColor) < 0.35f) Color.WHITE else s.dotColor
