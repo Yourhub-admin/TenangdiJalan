@@ -87,17 +87,19 @@ internal class RintikEngine(seed: Long) {
         var totalLifeSec: Float = 4.2f,
         var restSec: Float = 0.45f,
         var resting: Boolean = false,
+        var bandId: Int = BAND_LEFT,
+        var hasSpawned: Boolean = false,
         var members: List<RintikMember> = emptyList()
     )
 
     private data class BandRect(
+        val id: Int,
         val left: Float,
         val top: Float,
         val right: Float,
-        val bottom: Float
-    ) {
-        val area: Float get() = (right - left).coerceAtLeast(0f) * (bottom - top).coerceAtLeast(0f)
-    }
+        val bottom: Float,
+        val weight: Float
+    )
 
     private val rng = Random(seed)
     val clusters = ArrayList<RintikCluster>()
@@ -113,6 +115,7 @@ internal class RintikEngine(seed: Long) {
     private var sTop = 0f
     private var sRight = 0f
     private var sBottom = 0f
+    private var sterileCornerRadius = 0f
     private var areaMode = MotionConfig.AREA_FULL
     private var densityMode = MotionConfig.DENSITY_NORMAL
     private var spreadPercent = MotionConfig.DEFAULT_SPREAD
@@ -148,6 +151,7 @@ internal class RintikEngine(seed: Long) {
         sterileTop: Float,
         sterileRight: Float,
         sterileBottom: Float,
+        sterileCornerRadius: Float,
         areaMode: String,
         densityMode: String,
         spreadPercent: Int,
@@ -177,6 +181,7 @@ internal class RintikEngine(seed: Long) {
         this.sTop = sterileTop
         this.sBottom = sterileBottom
         this.sRight = sterileRight
+        this.sterileCornerRadius = sterileCornerRadius.finiteOrZero().coerceAtLeast(0f)
         this.areaMode = normalizedArea
         this.densityMode = densityMode
         this.spreadPercent = clampedSpread
@@ -191,6 +196,8 @@ internal class RintikEngine(seed: Long) {
             lastH = h
             configured = true
             reseed()
+        } else {
+            syncClusterCountSmooth()
         }
     }
 
@@ -202,7 +209,29 @@ internal class RintikEngine(seed: Long) {
         }
         val areaFactor = if (areaMode == MotionConfig.AREA_SIDES) 0.65f else 1.0f
         val spreadFactor = RaindropLayout.spreadDensityMultiplier(spreadPercent)
-        return (base * areaFactor * spreadFactor).roundToInt().coerceIn(4, 40)
+        val eff = RaindropLayout.effectiveScale(sizeScale)
+        val sizeFit = if (eff > 1.5f) (1.5f / eff).coerceIn(0.70f, 1.0f) else 1.0f
+        return (base * areaFactor * spreadFactor * sizeFit).roundToInt().coerceIn(4, 36)
+    }
+
+    private fun clusterMinClearancePx(eff: Float): Float {
+        return maxOf(42f * pxPerDp, (26f + 13f * eff.coerceAtMost(2.8f)) * pxPerDp)
+    }
+
+    private fun syncClusterCountSmooth() {
+        val target = targetClusterCount()
+        while (clusters.size > target) {
+            clusters.removeAt(clusters.size - 1)
+        }
+        while (clusters.size < target) {
+            clusters.add(
+                RintikCluster(
+                    resting = true,
+                    ageSec = 0f,
+                    restSec = 0.08f + rng.nextFloat() * 0.35f
+                )
+            )
+        }
     }
 
     private fun reseed() {
@@ -210,7 +239,13 @@ internal class RintikEngine(seed: Long) {
         val count = targetClusterCount()
         for (i in 0 until count) {
             val c = RintikCluster()
-            spawnCluster(c, avoidX = Float.NaN, avoidY = Float.NaN, exclude = null)
+            spawnCluster(
+                target = c,
+                avoidX = Float.NaN,
+                avoidY = Float.NaN,
+                exclude = null,
+                allowCrowded = true
+            )
             val cycleSpan = c.totalLifeSec + c.restSec
             val phaseFrac = ((i + rng.nextFloat() * 0.85f) / count.toFloat()) % 1.0f
             val initialTime = phaseFrac * cycleSpan
@@ -223,6 +258,17 @@ internal class RintikEngine(seed: Long) {
             }
             clusters.add(c)
         }
+    }
+
+    private fun hasNearbyCluster(x: Float, y: Float, minDistPx: Float, exclude: RintikCluster): Boolean {
+        val minSq = minDistPx * minDistPx
+        for (other in clusters) {
+            if (other === exclude || other.resting) continue
+            val dx = x - other.xPx
+            val dy = y - other.yPx
+            if (dx * dx + dy * dy < minSq) return true
+        }
+        return false
     }
 
     fun step(
@@ -275,7 +321,15 @@ internal class RintikEngine(seed: Long) {
         val canWrapSterileY = isFullArea && (sBottom - sTop) > 2f * wrapPad + 4f * pxPerDp
         val sterileMidX = (sLeft + sRight) * 0.5f
         val sterileMidY = (sTop + sBottom) * 0.5f
-        val sterileYGuard = 4f * pxPerDp
+        val cornerGuardY = minOf(
+            maxOf(10f * pxPerDp, sterileCornerRadius * 0.90f),
+            ((sBottom - sTop) * 0.25f).coerceAtLeast(4f * pxPerDp)
+        )
+        val cornerGuardX = minOf(
+            maxOf(10f * pxPerDp, sterileCornerRadius * 0.90f),
+            ((sRight - sLeft) * 0.25f).coerceAtLeast(4f * pxPerDp)
+        )
+        val minWrapClearPx = clusterMinClearancePx(eff) * 0.78f
 
         for (i in clusters.indices) {
             val c = clusters[i]
@@ -283,7 +337,12 @@ internal class RintikEngine(seed: Long) {
 
             if (c.resting) {
                 if (c.ageSec >= c.restSec) {
-                    spawnCluster(c, avoidX = c.xPx, avoidY = c.yPx, exclude = c)
+                    val avoidX = if (c.hasSpawned) c.xPx else Float.NaN
+                    val avoidY = if (c.hasSpawned) c.yPx else Float.NaN
+                    if (!spawnCluster(c, avoidX = avoidX, avoidY = avoidY, exclude = c, allowCrowded = false)) {
+                        c.ageSec = 0f
+                        c.restSec = 0.40f + rng.nextFloat() * 0.45f
+                    }
                 }
                 continue
             }
@@ -295,25 +354,55 @@ internal class RintikEngine(seed: Long) {
             }
 
             if (safeDx != 0f || safeDy != 0f) {
-                c.xPx = outerL + wrapModulo(c.xPx + safeDx - outerL, spanX)
-                c.yPx = outerT + wrapModulo(c.yPx + safeDy - outerT, spanY)
+                var didWrap = false
+                val rawX = c.xPx + safeDx
+                val rawY = c.yPx + safeDy
+                if (rawX < outerL || rawX >= outerR) didWrap = true
+                if (rawY < outerT || rawY >= outerB) didWrap = true
 
-                val inSterileY = c.yPx > (sTop + sterileYGuard) && c.yPx < (sBottom - sterileYGuard)
+                c.xPx = outerL + wrapModulo(rawX - outerL, spanX)
+                c.yPx = outerT + wrapModulo(rawY - outerT, spanY)
+
+                val inSterileY = c.yPx > (sTop + cornerGuardY) && c.yPx < (sBottom - cornerGuardY)
                 if (canWrapSterileX && inSterileY) {
                     if (safeDx > 0f && c.xPx > sLeft + wrapPad && c.xPx <= sterileMidX) {
                         c.xPx = sRight - wrapPad
+                        didWrap = true
                     } else if (safeDx < 0f && c.xPx < sRight - wrapPad && c.xPx > sterileMidX) {
                         c.xPx = sLeft + wrapPad
+                        didWrap = true
                     }
                 }
 
-                val inSterileX = c.xPx > (sLeft + sterileYGuard) && c.xPx < (sRight - sterileYGuard)
+                val inSterileX = c.xPx > (sLeft + cornerGuardX) && c.xPx < (sRight - cornerGuardX)
                 if (canWrapSterileY && inSterileX) {
                     if (safeDy > 0f && c.yPx > sTop + wrapPad && c.yPx <= sterileMidY) {
                         c.yPx = sBottom - wrapPad
+                        didWrap = true
                     } else if (safeDy < 0f && c.yPx < sBottom - wrapPad && c.yPx > sterileMidY) {
                         c.yPx = sTop + wrapPad
+                        didWrap = true
                     }
+                }
+
+                c.bandId = if (isFullArea) {
+                    when {
+                        c.yPx < sTop -> BAND_TOP
+                        c.yPx > sBottom -> BAND_BOTTOM
+                        c.xPx < sterileMidX -> BAND_LEFT
+                        else -> BAND_RIGHT
+                    }
+                } else {
+                    if (c.xPx < sterileMidX) BAND_LEFT else BAND_RIGHT
+                }
+
+                // Retiring a wrapped cluster that would land on another cluster prevents corner pileups
+                // with zero visible pop (wraps happen off-screen or deep behind the sterile zone).
+                if (didWrap && hasNearbyCluster(c.xPx, c.yPx, minWrapClearPx, exclude = c)) {
+                    c.resting = true
+                    c.ageSec = 0f
+                    c.restSec = 0.14f + rng.nextFloat() * 0.28f
+                    continue
                 }
             }
         }
@@ -321,33 +410,57 @@ internal class RintikEngine(seed: Long) {
 
     private fun buildSpawnBands(): List<BandRect> {
         val list = ArrayList<BandRect>(4)
+        val eff = RaindropLayout.effectiveScale(sizeScale)
         val padEdgeX = minOf(8f * pxPerDp, sideBandW * 0.34f)
         val padInX = minOf(7f * pxPerDp, sideBandW * 0.24f)
         val padTopY = minOf(8f * pxPerDp, horizBandH * 0.32f)
         val padBotY = minOf(10f * pxPerDp, horizBandH * 0.34f)
+        val padInY = minOf(6f * pxPerDp, horizBandH * 0.25f)
 
         val lMinX = frameLeft + padEdgeX
         val lMaxX = (frameLeft + sideBandW - padInX).coerceAtLeast(lMinX + 1f)
         val rMaxX = frameRight - padEdgeX
         val rMinX = (frameRight - sideBandW + padInX).coerceAtMost(rMaxX - 1f)
-        val vMinY = frameTop + padTopY
-        val vMaxY = (frameBottom - padBotY).coerceAtLeast(vMinY + 1f)
 
-        list.add(BandRect(lMinX, vMinY, lMaxX, vMaxY))
-        list.add(BandRect(rMinX, vMinY, rMaxX, vMaxY))
-
-        val midMinX = frameLeft + sideBandW + 4f * pxPerDp
-        val midMaxX = frameRight - sideBandW - 4f * pxPerDp
-        if (areaMode == MotionConfig.AREA_FULL && midMaxX > midMinX + 8f * pxPerDp) {
+        if (areaMode == MotionConfig.AREA_FULL) {
+            // Disjoint bands: TOP & BOTTOM own the full horizontal edge;
+            // LEFT & RIGHT stay strictly between them with a clean corner gap.
+            val hMinX = frameLeft + padEdgeX
+            val hMaxX = (frameRight - padEdgeX).coerceAtLeast(hMinX + 1f)
             val tMinY = frameTop + padTopY
-            val tMaxY = (frameTop + horizBandH - minOf(6f * pxPerDp, horizBandH * 0.25f))
-                .coerceAtLeast(tMinY + 1f)
-            list.add(BandRect(midMinX, tMinY, midMaxX, tMaxY))
-
+            val tMaxY = (frameTop + horizBandH - padInY).coerceAtLeast(tMinY + 1f)
             val bMaxY = frameBottom - padBotY
-            val bMinY = (frameBottom - horizBandH + minOf(6f * pxPerDp, horizBandH * 0.25f))
-                .coerceAtMost(bMaxY - 1f)
-            list.add(BandRect(midMinX, bMinY, midMaxX, bMaxY))
+            val bMinY = (frameBottom - horizBandH + padInY).coerceAtMost(bMaxY - 1f)
+
+            val desiredGapY = (10f + 5f * eff.coerceAtMost(2.5f)) * pxPerDp
+            var vMinY = frameTop + horizBandH + desiredGapY
+            var vMaxY = frameBottom - horizBandH - desiredGapY
+            if (vMaxY <= vMinY + 24f * pxPerDp) {
+                vMinY = tMaxY + 4f * pxPerDp
+                vMaxY = bMinY - 4f * pxPerDp
+            }
+
+            val hasSides = vMaxY > vMinY + 6f * pxPerDp
+            val horizLen = (hMaxX - hMinX).coerceAtLeast(1f)
+            if (hasSides) {
+                val sideLen = (vMaxY - vMinY).coerceAtLeast(1f)
+                val totalLen = (sideLen * 2f + horizLen * 2f).coerceAtLeast(1f)
+                val sideWeight = 0.7f * (sideLen / totalLen) + 0.3f * 0.25f
+                val horizWeight = 0.7f * (horizLen / totalLen) + 0.3f * 0.25f
+
+                list.add(BandRect(BAND_LEFT, lMinX, vMinY, lMaxX, vMaxY, sideWeight))
+                list.add(BandRect(BAND_RIGHT, rMinX, vMinY, rMaxX, vMaxY, sideWeight))
+                list.add(BandRect(BAND_TOP, hMinX, tMinY, hMaxX, tMaxY, horizWeight))
+                list.add(BandRect(BAND_BOTTOM, hMinX, bMinY, hMaxX, bMaxY, horizWeight))
+            } else {
+                list.add(BandRect(BAND_TOP, hMinX, tMinY, hMaxX, tMaxY, 0.5f))
+                list.add(BandRect(BAND_BOTTOM, hMinX, bMinY, hMaxX, bMaxY, 0.5f))
+            }
+        } else {
+            val vMinY = frameTop + padTopY
+            val vMaxY = (frameBottom - padBotY).coerceAtLeast(vMinY + 1f)
+            list.add(BandRect(BAND_LEFT, lMinX, vMinY, lMaxX, vMaxY, 0.5f))
+            list.add(BandRect(BAND_RIGHT, rMinX, vMinY, rMaxX, vMaxY, 0.5f))
         }
         return list
     }
@@ -356,64 +469,106 @@ internal class RintikEngine(seed: Long) {
         target: RintikCluster,
         avoidX: Float,
         avoidY: Float,
-        exclude: RintikCluster?
-    ) {
+        exclude: RintikCluster?,
+        allowCrowded: Boolean
+    ): Boolean {
         val bands = buildSpawnBands()
-        val totalArea = bands.sumOf { it.area.toDouble() }.toFloat().coerceAtLeast(1f)
         val eff = RaindropLayout.effectiveScale(sizeScale)
+        val minClearPx = clusterMinClearancePx(eff)
         val minPrevDistPx = 68f * pxPerDp
 
-        var bestX = (bands[0].left + bands[0].right) * 0.5f
-        var bestY = (bands[0].top + bands[0].bottom) * 0.5f
-        var bestScore = -Float.MAX_VALUE
+        // Count active clusters per band so sides stay balanced instead of piling into corners
+        val bandCounts = IntArray(4)
+        var totalActive = 0
+        for (other in clusters) {
+            if (other === exclude || other.resting) continue
+            if (other.bandId in 0..3) bandCounts[other.bandId]++
+            totalActive++
+        }
+        val targetTotal = (totalActive + 1).toFloat()
+        val orderedBands = bands.sortedByDescending { b ->
+            (b.weight * targetTotal) - bandCounts[b.id] + (rng.nextFloat() * 0.2f)
+        }
 
-        for (attempt in 0 until 24) {
-            var pick = rng.nextFloat() * totalArea
-            var band = bands.last()
-            for (b in bands) {
-                if (pick <= b.area) {
-                    band = b
-                    break
-                }
-                pick -= b.area
-            }
-            val cx = band.left + rng.nextFloat() * (band.right - band.left)
-            val cy = band.top + rng.nextFloat() * (band.bottom - band.top)
+        var globalBestX = (orderedBands[0].left + orderedBands[0].right) * 0.5f
+        var globalBestY = (orderedBands[0].top + orderedBands[0].bottom) * 0.5f
+        var globalBestBandId = orderedBands[0].id
+        var globalBestMinDist = -1f
+        var globalBestScore = -Float.MAX_VALUE
 
-            var minNeighborDistSq = Float.MAX_VALUE
-            for (other in clusters) {
-                if (other === exclude || other.resting) continue
-                val dx = cx - other.xPx
-                val dy = cy - other.yPx
-                val dSq = dx * dx + dy * dy
-                if (dSq < minNeighborDistSq) minNeighborDistSq = dSq
-            }
-            var score = if (minNeighborDistSq == Float.MAX_VALUE) 999_999f else sqrt(minNeighborDistSq)
-            if (!avoidX.isNaN() && !avoidY.isNaN()) {
-                val pdx = cx - avoidX
-                val pdy = cy - avoidY
-                val prevDist = sqrt(pdx * pdx + pdy * pdy)
-                if (prevDist < minPrevDistPx) {
-                    score -= (minPrevDistPx - prevDist) * 1.4f
+        for (band in orderedBands) {
+            var bandBestX = (band.left + band.right) * 0.5f
+            var bandBestY = (band.top + band.bottom) * 0.5f
+            var bandBestMinDist = -1f
+            var bandBestScore = -Float.MAX_VALUE
+
+            val bandSpanX = (band.right - band.left).coerceAtLeast(1f)
+            val bandSpanY = (band.bottom - band.top).coerceAtLeast(1f)
+
+            for (attempt in 0 until 36) {
+                val cx = band.left + rng.nextFloat() * bandSpanX
+                val cy = band.top + rng.nextFloat() * bandSpanY
+
+                var minNeighborDistSq = Float.MAX_VALUE
+                for (other in clusters) {
+                    if (other === exclude || other.resting) continue
+                    val dx = cx - other.xPx
+                    val dy = cy - other.yPx
+                    val dSq = dx * dx + dy * dy
+                    if (dSq < minNeighborDistSq) minNeighborDistSq = dSq
+                }
+                val minNeighborDist = if (minNeighborDistSq == Float.MAX_VALUE) 999_999f else sqrt(minNeighborDistSq)
+                var score = minNeighborDist
+                if (!avoidX.isNaN() && !avoidY.isNaN()) {
+                    val pdx = cx - avoidX
+                    val pdy = cy - avoidY
+                    val prevDist = sqrt(pdx * pdx + pdy * pdy)
+                    if (prevDist < minPrevDistPx) {
+                        score -= (minPrevDistPx - prevDist) * 1.25f
+                    }
+                }
+                if (score > bandBestScore) {
+                    bandBestScore = score
+                    bandBestMinDist = minNeighborDist
+                    bandBestX = cx
+                    bandBestY = cy
                 }
             }
-            score -= (eff - 1f).coerceAtLeast(0f) * 2f * pxPerDp
-            if (score > bestScore) {
-                bestScore = score
-                bestX = cx
-                bestY = cy
+
+            if (bandBestScore > globalBestScore) {
+                globalBestScore = bandBestScore
+                globalBestMinDist = bandBestMinDist
+                globalBestX = bandBestX
+                globalBestY = bandBestY
+                globalBestBandId = band.id
             }
+
+            // Pick the most-deficient band right away if it satisfies clean spacing
+            if (bandBestMinDist >= minClearPx) {
+                globalBestX = bandBestX
+                globalBestY = bandBestY
+                globalBestMinDist = bandBestMinDist
+                globalBestBandId = band.id
+                break
+            }
+        }
+
+        if (!allowCrowded && globalBestMinDist < minClearPx * 0.58f) {
+            return false
         }
 
         val members = makeMembers()
         val life = members[0].endSec
-        target.xPx = bestX
-        target.yPx = bestY
+        target.xPx = globalBestX
+        target.yPx = globalBestY
         target.ageSec = 0f
         target.totalLifeSec = life
         target.restSec = 0.25f + rng.nextFloat() * 0.65f
         target.resting = false
+        target.bandId = globalBestBandId
+        target.hasSpawned = true
         target.members = members
+        return true
     }
 
     private fun makeMembers(): List<RintikMember> {
@@ -488,6 +643,11 @@ internal class RintikEngine(seed: Long) {
     }
 
     companion object {
+        private const val BAND_LEFT = 0
+        private const val BAND_RIGHT = 1
+        private const val BAND_TOP = 2
+        private const val BAND_BOTTOM = 3
+
         fun evaluateMember(ageSec: Float, member: RintikMember, out: FloatArray): Boolean {
             val local = ageSec - member.delaySec
             val life = member.endSec - member.delaySec
@@ -2273,6 +2433,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 sterileTop = sterileRect.top,
                 sterileRight = sterileRect.right,
                 sterileBottom = sterileRect.bottom,
+                sterileCornerRadius = sterileCornerRadius,
                 areaMode = s.areaMode,
                 densityMode = s.density,
                 spreadPercent = s.spreadPercent,
