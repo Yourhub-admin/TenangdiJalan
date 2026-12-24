@@ -17,10 +17,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputFilter
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -42,6 +45,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var previewView: LivePreviewView
     private lateinit var statusText: TextView
     private lateinit var toggleServiceBtn: Button
+    private var scrollViewRef: ScrollView? = null
+    private var pendingScrollY = 0
+
+    private val expandedSections = mutableSetOf(
+        "profil",
+        "tampilan",
+        "extrude",
+        "gps",
+        "update"
+    )
 
     private val locationPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -49,11 +62,10 @@ class MainActivity : AppCompatActivity() {
         val granted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             result[Manifest.permission.ACCESS_COARSE_LOCATION] == true
         if (granted) {
-            saveAndBroadcast { putBoolean(MotionConfig.KEY_GPS_MASTER_ENABLED, true) }
+            saveAndBroadcast(rebuild = true) { putBoolean(MotionConfig.KEY_GPS_MASTER_ENABLED, true) }
         } else {
             Toast.makeText(this, "Izin lokasi diperlukan untuk GPS & Edge Pill", Toast.LENGTH_SHORT).show()
-            saveAndBroadcast { putBoolean(MotionConfig.KEY_GPS_MASTER_ENABLED, false) }
-            rebuildUi()
+            saveAndBroadcast(rebuild = true) { putBoolean(MotionConfig.KEY_GPS_MASTER_ENABLED, false) }
         }
     }
 
@@ -80,7 +92,11 @@ class MainActivity : AppCompatActivity() {
     private fun isServiceEnabled(): Boolean =
         prefs.getBoolean(MotionConfig.KEY_SERVICE_ENABLED, false)
 
-    private fun saveAndBroadcast(block: android.content.SharedPreferences.Editor.() -> Unit) {
+    private fun saveAndBroadcast(
+        rebuild: Boolean = false,
+        block: android.content.SharedPreferences.Editor.() -> Unit
+    ) {
+        pendingScrollY = scrollViewRef?.scrollY ?: pendingScrollY
         prefs.edit().apply(block).apply()
         settings = MotionConfig.loadAndMigrate(prefs)
         if (::previewView.isInitialized) {
@@ -97,6 +113,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         updateServiceStatusUi()
+        if (rebuild) rebuildUi()
     }
 
     private fun startOverlayIfPermitted() {
@@ -164,6 +181,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun parseHexColorOrNull(raw: String): Int? {
+        val cleaned = raw.trim().removePrefix("#")
+        if (cleaned.length != 6 && cleaned.length != 8) return null
+        return try {
+            Color.parseColor("#$cleaned")
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
     private fun rebuildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -221,12 +248,14 @@ class MainActivity : AppCompatActivity() {
                 1f
             )
         }
+        scrollViewRef = scroll
+
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(6), dp(16), dp(28))
         }
 
-        // Live Preview Card
+        // Live Preview Card (tap untuk toggle dark/light preview)
         previewView = LivePreviewView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -234,7 +263,7 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(14) }
             applySettings(settings)
             setOnClickListener {
-                saveAndBroadcast {
+                saveAndBroadcast(rebuild = false) {
                     putBoolean(MotionConfig.KEY_PREVIEW_DARK, !settings.previewDark)
                 }
             }
@@ -242,7 +271,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(previewView)
 
         // Section 1: Profil Kendaraan
-        content.addView(createSectionCard("Profil Kendaraan") { card ->
+        content.addView(createCollapsibleCard("profil", "Profil Kendaraan") { card ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             val profiles = listOf(
                 MotionConfig.PRESET_STOP_GO to "Stop & Go",
@@ -267,7 +296,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     setOnClickListener {
                         MotionConfig.profileById(id)?.let { p ->
-                            saveAndBroadcast {
+                            saveAndBroadcast(rebuild = true) {
                                 putString(MotionConfig.KEY_PRESET, p.id)
                                 putInt(MotionConfig.KEY_OPACITY, p.opacity)
                                 putInt(MotionConfig.KEY_SIZE, p.size)
@@ -282,7 +311,6 @@ class MainActivity : AppCompatActivity() {
                                 putInt(MotionConfig.KEY_EXTRUDE_THICKNESS, p.extrudeThickness)
                                 putInt(MotionConfig.KEY_EXTRUDE_INTENSITY, p.extrudeIntensity)
                             }
-                            rebuildUi()
                         }
                     }
                 }
@@ -291,25 +319,24 @@ class MainActivity : AppCompatActivity() {
             card.addView(row)
         })
 
-        // Section 2: Pola & Bentuk Titik
-        content.addView(createSectionCard("Tampilan Titik") { card ->
+        // Section 2: Tampilan Titik
+        content.addView(createCollapsibleCard("tampilan", "Tampilan Titik") { card ->
             card.addView(createOptionRow("Pola", listOf(
                 MotionConfig.PATTERN_RAINDROP to "Rintik",
-                MotionConfig.PATTERN_DYNAMIC to "Dinamis"
+                MotionConfig.PATTERN_DYNAMIC to "Dinamis",
+                MotionConfig.PATTERN_STANDARD to "Standar"
             ), settings.pattern) { v ->
-                saveAndBroadcast { putString(MotionConfig.KEY_PATTERN, v) }
-                rebuildUi()
+                saveAndBroadcast(rebuild = true) { putString(MotionConfig.KEY_PATTERN, v) }
             })
 
             card.addView(createOptionRow("Area", listOf(
                 MotionConfig.AREA_SIDES to "Pinggir",
                 MotionConfig.AREA_FULL to "Full Sisi"
             ), settings.areaMode) { v ->
-                saveAndBroadcast {
+                saveAndBroadcast(rebuild = true) {
                     putString(MotionConfig.KEY_AREA_MODE, v)
                     putString(MotionConfig.KEY_PRESET, MotionConfig.PRESET_CUSTOM)
                 }
-                rebuildUi()
             })
 
             card.addView(createOptionRow("Kepadatan", listOf(
@@ -317,11 +344,10 @@ class MainActivity : AppCompatActivity() {
                 MotionConfig.DENSITY_NORMAL to "Normal",
                 MotionConfig.DENSITY_HIGH to "Banyak"
             ), settings.density) { v ->
-                saveAndBroadcast {
+                saveAndBroadcast(rebuild = true) {
                     putString(MotionConfig.KEY_DENSITY, v)
                     putString(MotionConfig.KEY_PRESET, MotionConfig.PRESET_CUSTOM)
                 }
-                rebuildUi()
             })
 
             card.addView(createOptionRow("Bentuk", listOf(
@@ -331,23 +357,23 @@ class MainActivity : AppCompatActivity() {
                 MotionConfig.SHAPE_TRIANGLE to "Segitiga",
                 MotionConfig.SHAPE_STAR to "Bintang"
             ), settings.shape) { v ->
-                saveAndBroadcast { putString(MotionConfig.KEY_SHAPE, v) }
-                rebuildUi()
+                saveAndBroadcast(rebuild = true) { putString(MotionConfig.KEY_SHAPE, v) }
             })
 
-            // Warna cepat
+            // Warna cepat + Manual Hex Input
             val colors = listOf(
                 0xFFFFFFFF.toInt(),
                 0xFF38BDF8.toInt(),
                 0xFF34D399.toInt(),
                 0xFFFBBF24.toInt(),
                 0xFFF472B6.toInt(),
-                0xFFA78BFA.toInt()
+                0xFFA78BFA.toInt(),
+                0xFF1C3D73.toInt()
             )
             val colorScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
             val colorRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(8), 0, dp(4))
+                setPadding(0, dp(8), 0, dp(6))
             }
             colors.forEach { c ->
                 val isSel = settings.dotColor == c
@@ -360,14 +386,59 @@ class MainActivity : AppCompatActivity() {
                     )
                     layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(10) }
                     setOnClickListener {
-                        saveAndBroadcast { putInt(MotionConfig.KEY_COLOR, c) }
-                        rebuildUi()
+                        saveAndBroadcast(rebuild = true) { putInt(MotionConfig.KEY_COLOR, c) }
                     }
                 }
                 colorRow.addView(swatch)
             }
             colorScroll.addView(colorRow)
             card.addView(colorScroll)
+
+            val hexRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(2), 0, dp(6))
+            }
+            val hexInput = EditText(this).apply {
+                setText(MotionConfig.colorToHex(settings.dotColor))
+                hint = "#FFFFFF"
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                setHintTextColor(0xFF64748B.toInt())
+                background = roundedBg(0xFF1E293B.toInt(), dp(8), 0x33FFFFFF, dp(1))
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                filters = arrayOf(InputFilter.LengthFilter(9))
+                imeOptions = EditorInfo.IME_ACTION_DONE
+                isSingleLine = true
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+            }
+            val applyHexBtn = Button(this).apply {
+                text = "Terapkan Hex"
+                textSize = 12f
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                background = roundedBg(0xFF2F80ED.toInt(), dp(8))
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setOnClickListener {
+                    val parsed = parseHexColorOrNull(hexInput.text.toString())
+                    if (parsed != null) {
+                        saveAndBroadcast(rebuild = true) { putInt(MotionConfig.KEY_COLOR, parsed) }
+                    } else {
+                        Toast.makeText(this@MainActivity, "Format hex tidak valid (contoh: #FFFFFF)", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            hexInput.setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    applyHexBtn.performClick()
+                    true
+                } else false
+            }
+            hexRow.addView(hexInput)
+            hexRow.addView(applyHexBtn)
+            card.addView(hexRow)
 
             card.addView(createSlider(
                 "Ukuran Titik", settings.size, MotionConfig.MIN_DOT_SIZE, MotionConfig.MAX_DOT_SIZE, "%"
@@ -407,13 +478,12 @@ class MainActivity : AppCompatActivity() {
         })
 
         // Section 3: Running Extrude
-        content.addView(createSectionCard("Running Extrude (Ekor Gerak)") { card ->
+        content.addView(createCollapsibleCard("extrude", "Running Extrude (Ekor Gerak)") { card ->
             card.addView(createSwitchRow("Aktifkan Ekor", settings.extrudeEnabled) { checked ->
-                saveAndBroadcast {
+                saveAndBroadcast(rebuild = true) {
                     putBoolean(MotionConfig.KEY_EXTRUDE_ENABLED, checked)
                     putString(MotionConfig.KEY_PRESET, MotionConfig.PRESET_CUSTOM)
                 }
-                rebuildUi()
             })
 
             if (settings.extrudeEnabled) {
@@ -421,16 +491,14 @@ class MainActivity : AppCompatActivity() {
                     MotionConfig.EXTRUDE_MODE_IMPULSE to "Impulse",
                     MotionConfig.EXTRUDE_MODE_SPEED to "Speed"
                 ), settings.extrudeMode) { v ->
-                    saveAndBroadcast { putString(MotionConfig.KEY_EXTRUDE_MODE, v) }
-                    rebuildUi()
+                    saveAndBroadcast(rebuild = true) { putString(MotionConfig.KEY_EXTRUDE_MODE, v) }
                 })
 
                 card.addView(createOptionRow("Gaya", listOf(
                     MotionConfig.EXTRUDE_STYLE_SOLID to "Solid",
                     MotionConfig.EXTRUDE_STYLE_DASHED to "Putus"
                 ), settings.extrudeStyle) { v ->
-                    saveAndBroadcast { putString(MotionConfig.KEY_EXTRUDE_STYLE, v) }
-                    rebuildUi()
+                    saveAndBroadcast(rebuild = true) { putString(MotionConfig.KEY_EXTRUDE_STYLE, v) }
                 })
 
                 card.addView(createSlider(
@@ -454,7 +522,11 @@ class MainActivity : AppCompatActivity() {
         })
 
         // Section 4: GPS & Stealth Edge Pill
-        content.addView(createSectionCard("GPS & Stealth Speed Pill") { card ->
+        content.addView(createCollapsibleCard("gps", "GPS & Stealth Speed Pill") { card ->
+            card.addView(createSwitchRow("Auto-Pause saat Diam", settings.smartPauseEnabled) { checked ->
+                saveAndBroadcast(rebuild = true) { putBoolean(MotionConfig.KEY_SMART_PAUSE, checked) }
+            })
+
             card.addView(createSwitchRow("Aktifkan GPS Master", settings.gpsMasterEnabled) { checked ->
                 if (checked && ContextCompat.checkSelfPermission(
                         this, Manifest.permission.ACCESS_FINE_LOCATION
@@ -467,29 +539,36 @@ class MainActivity : AppCompatActivity() {
                         )
                     )
                 } else {
-                    saveAndBroadcast { putBoolean(MotionConfig.KEY_GPS_MASTER_ENABLED, checked) }
-                    rebuildUi()
+                    saveAndBroadcast(rebuild = true) { putBoolean(MotionConfig.KEY_GPS_MASTER_ENABLED, checked) }
                 }
             })
 
             if (settings.gpsMasterEnabled) {
                 card.addView(createSwitchRow("Tampilkan Edge Pill", settings.edgePillEnabled) { checked ->
-                    saveAndBroadcast { putBoolean(MotionConfig.KEY_EDGE_PILL_ENABLED, checked) }
-                    rebuildUi()
+                    saveAndBroadcast(rebuild = true) { putBoolean(MotionConfig.KEY_EDGE_PILL_ENABLED, checked) }
                 })
 
                 card.addView(createOptionRow("Sisi Pill", listOf(
                     MotionConfig.EDGE_PILL_LEFT to "Kiri",
                     MotionConfig.EDGE_PILL_RIGHT to "Kanan"
                 ), settings.edgePillSide) { v ->
-                    saveAndBroadcast { putString(MotionConfig.KEY_EDGE_PILL_SIDE, v) }
-                    rebuildUi()
+                    saveAndBroadcast(rebuild = true) { putString(MotionConfig.KEY_EDGE_PILL_SIDE, v) }
+                })
+
+                card.addView(createSlider(
+                    "Posisi Vertikal Pill",
+                    settings.edgePillYPercent,
+                    MotionConfig.MIN_EDGE_PILL_Y,
+                    MotionConfig.MAX_EDGE_PILL_Y,
+                    "%"
+                ) { v ->
+                    saveAndBroadcast { putInt(MotionConfig.KEY_EDGE_PILL_Y_PERCENT, v) }
                 })
             }
         })
-        
+
         // Section 5: Pembaruan Aplikasi
-        content.addView(createSectionCard("Pembaruan Aplikasi") { card ->
+        content.addView(createCollapsibleCard("update", "Pembaruan Aplikasi") { card ->
             val currentVersion = try {
                 packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.0"
             } catch (_: Exception) {
@@ -516,13 +595,23 @@ class MainActivity : AppCompatActivity() {
                 }
             })
         })
+
         scroll.addView(content)
         root.addView(scroll)
         setContentView(root)
         updateServiceStatusUi()
+
+        scroll.post {
+            scroll.scrollTo(0, pendingScrollY)
+        }
     }
 
-    private fun createSectionCard(title: String, builder: (LinearLayout) -> Unit): LinearLayout {
+    private fun createCollapsibleCard(
+        key: String,
+        title: String,
+        builder: (LinearLayout) -> Unit
+    ): LinearLayout {
+        val isExpanded = expandedSections.contains(key)
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(0xFF111827.toInt(), dp(16), 0x1AFFFFFF, dp(1))
@@ -532,14 +621,37 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(12) }
         }
-        card.addView(TextView(this).apply {
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, if (isExpanded) dp(10) else 0)
+        }
+        headerRow.addView(TextView(this).apply {
             text = title
             textSize = 14f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(0xFFE2E8F0.toInt())
-            setPadding(0, 0, 0, dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        builder(card)
+        headerRow.addView(TextView(this).apply {
+            text = if (isExpanded) "−" else "+"
+            textSize = 18f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(0xFF94A3B8.toInt())
+        })
+        headerRow.setOnClickListener {
+            pendingScrollY = scrollViewRef?.scrollY ?: 0
+            if (expandedSections.contains(key)) expandedSections.remove(key) else expandedSections.add(key)
+            rebuildUi()
+        }
+        card.addView(headerRow)
+
+        if (isExpanded) {
+            val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            builder(body)
+            card.addView(body)
+        }
         return card
     }
 
