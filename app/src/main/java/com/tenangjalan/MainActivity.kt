@@ -48,6 +48,7 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.ImageView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -787,13 +788,16 @@ class MainActivity : AppCompatActivity() {
         titleCol.addView(titleTv)
         titleCol.addView(spacerV(2))
         titleCol.addView(summaryTv)
-
+        
         val chevron = ImageView(this).apply {
     setImageResource(R.drawable.ic_chevron_down)
     scaleType = ImageView.ScaleType.CENTER_INSIDE
-    imageTintList = ColorStateList.valueOf(Color.WHITE)
+    imageTintList = ColorStateList.valueOf(COL_TEXT_SECONDARY) // atau Color.WHITE kalau mau terang
+    rotation = if (initiallyExpanded) 180f else 0f
+    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
         gravity = Gravity.CENTER_VERTICAL
+        marginStart = dp(8)
     }
 }
 
@@ -817,7 +821,10 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean(prefKey, nextExpanded).apply()
             body.visibility = if (nextExpanded) View.VISIBLE else View.GONE
             divider.visibility = if (nextExpanded) View.VISIBLE else View.GONE
-            chevron.animate() .rotation(if (expanded) 180f else 0f) .setDuration(180L) .start()
+            chevron.animate()
+    .rotation(if (nextExpanded) 180f else 0f)
+    .setDuration(180L)
+    .start()
         }
 
         card.addView(header)
