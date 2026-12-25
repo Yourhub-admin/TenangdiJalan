@@ -21,7 +21,7 @@ import kotlin.random.Random
 object MotionConfig {
     const val PREFS_NAME = "tenangjalan_prefs"
     private const val KEY_SCHEMA_VERSION = "schema_version"
-    private const val CURRENT_SCHEMA_VERSION = 3
+    private const val CURRENT_SCHEMA_VERSION = 4
 
     const val ACTION_UPDATE_STYLE = "com.tenangjalan.UPDATE_STYLE"
     const val ACTION_TOGGLE_PAUSE = "com.tenangjalan.ACTION_TOGGLE_PAUSE"
@@ -51,15 +51,21 @@ object MotionConfig {
     const val KEY_EXTRUDE_THICKNESS = "extrude_thickness"
     const val KEY_EXTRUDE_INTENSITY = "extrude_intensity"
     const val KEY_SMART_PAUSE = "smart_pause_enabled"
-    const val KEY_AUTO_START = "auto_start_vehicle" // Legacy v2, disatukan di bawah GPS Master v3
+    // Bangunkan overlay dari Smart Pause saat service aktif & GPS Master menyala (Opsi A)
+    const val KEY_AUTO_START = "auto_start_vehicle"
     const val KEY_SERVICE_ENABLED = "service_enabled"
     const val KEY_PAUSED = "service_paused"
 
-    // SharedPreferences Keys (v3 — Fase 2)
+    // SharedPreferences Keys (v3–v4 — GPS Master Gate & Tambahan Satu Pintu)
     const val KEY_GPS_MASTER_ENABLED = "gps_master_enabled"
     const val KEY_EDGE_PILL_ENABLED = "edge_pill_enabled"
     const val KEY_EDGE_PILL_SIDE = "edge_pill_side"
     const val KEY_EDGE_PILL_Y_PERCENT = "edge_pill_y_percent"
+    const val KEY_EDGE_PILL_SIZE = "edge_pill_size"
+    const val KEY_EDGE_PILL_OPACITY = "edge_pill_opacity"
+    const val KEY_SMART_PAUSE_MINUTES = "smart_pause_minutes"
+    const val KEY_AUTO_STOP_ENABLED = "auto_stop_enabled"
+    const val KEY_AUTO_STOP_MINUTES = "auto_stop_minutes"
     const val KEY_SMOOTHNESS_ENABLED = "smoothness_enabled"
     const val KEY_PREVIEW_THEME = "preview_theme"
     const val KEY_PREVIEW_DARK = "preview_dark"
@@ -75,7 +81,7 @@ object MotionConfig {
     const val PATTERN_DYNAMIC = "dynamic"
     const val PATTERN_RAINDROP = "rintik"
 
-    // Area dot
+    // Area dot (mode lama selain pinggir/full dimigrasikan ke AREA_FULL)
     const val AREA_SIDES = "pinggir"
     const val AREA_FULL = "full"
 
@@ -104,6 +110,23 @@ object MotionConfig {
     const val MAX_EDGE_PILL_Y = 85
     const val DEFAULT_EDGE_PILL_Y = 28
 
+    const val MIN_EDGE_PILL_SIZE = 70
+    const val MAX_EDGE_PILL_SIZE = 180
+    const val DEFAULT_EDGE_PILL_SIZE = 100
+
+    const val MIN_EDGE_PILL_OPACITY = 30
+    const val MAX_EDGE_PILL_OPACITY = 100
+    const val DEFAULT_EDGE_PILL_OPACITY = 85
+
+    // Smart Pause & Auto-Stop
+    const val MIN_SMART_PAUSE_MINUTES = 1
+    const val MAX_SMART_PAUSE_MINUTES = 30
+    const val DEFAULT_SMART_PAUSE_MINUTES = 3
+
+    const val MIN_AUTO_STOP_MINUTES = 5
+    const val MAX_AUTO_STOP_MINUTES = 60
+    const val DEFAULT_AUTO_STOP_MINUTES = 15
+
     // Live Preview Background Themes
     const val PREVIEW_THEME_MIDNIGHT = "midnight_slate"
     const val PREVIEW_THEME_OBSIDIAN = "obsidian_teal"
@@ -124,7 +147,7 @@ object MotionConfig {
     const val GPS_IDLE_DOWNSHIFT_MS = 45_000L
     const val GPS_AUTO_START_KMH = 10f
 
-    // Smoothness Score Hysteresis & Storage Rules
+    // Smoothness Score Hysteresis, Thresholds & Storage Rules
     const val SMOOTH_START_SPEED_KMH = 30f
     const val SMOOTH_START_HOLD_MS = 4_000L
     const val SMOOTH_STOP_SPEED_KMH = 5f
@@ -132,6 +155,10 @@ object MotionConfig {
     const val SMOOTH_MIN_DURATION_MS = 3L * 60L * 1000L
     const val SMOOTH_MIN_DISTANCE_M = 1_000f
     const val SMOOTH_MAX_HISTORY = 40
+
+    const val SMOOTH_SCORE_EXCELLENT = 88
+    const val SMOOTH_SCORE_GOOD = 72
+    const val SMOOTH_SCORE_FAIR = 55
 
     // Bounds & Defaults
     const val MIN_OPACITY = 25
@@ -359,16 +386,27 @@ object MotionConfig {
         val edgePillYPercent: Int = DEFAULT_EDGE_PILL_Y,
         val smoothnessEnabled: Boolean = true,
         val previewTheme: String = PREVIEW_THEME_MIDNIGHT,
-        val previewDark: Boolean = true
+        val previewDark: Boolean = true,
+        val edgePillSize: Int = DEFAULT_EDGE_PILL_SIZE,
+        val edgePillOpacity: Int = DEFAULT_EDGE_PILL_OPACITY,
+        val smartPauseMinutes: Int = DEFAULT_SMART_PAUSE_MINUTES,
+        val autoStopEnabled: Boolean = true,
+        val autoStopMinutes: Int = DEFAULT_AUTO_STOP_MINUTES
     ) {
         val color: Int get() = dotColor
         val basePhysics: String get() = preset
         val patternMode: String get() = pattern
         val densityMode: String get() = density
         val shapeMode: String get() = shape
+
+        // Status efektif sesuai Opsi A (Master Gate): sub-fitur tetap tersimpan,
+        // tapi hanya aktif menarik GPS ketika GPS Master menyala.
+        val effectiveAutoStart: Boolean get() = gpsMasterEnabled && autoStartEnabled
+        val effectiveEdgePill: Boolean get() = gpsMasterEnabled && edgePillEnabled
+        val effectiveSmoothness: Boolean get() = gpsMasterEnabled && smoothnessEnabled
     }
 
-    private fun safeGetInt(prefs: SharedPreferences, key: String, default: Int): Int {
+    internal fun safeGetInt(prefs: SharedPreferences, key: String, default: Int): Int {
         return try {
             prefs.getInt(key, default)
         } catch (_: ClassCastException) {
@@ -384,7 +422,7 @@ object MotionConfig {
         }
     }
 
-    private fun safeGetColor(prefs: SharedPreferences, key: String, default: Int): Int {
+    internal fun safeGetColor(prefs: SharedPreferences, key: String, default: Int): Int {
         return try {
             prefs.getInt(key, default)
         } catch (_: ClassCastException) {
@@ -400,7 +438,7 @@ object MotionConfig {
         }
     }
 
-    private fun safeGetFloat(prefs: SharedPreferences, key: String, default: Float): Float {
+    internal fun safeGetFloat(prefs: SharedPreferences, key: String, default: Float): Float {
         val value = try {
             prefs.getFloat(key, default)
         } catch (_: ClassCastException) {
@@ -413,7 +451,7 @@ object MotionConfig {
         return if (value.isFinite()) value else default
     }
 
-    private fun safeGetString(prefs: SharedPreferences, key: String, default: String): String {
+    internal fun safeGetString(prefs: SharedPreferences, key: String, default: String): String {
         return try {
             prefs.getString(key, default) ?: default
         } catch (_: ClassCastException) {
@@ -426,7 +464,7 @@ object MotionConfig {
         }
     }
 
-    private fun safeGetBoolean(prefs: SharedPreferences, key: String, default: Boolean): Boolean {
+    internal fun safeGetBoolean(prefs: SharedPreferences, key: String, default: Boolean): Boolean {
         return try {
             prefs.getBoolean(key, default)
         } catch (_: ClassCastException) {
@@ -487,6 +525,7 @@ object MotionConfig {
             dirty = true
         }
 
+        // Hanya AREA_SIDES dan AREA_FULL yang valid; nilai lama dipetakan aman ke AREA_FULL.
         val rawArea = safeGetString(prefs, KEY_AREA_MODE, AREA_FULL)
         val areaMode = when (rawArea) {
             AREA_SIDES -> AREA_SIDES
@@ -569,13 +608,16 @@ object MotionConfig {
         val extrudeIntensity = safeGetInt(prefs, KEY_EXTRUDE_INTENSITY, DEFAULT_EXTRUDE_INTENSITY)
             .coerceIn(MIN_EXTRUDE_INTENSITY, MAX_EXTRUDE_INTENSITY)
         val smartPause = safeGetBoolean(prefs, KEY_SMART_PAUSE, true)
+        val smartPauseMinutes = safeGetInt(prefs, KEY_SMART_PAUSE_MINUTES, DEFAULT_SMART_PAUSE_MINUTES)
+            .coerceIn(MIN_SMART_PAUSE_MINUTES, MAX_SMART_PAUSE_MINUTES)
+        val autoStopEnabled = safeGetBoolean(prefs, KEY_AUTO_STOP_ENABLED, true)
+        val autoStopMinutes = safeGetInt(prefs, KEY_AUTO_STOP_MINUTES, DEFAULT_AUTO_STOP_MINUTES)
+            .coerceIn(MIN_AUTO_STOP_MINUTES, MAX_AUTO_STOP_MINUTES)
 
+        // Opsi A: GPS Master jadi sakelar utama hardware, tetapi preferensi sub-toggle
+        // (Auto-Start, Edge Pill, Skor Kehalusan) disimpan utuh tanpa di-override balik.
         val gpsMaster = safeGetBoolean(prefs, KEY_GPS_MASTER_ENABLED, false)
-        val autoStart = gpsMaster
-        if (prefs.contains(KEY_AUTO_START) && safeGetBoolean(prefs, KEY_AUTO_START, false) != gpsMaster) {
-            editor.putBoolean(KEY_AUTO_START, gpsMaster)
-            dirty = true
-        }
+        val autoStart = safeGetBoolean(prefs, KEY_AUTO_START, true)
         val edgePillEnabled = safeGetBoolean(prefs, KEY_EDGE_PILL_ENABLED, true)
         val rawPillSide = safeGetString(prefs, KEY_EDGE_PILL_SIDE, EDGE_PILL_RIGHT)
         val edgePillSide = if (rawPillSide == EDGE_PILL_LEFT) EDGE_PILL_LEFT else EDGE_PILL_RIGHT
@@ -585,6 +627,10 @@ object MotionConfig {
         }
         val edgePillY = safeGetInt(prefs, KEY_EDGE_PILL_Y_PERCENT, DEFAULT_EDGE_PILL_Y)
             .coerceIn(MIN_EDGE_PILL_Y, MAX_EDGE_PILL_Y)
+        val edgePillSize = safeGetInt(prefs, KEY_EDGE_PILL_SIZE, DEFAULT_EDGE_PILL_SIZE)
+            .coerceIn(MIN_EDGE_PILL_SIZE, MAX_EDGE_PILL_SIZE)
+        val edgePillOpacity = safeGetInt(prefs, KEY_EDGE_PILL_OPACITY, DEFAULT_EDGE_PILL_OPACITY)
+            .coerceIn(MIN_EDGE_PILL_OPACITY, MAX_EDGE_PILL_OPACITY)
         val smoothnessEnabled = safeGetBoolean(prefs, KEY_SMOOTHNESS_ENABLED, true)
         val rawPreviewTheme = safeGetString(prefs, KEY_PREVIEW_THEME, PREVIEW_THEME_MIDNIGHT)
         val previewTheme = if (rawPreviewTheme == PREVIEW_THEME_OBSIDIAN) PREVIEW_THEME_OBSIDIAN else PREVIEW_THEME_MIDNIGHT
@@ -616,11 +662,16 @@ object MotionConfig {
             editor.putInt(KEY_EXTRUDE_THICKNESS, extrudeThickness)
             editor.putInt(KEY_EXTRUDE_INTENSITY, extrudeIntensity)
             editor.putBoolean(KEY_SMART_PAUSE, smartPause)
+            editor.putInt(KEY_SMART_PAUSE_MINUTES, smartPauseMinutes)
+            editor.putBoolean(KEY_AUTO_STOP_ENABLED, autoStopEnabled)
+            editor.putInt(KEY_AUTO_STOP_MINUTES, autoStopMinutes)
             editor.putBoolean(KEY_GPS_MASTER_ENABLED, gpsMaster)
             editor.putBoolean(KEY_AUTO_START, autoStart)
             editor.putBoolean(KEY_EDGE_PILL_ENABLED, edgePillEnabled)
             editor.putString(KEY_EDGE_PILL_SIDE, edgePillSide)
             editor.putInt(KEY_EDGE_PILL_Y_PERCENT, edgePillY)
+            editor.putInt(KEY_EDGE_PILL_SIZE, edgePillSize)
+            editor.putInt(KEY_EDGE_PILL_OPACITY, edgePillOpacity)
             editor.putBoolean(KEY_SMOOTHNESS_ENABLED, smoothnessEnabled)
             editor.putString(KEY_PREVIEW_THEME, previewTheme)
             editor.putBoolean(KEY_PREVIEW_DARK, previewDark)
@@ -656,7 +707,12 @@ object MotionConfig {
             edgePillYPercent = edgePillY,
             smoothnessEnabled = smoothnessEnabled,
             previewTheme = previewTheme,
-            previewDark = previewDark
+            previewDark = previewDark,
+            edgePillSize = edgePillSize,
+            edgePillOpacity = edgePillOpacity,
+            smartPauseMinutes = smartPauseMinutes,
+            autoStopEnabled = autoStopEnabled,
+            autoStopMinutes = autoStopMinutes
         )
     }
 
