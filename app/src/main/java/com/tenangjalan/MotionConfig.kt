@@ -16,12 +16,13 @@ import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.tanh
 import kotlin.random.Random
 
 object MotionConfig {
     const val PREFS_NAME = "tenangjalan_prefs"
     private const val KEY_SCHEMA_VERSION = "schema_version"
-    private const val CURRENT_SCHEMA_VERSION = 3
+    private const val CURRENT_SCHEMA_VERSION = 4
 
     const val ACTION_UPDATE_STYLE = "com.tenangjalan.UPDATE_STYLE"
     const val ACTION_TOGGLE_PAUSE = "com.tenangjalan.ACTION_TOGGLE_PAUSE"
@@ -51,15 +52,21 @@ object MotionConfig {
     const val KEY_EXTRUDE_THICKNESS = "extrude_thickness"
     const val KEY_EXTRUDE_INTENSITY = "extrude_intensity"
     const val KEY_SMART_PAUSE = "smart_pause_enabled"
-    const val KEY_AUTO_START = "auto_start_vehicle" // Legacy v2, disatukan di bawah GPS Master v3
+    // Bangunkan overlay dari Smart Pause saat service aktif & GPS Master menyala (Opsi A)
+    const val KEY_AUTO_START = "auto_start_vehicle"
     const val KEY_SERVICE_ENABLED = "service_enabled"
     const val KEY_PAUSED = "service_paused"
 
-    // SharedPreferences Keys (v3 — Fase 2)
+    // SharedPreferences Keys (v3–v4 — GPS Master Gate & Tambahan Satu Pintu)
     const val KEY_GPS_MASTER_ENABLED = "gps_master_enabled"
     const val KEY_EDGE_PILL_ENABLED = "edge_pill_enabled"
     const val KEY_EDGE_PILL_SIDE = "edge_pill_side"
     const val KEY_EDGE_PILL_Y_PERCENT = "edge_pill_y_percent"
+    const val KEY_EDGE_PILL_SIZE = "edge_pill_size"
+    const val KEY_EDGE_PILL_OPACITY = "edge_pill_opacity"
+    const val KEY_SMART_PAUSE_MINUTES = "smart_pause_minutes"
+    const val KEY_AUTO_STOP_ENABLED = "auto_stop_enabled"
+    const val KEY_AUTO_STOP_MINUTES = "auto_stop_minutes"
     const val KEY_SMOOTHNESS_ENABLED = "smoothness_enabled"
     const val KEY_PREVIEW_THEME = "preview_theme"
     const val KEY_PREVIEW_DARK = "preview_dark"
@@ -71,11 +78,11 @@ object MotionConfig {
     const val PRESET_CUSTOM = "kustom"
 
     // Pola gerak
-    const val PATTERN_STANDARD = "standar"
+    const val PATTERN_STANDARD = "standard"
     const val PATTERN_DYNAMIC = "dynamic"
     const val PATTERN_RAINDROP = "rintik"
 
-    // Area dot
+    // Area dot (mode lama selain pinggir/full dimigrasikan ke AREA_FULL)
     const val AREA_SIDES = "pinggir"
     const val AREA_FULL = "full"
 
@@ -104,6 +111,23 @@ object MotionConfig {
     const val MAX_EDGE_PILL_Y = 85
     const val DEFAULT_EDGE_PILL_Y = 28
 
+    const val MIN_EDGE_PILL_SIZE = 70
+    const val MAX_EDGE_PILL_SIZE = 180
+    const val DEFAULT_EDGE_PILL_SIZE = 100
+
+    const val MIN_EDGE_PILL_OPACITY = 30
+    const val MAX_EDGE_PILL_OPACITY = 100
+    const val DEFAULT_EDGE_PILL_OPACITY = 85
+
+    // Smart Pause & Auto-Stop
+    const val MIN_SMART_PAUSE_MINUTES = 1
+    const val MAX_SMART_PAUSE_MINUTES = 30
+    const val DEFAULT_SMART_PAUSE_MINUTES = 3
+
+    const val MIN_AUTO_STOP_MINUTES = 5
+    const val MAX_AUTO_STOP_MINUTES = 60
+    const val DEFAULT_AUTO_STOP_MINUTES = 15
+
     // Live Preview Background Themes
     const val PREVIEW_THEME_MIDNIGHT = "midnight_slate"
     const val PREVIEW_THEME_OBSIDIAN = "obsidian_teal"
@@ -124,7 +148,7 @@ object MotionConfig {
     const val GPS_IDLE_DOWNSHIFT_MS = 45_000L
     const val GPS_AUTO_START_KMH = 10f
 
-    // Smoothness Score Hysteresis & Storage Rules
+    // Smoothness Score Hysteresis, Thresholds & Storage Rules
     const val SMOOTH_START_SPEED_KMH = 30f
     const val SMOOTH_START_HOLD_MS = 4_000L
     const val SMOOTH_STOP_SPEED_KMH = 5f
@@ -132,6 +156,10 @@ object MotionConfig {
     const val SMOOTH_MIN_DURATION_MS = 3L * 60L * 1000L
     const val SMOOTH_MIN_DISTANCE_M = 1_000f
     const val SMOOTH_MAX_HISTORY = 40
+
+    const val SMOOTH_SCORE_EXCELLENT = 88
+    const val SMOOTH_SCORE_GOOD = 72
+    const val SMOOTH_SCORE_FAIR = 55
 
     // Bounds & Defaults
     const val MIN_OPACITY = 25
@@ -191,6 +219,12 @@ object MotionConfig {
 
     fun previewThemeById(id: String): PreviewThemePalette =
         previewThemes.firstOrNull { it.id == id } ?: previewThemes.first()
+
+    fun patternLabel(pattern: String): String = when (pattern) {
+        PATTERN_STANDARD -> "Standar"
+        PATTERN_RAINDROP -> "Rintik"
+        else -> "Dinamis"
+    }
 
     data class VehicleProfileTuning(
         val id: String,
@@ -353,16 +387,27 @@ object MotionConfig {
         val edgePillYPercent: Int = DEFAULT_EDGE_PILL_Y,
         val smoothnessEnabled: Boolean = true,
         val previewTheme: String = PREVIEW_THEME_MIDNIGHT,
-        val previewDark: Boolean = true
+        val previewDark: Boolean = true,
+        val edgePillSize: Int = DEFAULT_EDGE_PILL_SIZE,
+        val edgePillOpacity: Int = DEFAULT_EDGE_PILL_OPACITY,
+        val smartPauseMinutes: Int = DEFAULT_SMART_PAUSE_MINUTES,
+        val autoStopEnabled: Boolean = true,
+        val autoStopMinutes: Int = DEFAULT_AUTO_STOP_MINUTES
     ) {
         val color: Int get() = dotColor
         val basePhysics: String get() = preset
         val patternMode: String get() = pattern
         val densityMode: String get() = density
         val shapeMode: String get() = shape
+
+        // Status efektif sesuai Opsi A (Master Gate): sub-fitur tetap tersimpan,
+        // tapi hanya aktif menarik GPS ketika GPS Master menyala.
+        val effectiveAutoStart: Boolean get() = gpsMasterEnabled && autoStartEnabled
+        val effectiveEdgePill: Boolean get() = gpsMasterEnabled && edgePillEnabled
+        val effectiveSmoothness: Boolean get() = gpsMasterEnabled && smoothnessEnabled
     }
 
-    private fun safeGetInt(prefs: SharedPreferences, key: String, default: Int): Int {
+    internal fun safeGetInt(prefs: SharedPreferences, key: String, default: Int): Int {
         return try {
             prefs.getInt(key, default)
         } catch (_: ClassCastException) {
@@ -378,7 +423,7 @@ object MotionConfig {
         }
     }
 
-    private fun safeGetColor(prefs: SharedPreferences, key: String, default: Int): Int {
+    internal fun safeGetColor(prefs: SharedPreferences, key: String, default: Int): Int {
         return try {
             prefs.getInt(key, default)
         } catch (_: ClassCastException) {
@@ -394,7 +439,7 @@ object MotionConfig {
         }
     }
 
-    private fun safeGetFloat(prefs: SharedPreferences, key: String, default: Float): Float {
+    internal fun safeGetFloat(prefs: SharedPreferences, key: String, default: Float): Float {
         val value = try {
             prefs.getFloat(key, default)
         } catch (_: ClassCastException) {
@@ -407,7 +452,7 @@ object MotionConfig {
         return if (value.isFinite()) value else default
     }
 
-    private fun safeGetString(prefs: SharedPreferences, key: String, default: String): String {
+    internal fun safeGetString(prefs: SharedPreferences, key: String, default: String): String {
         return try {
             prefs.getString(key, default) ?: default
         } catch (_: ClassCastException) {
@@ -420,7 +465,7 @@ object MotionConfig {
         }
     }
 
-    private fun safeGetBoolean(prefs: SharedPreferences, key: String, default: Boolean): Boolean {
+    internal fun safeGetBoolean(prefs: SharedPreferences, key: String, default: Boolean): Boolean {
         return try {
             prefs.getBoolean(key, default)
         } catch (_: ClassCastException) {
@@ -481,6 +526,7 @@ object MotionConfig {
             dirty = true
         }
 
+        // Hanya AREA_SIDES dan AREA_FULL yang valid; nilai lama dipetakan aman ke AREA_FULL.
         val rawArea = safeGetString(prefs, KEY_AREA_MODE, AREA_FULL)
         val areaMode = when (rawArea) {
             AREA_SIDES -> AREA_SIDES
@@ -563,13 +609,16 @@ object MotionConfig {
         val extrudeIntensity = safeGetInt(prefs, KEY_EXTRUDE_INTENSITY, DEFAULT_EXTRUDE_INTENSITY)
             .coerceIn(MIN_EXTRUDE_INTENSITY, MAX_EXTRUDE_INTENSITY)
         val smartPause = safeGetBoolean(prefs, KEY_SMART_PAUSE, true)
+        val smartPauseMinutes = safeGetInt(prefs, KEY_SMART_PAUSE_MINUTES, DEFAULT_SMART_PAUSE_MINUTES)
+            .coerceIn(MIN_SMART_PAUSE_MINUTES, MAX_SMART_PAUSE_MINUTES)
+        val autoStopEnabled = safeGetBoolean(prefs, KEY_AUTO_STOP_ENABLED, true)
+        val autoStopMinutes = safeGetInt(prefs, KEY_AUTO_STOP_MINUTES, DEFAULT_AUTO_STOP_MINUTES)
+            .coerceIn(MIN_AUTO_STOP_MINUTES, MAX_AUTO_STOP_MINUTES)
 
+        // Opsi A: GPS Master jadi sakelar utama hardware, tetapi preferensi sub-toggle
+        // (Auto-Start, Edge Pill, Skor Kehalusan) disimpan utuh tanpa di-override balik.
         val gpsMaster = safeGetBoolean(prefs, KEY_GPS_MASTER_ENABLED, false)
-        val autoStart = gpsMaster
-        if (prefs.contains(KEY_AUTO_START) && safeGetBoolean(prefs, KEY_AUTO_START, false) != gpsMaster) {
-            editor.putBoolean(KEY_AUTO_START, gpsMaster)
-            dirty = true
-        }
+        val autoStart = safeGetBoolean(prefs, KEY_AUTO_START, true)
         val edgePillEnabled = safeGetBoolean(prefs, KEY_EDGE_PILL_ENABLED, true)
         val rawPillSide = safeGetString(prefs, KEY_EDGE_PILL_SIDE, EDGE_PILL_RIGHT)
         val edgePillSide = if (rawPillSide == EDGE_PILL_LEFT) EDGE_PILL_LEFT else EDGE_PILL_RIGHT
@@ -579,6 +628,10 @@ object MotionConfig {
         }
         val edgePillY = safeGetInt(prefs, KEY_EDGE_PILL_Y_PERCENT, DEFAULT_EDGE_PILL_Y)
             .coerceIn(MIN_EDGE_PILL_Y, MAX_EDGE_PILL_Y)
+        val edgePillSize = safeGetInt(prefs, KEY_EDGE_PILL_SIZE, DEFAULT_EDGE_PILL_SIZE)
+            .coerceIn(MIN_EDGE_PILL_SIZE, MAX_EDGE_PILL_SIZE)
+        val edgePillOpacity = safeGetInt(prefs, KEY_EDGE_PILL_OPACITY, DEFAULT_EDGE_PILL_OPACITY)
+            .coerceIn(MIN_EDGE_PILL_OPACITY, MAX_EDGE_PILL_OPACITY)
         val smoothnessEnabled = safeGetBoolean(prefs, KEY_SMOOTHNESS_ENABLED, true)
         val rawPreviewTheme = safeGetString(prefs, KEY_PREVIEW_THEME, PREVIEW_THEME_MIDNIGHT)
         val previewTheme = if (rawPreviewTheme == PREVIEW_THEME_OBSIDIAN) PREVIEW_THEME_OBSIDIAN else PREVIEW_THEME_MIDNIGHT
@@ -610,11 +663,16 @@ object MotionConfig {
             editor.putInt(KEY_EXTRUDE_THICKNESS, extrudeThickness)
             editor.putInt(KEY_EXTRUDE_INTENSITY, extrudeIntensity)
             editor.putBoolean(KEY_SMART_PAUSE, smartPause)
+            editor.putInt(KEY_SMART_PAUSE_MINUTES, smartPauseMinutes)
+            editor.putBoolean(KEY_AUTO_STOP_ENABLED, autoStopEnabled)
+            editor.putInt(KEY_AUTO_STOP_MINUTES, autoStopMinutes)
             editor.putBoolean(KEY_GPS_MASTER_ENABLED, gpsMaster)
             editor.putBoolean(KEY_AUTO_START, autoStart)
             editor.putBoolean(KEY_EDGE_PILL_ENABLED, edgePillEnabled)
             editor.putString(KEY_EDGE_PILL_SIDE, edgePillSide)
             editor.putInt(KEY_EDGE_PILL_Y_PERCENT, edgePillY)
+            editor.putInt(KEY_EDGE_PILL_SIZE, edgePillSize)
+            editor.putInt(KEY_EDGE_PILL_OPACITY, edgePillOpacity)
             editor.putBoolean(KEY_SMOOTHNESS_ENABLED, smoothnessEnabled)
             editor.putString(KEY_PREVIEW_THEME, previewTheme)
             editor.putBoolean(KEY_PREVIEW_DARK, previewDark)
@@ -650,7 +708,12 @@ object MotionConfig {
             edgePillYPercent = edgePillY,
             smoothnessEnabled = smoothnessEnabled,
             previewTheme = previewTheme,
-            previewDark = previewDark
+            previewDark = previewDark,
+            edgePillSize = edgePillSize,
+            edgePillOpacity = edgePillOpacity,
+            smartPauseMinutes = smartPauseMinutes,
+            autoStopEnabled = autoStopEnabled,
+            autoStopMinutes = autoStopMinutes
         )
     }
 
@@ -668,7 +731,7 @@ object MotionConfig {
         return if (clamped <= 1.5f) clamped else 1.5f + (clamped - 1.5f) * 0.42f
     }
 
-    private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+    internal fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
     fun computeBandsPx(
         usableW: Float,
@@ -767,6 +830,423 @@ object MotionConfig {
 internal object ShapeRenderer {
     fun buildShapePath(shapeMode: String, radius: Float, outPath: Path, outRect: RectF) {
         MotionConfig.buildShapePathInto(outPath, outRect, shapeMode, radius)
+    }
+}
+
+/**
+ * Single source of truth untuk Mode Standar ala iOS Vehicle Motion Cues:
+ * - Titik jangkar (anchor) simetris di tepi layar dengan ruang aman sudut/notch
+ * - Titik satelit bertingkat yang lebih kecil & lembut (mengikuti Kepadatan)
+ * - Sebaran Pinggir menggeser margin rail & jarak satelit tanpa masuk area tengah
+ * - Fisika pegas teredam (spring-return) dengan parallax depth & zero allocation per frame
+ */
+internal class StandardSpringState {
+    var dispX: Float = 0f
+    var dispY: Float = 0f
+    var velX: Float = 0f
+    var velY: Float = 0f
+    var prevDispX: Float = 0f
+    var prevDispY: Float = 0f
+    var energy: Float = 0f
+    var calmDimFactor: Float = 1f
+    val extrudeState = SmoothExtrudeState()
+
+    fun reset() {
+        dispX = 0f
+        dispY = 0f
+        velX = 0f
+        velY = 0f
+        prevDispX = 0f
+        prevDispY = 0f
+        energy = 0f
+        calmDimFactor = 1f
+        extrudeState.reset()
+    }
+
+    fun resetExtrude() {
+        extrudeState.reset()
+    }
+}
+
+internal object StandardLayout {
+    const val BASE_DOT_DP = 2.85f
+    private const val SPRING_OMEGA = 9.5f
+    private const val SPRING_DAMPING_RATIO = 0.86f
+    private const val SPRING_STIFFNESS = SPRING_OMEGA * SPRING_OMEGA
+    private const val SPRING_DAMPING = 2f * SPRING_DAMPING_RATIO * SPRING_OMEGA
+    private const val VEL_REF_DP_PER_SEC = 155f
+
+    data class AnchorDot(
+        val homeX: Float,
+        val homeY: Float,
+        val sizeFactor: Float,
+        val alphaFactor: Float,
+        val depthScale: Float,
+        val isPrimary: Boolean,
+        val seed: Int
+    )
+
+    fun maxDisplacementPx(
+        usableW: Float,
+        usableH: Float,
+        spreadPercent: Int,
+        pxPerDp: Float
+    ): Float {
+        val safeW = if (usableW.isFinite()) usableW.coerceAtLeast(1f) else 1f
+        val safeH = if (usableH.isFinite()) usableH.coerceAtLeast(1f) else 1f
+        val safePxPerDp = if (pxPerDp.isFinite()) pxPerDp.coerceAtLeast(0.08f) else 1f
+        val t = MotionConfig.spreadFraction(spreadPercent)
+        val raw = MotionConfig.lerp(12f, 30f, t) * safePxPerDp
+        return raw.coerceAtMost(minOf(safeW * 0.09f, safeH * 0.075f)).coerceAtLeast(1f)
+    }
+
+    fun buildAnchors(
+        frameLeft: Float,
+        frameTop: Float,
+        frameRight: Float,
+        frameBottom: Float,
+        isLandscape: Boolean,
+        areaMode: String,
+        densityMode: String,
+        spreadPercent: Int,
+        sizeScale: Float,
+        pxPerDp: Float,
+        topExtraInsetPx: Float = 0f,
+        bottomExtraInsetPx: Float = 0f
+    ): List<AnchorDot> {
+        val usableW = frameRight - frameLeft
+        val usableH = frameBottom - frameTop
+        if (!usableW.isFinite() || !usableH.isFinite() || usableW <= 2f || usableH <= 2f) {
+            return emptyList()
+        }
+
+        val safePxPerDp = if (pxPerDp.isFinite()) pxPerDp.coerceAtLeast(0.08f) else 1f
+        val safeTopExtra = if (topExtraInsetPx.isFinite()) topExtraInsetPx.coerceAtLeast(0f) else 0f
+        val safeBottomExtra = if (bottomExtraInsetPx.isFinite()) bottomExtraInsetPx.coerceAtLeast(0f) else 0f
+
+        val t = MotionConfig.spreadFraction(spreadPercent)
+        val eff = MotionConfig.effectiveScale(sizeScale)
+        val baseR = BASE_DOT_DP * safePxPerDp * eff
+
+        val sideMarginRaw = if (isLandscape) {
+            MotionConfig.lerp(0.035f, 0.085f, t) * usableW
+        } else {
+            MotionConfig.lerp(0.042f, 0.115f, t) * usableW
+        }
+        val sideMargin = maxOf(baseR * 1.45f, 8f * safePxPerDp, sideMarginRaw)
+            .coerceAtMost(usableW * 0.18f)
+
+        // Padding vertikal rail kiri/kanan supaya sudut atas & bawah tetap lapang
+        val basePadY = if (isLandscape) {
+            maxOf(usableH * 0.14f, baseR * 3.2f, 16f * safePxPerDp)
+        } else {
+            maxOf(usableH * 0.105f, baseR * 3.8f, 20f * safePxPerDp)
+        }
+        val yTop = (frameTop + maxOf(basePadY, safeTopExtra + baseR * 2.4f))
+            .coerceAtMost(frameTop + usableH * 0.30f)
+        val yBottom = (frameBottom - maxOf(basePadY, safeBottomExtra + baseR * 2.4f))
+            .coerceAtLeast(frameBottom - usableH * 0.30f)
+        val spanY = (yBottom - yTop).coerceAtLeast(0f)
+
+        val (sideCount, horizCount, satelliteTiers) = when (densityMode) {
+            MotionConfig.DENSITY_LOW ->
+                if (isLandscape) Triple(3, 4, 0) else Triple(4, 2, 0)
+            MotionConfig.DENSITY_HIGH ->
+                if (isLandscape) Triple(4, 6, 2) else Triple(6, 3, 2)
+            else ->
+                if (isLandscape) Triple(3, 5, 1) else Triple(5, 2, 1)
+        }
+
+        val leftX = frameLeft + sideMargin
+        val rightX = frameRight - sideMargin
+
+        val tierStep = maxOf(baseR * 2.6f, MotionConfig.lerp(12f, 22f, t) * safePxPerDp)
+        val maxInnerSideOffset = (usableW * 0.24f - sideMargin).coerceAtLeast(0f)
+        val sat1Offset = tierStep.coerceAtMost(maxInnerSideOffset)
+        val canSat1 = satelliteTiers >= 1 && sideCount >= 2 && sat1Offset >= baseR * 1.5f
+        val sat2Offset = (tierStep * 1.92f).coerceAtMost(maxInnerSideOffset)
+        val canSat2 = satelliteTiers >= 2 && sideCount >= 4 && (sat2Offset - sat1Offset) >= baseR * 1.4f
+
+        val result = ArrayList<AnchorDot>(44)
+        var seed = 101
+
+        // Rail vertikal kiri & kanan (Titik jangkar utama)
+        for (i in 0 until sideCount) {
+            val frac = if (sideCount <= 1) 0.5f else i.toFloat() / (sideCount - 1).toFloat()
+            val y = yTop + spanY * frac
+            val s = seed
+            seed += 37
+            result.add(
+                AnchorDot(
+                    homeX = leftX,
+                    homeY = y,
+                    sizeFactor = 1.0f,
+                    alphaFactor = 1.0f,
+                    depthScale = 1.0f,
+                    isPrimary = true,
+                    seed = s
+                )
+            )
+            result.add(
+                AnchorDot(
+                    homeX = rightX,
+                    homeY = y,
+                    sizeFactor = 1.0f,
+                    alphaFactor = 1.0f,
+                    depthScale = 1.0f,
+                    isPrimary = true,
+                    seed = s + 17
+                )
+            )
+        }
+
+        // Satelit tier-1 staggered di sela titik utama
+        if (canSat1) {
+            val sLeftX = leftX + sat1Offset
+            val sRightX = rightX - sat1Offset
+            for (i in 0 until (sideCount - 1)) {
+                val frac = (i + 0.5f) / (sideCount - 1).toFloat()
+                val y = yTop + spanY * frac
+                val s = seed
+                seed += 41
+                result.add(
+                    AnchorDot(
+                        homeX = sLeftX,
+                        homeY = y,
+                        sizeFactor = 0.58f,
+                        alphaFactor = 0.72f,
+                        depthScale = 0.68f,
+                        isPrimary = false,
+                        seed = s
+                    )
+                )
+                result.add(
+                    AnchorDot(
+                        homeX = sRightX,
+                        homeY = y,
+                        sizeFactor = 0.58f,
+                        alphaFactor = 0.72f,
+                        depthScale = 0.68f,
+                        isPrimary = false,
+                        seed = s + 19
+                    )
+                )
+            }
+        }
+
+        // Satelit tier-2 mikro untuk mode Banyak (area tengah tetap steril)
+        if (canSat2) {
+            val mLeftX = leftX + sat2Offset
+            val mRightX = rightX - sat2Offset
+            for (i in 1 until (sideCount - 1)) {
+                val frac = i.toFloat() / (sideCount - 1).toFloat()
+                val y = yTop + spanY * frac
+                val s = seed
+                seed += 53
+                result.add(
+                    AnchorDot(
+                        homeX = mLeftX,
+                        homeY = y,
+                        sizeFactor = 0.38f,
+                        alphaFactor = 0.50f,
+                        depthScale = 0.44f,
+                        isPrimary = false,
+                        seed = s
+                    )
+                )
+                result.add(
+                    AnchorDot(
+                        homeX = mRightX,
+                        homeY = y,
+                        sizeFactor = 0.38f,
+                        alphaFactor = 0.50f,
+                        depthScale = 0.44f,
+                        isPrimary = false,
+                        seed = s + 23
+                    )
+                )
+            }
+        }
+
+        // Rail horizontal atas & bawah (khusus AREA_FULL, jarak aman dari sudut & notch)
+        if (areaMode == MotionConfig.AREA_FULL && horizCount >= 1) {
+            val horizInsetRaw = MotionConfig.lerp(0.032f, 0.072f, t) * usableH
+            val horizInsetBase = maxOf(baseR * 1.45f, 9f * safePxPerDp, horizInsetRaw)
+                .coerceAtMost(usableH * 0.14f)
+            val topY = (frameTop + maxOf(horizInsetBase, safeTopExtra + baseR * 1.6f))
+                .coerceAtMost(frameTop + usableH * 0.22f)
+            val bottomY = (frameBottom - maxOf(horizInsetBase, safeBottomExtra + baseR * 1.6f))
+                .coerceAtLeast(frameBottom - usableH * 0.22f)
+
+            val horizPadX = maxOf(sideMargin + baseR * 3.2f, usableW * 0.18f)
+                .coerceAtMost(usableW * 0.30f)
+            val xLeft = frameLeft + horizPadX
+            val xRight = frameRight - horizPadX
+            val spanX = (xRight - xLeft).coerceAtLeast(0f)
+
+            if (spanX > baseR * 1.5f) {
+                for (i in 0 until horizCount) {
+                    val frac = if (horizCount <= 1) 0.5f else i.toFloat() / (horizCount - 1).toFloat()
+                    val x = xLeft + spanX * frac
+                    val s = seed
+                    seed += 43
+                    result.add(
+                        AnchorDot(
+                            homeX = x,
+                            homeY = topY,
+                            sizeFactor = 0.94f,
+                            alphaFactor = 0.94f,
+                            depthScale = 0.96f,
+                            isPrimary = true,
+                            seed = s
+                        )
+                    )
+                    result.add(
+                        AnchorDot(
+                            homeX = x,
+                            homeY = bottomY,
+                            sizeFactor = 0.94f,
+                            alphaFactor = 0.94f,
+                            depthScale = 0.96f,
+                            isPrimary = true,
+                            seed = s + 29
+                        )
+                    )
+                }
+
+                // Maksimal tier-1 pada tepi atas/bawah supaya tetap rapi & nggak sesak
+                val horizSatStep = maxOf(baseR * 2.3f, MotionConfig.lerp(9f, 15f, t) * safePxPerDp)
+                    .coerceAtMost(usableH * 0.065f)
+                val canHorizSat = satelliteTiers >= 1 &&
+                    horizCount >= 2 &&
+                    spanX > baseR * 5f &&
+                    (topY + horizSatStep) < (frameTop + usableH * 0.24f) &&
+                    (bottomY - horizSatStep) > (frameBottom - usableH * 0.24f)
+
+                if (canHorizSat) {
+                    for (i in 0 until (horizCount - 1)) {
+                        val frac = (i + 0.5f) / (horizCount - 1).toFloat()
+                        val x = xLeft + spanX * frac
+                        val s = seed
+                        seed += 47
+                        result.add(
+                            AnchorDot(
+                                homeX = x,
+                                homeY = topY + horizSatStep,
+                                sizeFactor = 0.54f,
+                                alphaFactor = 0.66f,
+                                depthScale = 0.64f,
+                                isPrimary = false,
+                                seed = s
+                            )
+                        )
+                        result.add(
+                            AnchorDot(
+                                homeX = x,
+                                homeY = bottomY - horizSatStep,
+                                sizeFactor = 0.54f,
+                                alphaFactor = 0.66f,
+                                depthScale = 0.64f,
+                                isPrimary = false,
+                                seed = s + 31
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        return result
+    }
+
+    fun stepSpring(
+        state: StandardSpringState,
+        dtSec: Float,
+        inputVxPx: Float,
+        inputVyPx: Float,
+        usableW: Float,
+        usableH: Float,
+        spreadPercent: Int,
+        pxPerDp: Float,
+        targetCalmDim: Float,
+        settings: MotionConfig.MotionSettings
+    ) {
+        if (
+            !dtSec.isFinite() ||
+            !inputVxPx.isFinite() || !inputVyPx.isFinite() ||
+            !pxPerDp.isFinite()
+        ) {
+            return
+        }
+
+        val dt = dtSec.coerceIn(0.001f, 0.05f)
+        val safePxPerDp = pxPerDp.coerceAtLeast(0.08f)
+        val maxDisp = maxDisplacementPx(usableW, usableH, spreadPercent, safePxPerDp)
+        val velRef = (VEL_REF_DP_PER_SEC * safePxPerDp).coerceAtLeast(1f)
+
+        val targetX = maxDisp * tanh(inputVxPx / velRef)
+        val targetY = maxDisp * tanh(inputVyPx / velRef)
+
+        state.prevDispX = state.dispX
+        state.prevDispY = state.dispY
+
+        val steps = if (dt > 0.025f) 2 else 1
+        val sdt = dt / steps.toFloat()
+        repeat(steps) {
+            val ax = (targetX - state.dispX) * SPRING_STIFFNESS - state.velX * SPRING_DAMPING
+            val ay = (targetY - state.dispY) * SPRING_STIFFNESS - state.velY * SPRING_DAMPING
+            state.velX += ax * sdt
+            state.velY += ay * sdt
+            state.dispX += state.velX * sdt
+            state.dispY += state.velY * sdt
+        }
+
+        val dist = hypot(state.dispX, state.dispY)
+        if (dist > maxDisp * 1.18f && dist > 0.001f) {
+            val clampScale = (maxDisp * 1.18f) / dist
+            state.dispX *= clampScale
+            state.dispY *= clampScale
+        }
+
+        val speedMag = hypot(state.velX, state.velY)
+        if (
+            abs(targetX) < 0.04f * safePxPerDp &&
+            abs(targetY) < 0.04f * safePxPerDp &&
+            hypot(state.dispX, state.dispY) < 0.08f * safePxPerDp &&
+            speedMag < 0.5f * safePxPerDp
+        ) {
+            state.dispX = 0f
+            state.dispY = 0f
+            state.velX = 0f
+            state.velY = 0f
+        }
+
+        val dispNorm = (hypot(state.dispX, state.dispY) / maxDisp).coerceIn(0f, 1f)
+        val velNorm = (hypot(state.velX, state.velY) / (maxDisp * 6f)).coerceIn(0f, 1f)
+        val targetEnergy = maxOf(dispNorm, velNorm).coerceIn(0f, 1f)
+        state.energy += (targetEnergy - state.energy) * (1f - exp(-dt * 9f))
+        if (!state.energy.isFinite() || state.energy < 0.005f) state.energy = 0f
+
+        val clampedDim = targetCalmDim.coerceIn(0.35f, 1f)
+        state.calmDimFactor += (clampedDim - state.calmDimFactor) * (1f - exp(-dt * 4.5f))
+
+        val frameDx = state.dispX - state.prevDispX
+        val frameDy = state.dispY - state.prevDispY
+        SmoothExtrudeRenderer.update(
+            state = state.extrudeState,
+            dxPx = frameDx,
+            dyPx = frameDy,
+            vxPx = state.velX,
+            vyPx = state.velY,
+            dtSec = dt,
+            density = safePxPerDp,
+            enabled = settings.extrudeEnabled,
+            mode = settings.extrudeMode,
+            style = settings.extrudeStyle,
+            intensityPercent = settings.extrudeIntensity,
+            lengthPercent = settings.extrudeLength,
+            thicknessPercent = settings.extrudeThickness
+        )
     }
 }
 

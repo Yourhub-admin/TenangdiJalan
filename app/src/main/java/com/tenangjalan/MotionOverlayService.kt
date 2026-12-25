@@ -12,6 +12,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
@@ -21,6 +22,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.Region
 import android.graphics.Typeface
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -35,6 +37,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
@@ -48,6 +51,10 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -554,10 +561,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private const val AUTO_STOP_NOTIF_ID = 1002
         private const val SENSOR_SAMPLING_US = 10_000 // ~100Hz untuk overlay mulus di 90/120Hz
 
-        private const val SOFT_PAUSE_MS = 3L * 60L * 1000L
-        private const val AUTO_STOP_MS = 15L * 60L * 1000L
         private const val SMART_CHECK_MS = 10_000L
         private const val GPS_TICK_MS = 1_000L
+        // 10.5ms: 60Hz -> 60fps, 90Hz -> 90fps (nggak drop ke 45fps), 120Hz -> 60fps hemat daya
+        private const val CALM_DRAW_INTERVAL_NS = 10_500_000L
         private const val WAKE_EFF_THRESHOLD = 0.055f
         private const val LOOP_WAKE_THRESHOLD = 0.025f
         private const val ACCEL_MOTION_TRIP_MS2 = 0.35f
@@ -570,6 +577,30 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         const val KEY_SMART_PAUSE = MotionConfig.KEY_SMART_PAUSE
         const val KEY_AUTO_START = MotionConfig.KEY_AUTO_START
 
+        const val KEY_EDGE_PILL_SIZE = MotionConfig.KEY_EDGE_PILL_SIZE
+        const val KEY_EDGE_PILL_OPACITY = MotionConfig.KEY_EDGE_PILL_OPACITY
+        const val KEY_AUTO_STOP_ENABLED = MotionConfig.KEY_AUTO_STOP_ENABLED
+        const val KEY_SMART_PAUSE_MINUTES = MotionConfig.KEY_SMART_PAUSE_MINUTES
+        const val KEY_SOFT_PAUSE_MINUTES = MotionConfig.KEY_SMART_PAUSE_MINUTES
+        private const val KEY_LEGACY_SOFT_PAUSE_MINUTES = "soft_pause_minutes"
+        const val KEY_AUTO_STOP_MINUTES = MotionConfig.KEY_AUTO_STOP_MINUTES
+
+        const val MIN_EDGE_PILL_SIZE = MotionConfig.MIN_EDGE_PILL_SIZE
+        const val MAX_EDGE_PILL_SIZE = MotionConfig.MAX_EDGE_PILL_SIZE
+        const val DEFAULT_EDGE_PILL_SIZE = 100
+
+        const val MIN_EDGE_PILL_OPACITY = MotionConfig.MIN_EDGE_PILL_OPACITY
+        const val MAX_EDGE_PILL_OPACITY = MotionConfig.MAX_EDGE_PILL_OPACITY
+        const val DEFAULT_EDGE_PILL_OPACITY = MotionConfig.DEFAULT_EDGE_PILL_OPACITY
+
+        const val MIN_SOFT_PAUSE_MINUTES = MotionConfig.MIN_SMART_PAUSE_MINUTES
+        const val MAX_SOFT_PAUSE_MINUTES = MotionConfig.MAX_SMART_PAUSE_MINUTES
+        const val DEFAULT_SOFT_PAUSE_MINUTES = MotionConfig.DEFAULT_SMART_PAUSE_MINUTES
+
+        const val MIN_AUTO_STOP_MINUTES = MotionConfig.MIN_AUTO_STOP_MINUTES
+        const val MAX_AUTO_STOP_MINUTES = MotionConfig.MAX_AUTO_STOP_MINUTES
+        const val DEFAULT_AUTO_STOP_MINUTES = 15
+
         const val AREA_SIDES = MotionConfig.AREA_SIDES
         const val AREA_FULL = MotionConfig.AREA_FULL
 
@@ -577,6 +608,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         const val DENSITY_NORMAL = MotionConfig.DENSITY_NORMAL
         const val DENSITY_HIGH = MotionConfig.DENSITY_HIGH
 
+        const val PATTERN_STANDARD = MotionConfig.PATTERN_STANDARD
         const val PATTERN_DYNAMIC = MotionConfig.PATTERN_DYNAMIC
         const val PATTERN_RAINDROP = MotionConfig.PATTERN_RAINDROP
 
@@ -599,11 +631,24 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private enum class GpsMode { STANDBY, IDLE, ACTIVE }
     private enum class SensorMode { LINEAR_PRIMARY, PROBE_DUAL, ACCEL_FALLBACK }
 
+    private data class AppliedSnapshot(
+        val settings: MotionConfig.MotionSettings?,
+        val manualPaused: Boolean,
+        val autoStopEnabled: Boolean,
+        val softPauseMinutes: Int,
+        val autoStopMinutes: Int,
+        val edgePillSizePercent: Int,
+        val edgePillOpacityPercent: Int,
+        val wantLoc: Boolean
+    )
+
     private lateinit var windowManager: WindowManager
     private lateinit var sensorManager: SensorManager
+    private var displayManager: DisplayManager? = null
     private var locationManager: LocationManager? = null
     private var choreographer: Choreographer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val tripIoExecutor = Executors.newSingleThreadExecutor()
 
     private var overlayView: MotionCanvasView? = null
     private var pillView: EdgeSpeedPillView? = null
@@ -613,6 +658,13 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private var settings: MotionConfig.MotionSettings? = null
     private var smartPauseEnabled = true
     private var autoStartEnabled = false
+    private var autoStopEnabled = true
+    private var softPauseMinutes = DEFAULT_SOFT_PAUSE_MINUTES
+    private var autoStopMinutes = DEFAULT_AUTO_STOP_MINUTES
+    private var edgePillSizePercent = DEFAULT_EDGE_PILL_SIZE
+    private var edgePillOpacityPercent = DEFAULT_EDGE_PILL_OPACITY
+    private var lastAppliedSnapshot: AppliedSnapshot? = null
+    private var lastNotifKey: String? = null
 
     private var isScreenInteractive = true
     private var manualPaused = false
@@ -696,7 +748,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private val smartPauseRunnable = object : Runnable {
         override fun run() {
-            if (serviceDestroyed) return
+            if (serviceDestroyed || !isScreenInteractive) return
             checkSmartPause()
             mainHandler.postDelayed(this, SMART_CHECK_MS)
         }
@@ -704,24 +756,28 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private val gpsTickRunnable = object : Runnable {
         override fun run() {
-            if (serviceDestroyed) return
+            if (serviceDestroyed || !isScreenInteractive) return
             val s = settings
-            if (s != null && s.gpsMasterEnabled && hasLocationPermission() && !manualPaused) {
+            if (s != null && wantsAnyGpsFeature(s) && canTrackGps() && !manualPaused && !softPaused) {
                 val nowElapsed = SystemClock.elapsedRealtime()
                 val accelMoving = (nowElapsed - lastAccelMotionElapsedMs) <= ACCEL_TUNNEL_ACTIVE_WINDOW_MS
                 val sample = gpsFilter.evaluate(nowElapsed, accelMoving)
                 smoothedSpeedKmh = sample.speedKmh
-                if (sample.hasFix && sample.speedKmh >= 4f) {
+                // Jaga kendaraan tetap "hidup" (tahan Smart Pause, Auto-Stop & downshift GPS saat melaju / tunnel hold)
+                if (gpsFilter.isKeepingVehicleAlive(sample)) {
                     lastMovementElapsedMs = nowElapsed
+                    lastMotionElapsedMs = nowElapsed
                 }
-                val stale = !sample.hasFix || sample.isTunnelHold
-                pillView?.updateSpeed(sample.speedKmh.roundToInt(), stale = stale)
+                if (s.effectiveEdgePill) {
+                    val stale = !sample.hasFix || sample.isTunnelHold
+                    pillView?.updateSpeed(sample.speedKmh.roundToInt(), stale = stale)
+                }
 
                 val record = tripEngine.onGpsSample(
                     sample = sample,
                     gpsAccelTrendMs2 = gpsFilter.gpsAccelTrendMs2,
                     presetId = s.preset,
-                    enabled = true,
+                    enabled = s.effectiveSmoothness,
                     nowWallMs = System.currentTimeMillis(),
                     nowElapsedMs = nowElapsed
                 )
@@ -735,19 +791,31 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (serviceDestroyed) return
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     isScreenInteractive = false
+                    mainHandler.removeCallbacks(smartPauseRunnable)
+                    mainHandler.removeCallbacks(gpsTickRunnable)
                     stopFrameLoop()
                     unregisterSensors()
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     isScreenInteractive = true
-                    if (!manualPaused && !softPaused) {
-                        lastMotionElapsedMs = SystemClock.elapsedRealtime()
-                        registerSensors(fast = true)
+                    if (!manualPaused) {
+                        if (softPaused) {
+                            // Daftarkan ulang wake sensor biar nggak nyangkut tidur permanen
+                            registerSensors(fast = false)
+                        } else {
+                            lastMotionElapsedMs = SystemClock.elapsedRealtime()
+                            registerSensors(fast = true)
+                            overlayView?.setFadeAlpha(1f)
+                            restartGpsTick()
+                        }
+                        updateGpsSubscription(force = false)
                         syncRenderLoop()
                     }
+                    restartSmartPauseCheck()
                 }
             }
         }
@@ -755,7 +823,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private val styleReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            applyUpdatedStyle()
+            if (!serviceDestroyed) applyUpdatedStyle()
         }
     }
 
@@ -766,8 +834,12 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         locationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         choreographer = Choreographer.getInstance()
+
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        isScreenInteractive = pm?.isInteractive ?: true
 
         linearAccelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
         accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -801,6 +873,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         styleReceiverRegistered = true
 
         createNotificationChannel()
+        cancelAutoStopNotification()
         reloadSettings()
         startForegroundCompat(force = true)
 
@@ -821,6 +894,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             stopSelf()
             return
         }
+        lastAppliedSnapshot = buildCurrentSnapshot()
 
         lastMotionElapsedMs = SystemClock.elapsedRealtime()
         if (!manualPaused && isScreenInteractive) {
@@ -828,13 +902,13 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             overlayView?.setFadeAlpha(1f)
             syncRenderLoop()
         } else {
-            registerSensors(fast = false)
+            unregisterSensors()
             overlayView?.setFadeAlpha(0f)
         }
 
         updateGpsSubscription(force = true)
         restartGpsTick()
-        mainHandler.postDelayed(smartPauseRunnable, SMART_CHECK_MS)
+        restartSmartPauseCheck()
         MotionTileService.requestSync(this)
     }
 
@@ -843,7 +917,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         when (intent?.action) {
             MotionConfig.ACTION_STOP_SERVICE -> {
                 stoppedExplicitly = true
-                flushActiveTripSync()
+                flushActiveTrip(waitForWrite = true)
                 setServiceEnabledPref(false)
                 prefs.edit().putBoolean(KEY_PAUSED, false).apply()
                 stopForegroundCompat()
@@ -856,22 +930,30 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 prefs.edit().putBoolean(KEY_PAUSED, manualPaused).apply()
                 if (manualPaused) {
                     resetVelocity()
-                    flushActiveTripSync()
+                    flushActiveTrip(waitForWrite = false)
                     gpsFilter.reset()
-                    registerSensors(fast = false)
+                    smoothedSpeedKmh = 0f
+                    pillView?.updateSpeed(0, stale = true)
+                    mainHandler.removeCallbacks(gpsTickRunnable)
+                    unregisterSensors()
                     animateFadeTo(0f)
                 } else {
+                    cancelAutoStopNotification()
                     softPaused = false
                     isSettled = false
                     lastMotionElapsedMs = SystemClock.elapsedRealtime()
                     if (isScreenInteractive) {
                         registerSensors(fast = true)
+                    } else {
+                        unregisterSensors()
                     }
                     animateFadeTo(1f)
                 }
+                lastAppliedSnapshot = buildCurrentSnapshot()
                 updatePillVisibility()
                 updateGpsSubscription(force = true)
                 restartGpsTick()
+                restartSmartPauseCheck()
                 syncRenderLoop()
                 updateNotification()
                 MotionTileService.requestSync(this)
@@ -882,8 +964,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 return START_STICKY
             }
             null -> {
-                val enabled = prefs.getBoolean(KEY_SERVICE_ENABLED, false)
-                if (!enabled) {
+                val enabled = safeGetBoolean(prefs, KEY_SERVICE_ENABLED, false)
+                if (!enabled || !Settings.canDrawOverlays(this)) {
                     stopForegroundCompat()
                     stopSelf()
                     return START_NOT_STICKY
@@ -892,6 +974,14 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 return START_STICKY
             }
             else -> {
+                if (!Settings.canDrawOverlays(this)) {
+                    stoppedExplicitly = true
+                    setServiceEnabledPref(false)
+                    stopForegroundCompat()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                cancelAutoStopNotification()
                 manualPaused = false
                 softPaused = false
                 isPaused = false
@@ -902,27 +992,62 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                     .putBoolean(KEY_PAUSED, false)
                     .apply()
                 applyUpdatedStyle()
-                if (isScreenInteractive) registerSensors(fast = true)
-                animateFadeTo(1f)
+                if (isScreenInteractive) {
+                    registerSensors(fast = true)
+                    animateFadeTo(1f)
+                } else {
+                    unregisterSensors()
+                }
+                updatePillVisibility()
+                updateGpsSubscription(force = true)
+                restartGpsTick()
+                restartSmartPauseCheck()
+                syncRenderLoop()
+                updateNotification()
                 MotionTileService.requestSync(this)
                 return START_STICKY
             }
         }
     }
 
-    private fun applyUpdatedStyle() {
-        val prevGpsEnabled = settings?.gpsMasterEnabled == true
-        reloadSettings()
-        val nowGpsEnabled = settings?.gpsMasterEnabled == true
+    // Opsi A (Master Gate): effective* sudah otomatis false saat GPS Master nonaktif
+    private fun wantsAnyGpsFeature(s: MotionConfig.MotionSettings): Boolean =
+        s.effectiveEdgePill || s.effectiveSmoothness || s.effectiveAutoStart
 
-        if (prevGpsEnabled && !nowGpsEnabled) {
-            flushActiveTripSync()
+    private fun buildCurrentSnapshot(): AppliedSnapshot {
+        val wantLoc = settings?.let { wantsAnyGpsFeature(it) } == true && hasLocationPermission()
+        return AppliedSnapshot(
+            settings = settings,
+            manualPaused = manualPaused,
+            autoStopEnabled = autoStopEnabled,
+            softPauseMinutes = softPauseMinutes,
+            autoStopMinutes = autoStopMinutes,
+            edgePillSizePercent = edgePillSizePercent,
+            edgePillOpacityPercent = edgePillOpacityPercent,
+            wantLoc = wantLoc
+        )
+    }
+
+    private fun applyUpdatedStyle() {
+        val prevSmoothness = settings?.effectiveSmoothness == true
+        val prevWantsGps = settings?.let { wantsAnyGpsFeature(it) } == true
+        reloadSettings()
+        val nextSnapshot = buildCurrentSnapshot()
+        if (nextSnapshot == lastAppliedSnapshot) return
+        lastAppliedSnapshot = nextSnapshot
+
+        val nowSmoothness = settings?.effectiveSmoothness == true
+        val nowWantsGps = settings?.let { wantsAnyGpsFeature(it) } == true
+        if (prevSmoothness && !nowSmoothness) {
+            flushActiveTrip(waitForWrite = false)
+        }
+        if (prevWantsGps && !nowWantsGps) {
             gpsFilter.reset()
             smoothedSpeedKmh = 0f
-            pillView?.updateSpeed(0, stale = false)
+            pillView?.updateSpeed(0, stale = true)
         }
 
-        val wantLoc = nowGpsEnabled && hasLocationPermission()
+        val wantLoc = nextSnapshot.wantLoc
         if (wantLoc != activeFgsWithLocation) {
             startForegroundCompat(force = true)
         }
@@ -937,26 +1062,38 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         if (!manualPaused && softPaused) {
             exitSoftPause()
         } else {
-            lastMotionElapsedMs = SystemClock.elapsedRealtime()
+            if (isScreenInteractive && !manualPaused) {
+                lastMotionElapsedMs = SystemClock.elapsedRealtime()
+            }
             settings?.let { s ->
-                overlayView?.updateMotion(
-                    offsetX = scrollX,
-                    offsetY = scrollY,
-                    dxPx = 0f,
-                    dyPx = 0f,
-                    vxPx = velX,
-                    vyPx = velY,
-                    dtSec = 0.016f,
-                    motionEnergy = motionEnergy,
-                    angle = shapeAngle,
-                    phase = dynamicPhase,
-                    s = s
-                )
+                when (s.pattern) {
+                    MotionConfig.PATTERN_STANDARD -> {
+                        overlayView?.refreshStandard(s)
+                    }
+                    MotionConfig.PATTERN_RAINDROP -> {
+                        overlayView?.invalidate()
+                    }
+                    else -> {
+                        overlayView?.updateMotion(
+                            offsetX = scrollX,
+                            offsetY = scrollY,
+                            dxPx = 0f,
+                            dyPx = 0f,
+                            vxPx = velX,
+                            vyPx = velY,
+                            dtSec = 0.016f,
+                            motionEnergy = motionEnergy,
+                            angle = shapeAngle,
+                            phase = dynamicPhase,
+                            s = s
+                        )
+                    }
+                }
             }
         }
 
         updatePillAppearance()
-        updateGpsSubscription(force = false)
+        updateGpsSubscription(force = true)
         restartGpsTick()
         syncRenderLoop()
         updateNotification()
@@ -971,6 +1108,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         overlayView?.onScreenSizeChanged(screenW, screenH, density, isLandscape)
         overlayView?.requestApplyInsets()
         updatePillPosition()
+        if (!manualPaused && !softPaused && isScreenInteractive) {
+            val s = settings
+            if (s != null && s.pattern == MotionConfig.PATTERN_STANDARD) {
+                overlayView?.refreshStandard(s)
+            } else {
+                overlayView?.invalidate()
+            }
+            syncRenderLoop()
+        }
     }
 
     override fun onDestroy() {
@@ -982,7 +1128,13 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         stopFrameLoop()
         unregisterSensors()
         stopGpsUpdates()
-        flushActiveTripSync()
+        flushActiveTrip(waitForWrite = true)
+        tripIoExecutor.shutdown()
+        try {
+            tripIoExecutor.awaitTermination(300L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         if (stoppedExplicitly) {
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -1005,6 +1157,23 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun safeGetBoolean(prefs: SharedPreferences, key: String, default: Boolean): Boolean {
+        return try {
+            prefs.getBoolean(key, default)
+        } catch (_: ClassCastException) {
+            when (val raw = prefs.all[key]) {
+                is Boolean -> raw
+                is Number -> raw.toInt() != 0
+                is String -> when (raw.trim().lowercase(Locale.ROOT)) {
+                    "true", "1" -> true
+                    "false", "0" -> false
+                    else -> default
+                }
+                else -> default
+            }
+        }
+    }
+
     private fun setServiceEnabledPref(enabled: Boolean) {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
@@ -1014,12 +1183,31 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private fun reloadSettings() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        // Jaga migrasi key lama kalau user start langsung dari Quick Settings Tile sebelum buka MainActivity
+        if (!prefs.contains(MotionConfig.KEY_SMART_PAUSE_MINUTES) &&
+            prefs.contains(KEY_LEGACY_SOFT_PAUSE_MINUTES)
+        ) {
+            val legacyMin = MotionConfig.safeGetInt(
+                prefs,
+                KEY_LEGACY_SOFT_PAUSE_MINUTES,
+                DEFAULT_SOFT_PAUSE_MINUTES
+            ).coerceIn(MIN_SOFT_PAUSE_MINUTES, MAX_SOFT_PAUSE_MINUTES)
+            prefs.edit()
+                .putInt(MotionConfig.KEY_SMART_PAUSE_MINUTES, legacyMin)
+                .remove(KEY_LEGACY_SOFT_PAUSE_MINUTES)
+                .apply()
+        }
         val loaded = MotionConfig.loadAndMigrate(prefs)
         settings = loaded
-        manualPaused = prefs.getBoolean(KEY_PAUSED, false)
+        manualPaused = safeGetBoolean(prefs, KEY_PAUSED, false)
         isPaused = manualPaused
         smartPauseEnabled = loaded.smartPauseEnabled
-        autoStartEnabled = loaded.gpsMasterEnabled
+        autoStartEnabled = loaded.effectiveAutoStart
+        autoStopEnabled = loaded.autoStopEnabled
+        softPauseMinutes = loaded.smartPauseMinutes.coerceIn(MIN_SOFT_PAUSE_MINUTES, MAX_SOFT_PAUSE_MINUTES)
+        autoStopMinutes = loaded.autoStopMinutes.coerceIn(MIN_AUTO_STOP_MINUTES, MAX_AUTO_STOP_MINUTES)
+        edgePillSizePercent = loaded.edgePillSize.coerceIn(MIN_EDGE_PILL_SIZE, MAX_EDGE_PILL_SIZE)
+        edgePillOpacityPercent = loaded.edgePillOpacity.coerceIn(MIN_EDGE_PILL_OPACITY, MAX_EDGE_PILL_OPACITY)
     }
 
     private fun updateMetrics() {
@@ -1041,8 +1229,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private fun resolveMaxRefreshRate(): Float {
         return try {
-            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-            val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val disp = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
             val maxMode = disp?.supportedModes?.maxOfOrNull { it.refreshRate } ?: 0f
             val current = disp?.refreshRate ?: 60f
             maxOf(maxMode, current).coerceIn(60f, 120f)
@@ -1055,11 +1242,22 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val viewDisp = overlayView?.display
         if (viewDisp != null) return viewDisp.rotation
         return try {
-            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-            dm.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+            displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
         } catch (_: Throwable) {
             Surface.ROTATION_0
         }
+    }
+
+    private fun pillTargetHeightPx(): Int =
+        (42f * density * (edgePillSizePercent / 100f)).roundToInt().coerceAtLeast(1)
+
+    private fun clampedPillY(rawY: Int): Int {
+        val minY = (screenH * MotionConfig.MIN_EDGE_PILL_Y / 100f).roundToInt()
+        val maxY = minOf(
+            (screenH * MotionConfig.MAX_EDGE_PILL_Y / 100f).roundToInt(),
+            (screenH - pillTargetHeightPx() - (8f * density).roundToInt()).coerceAtLeast(minY)
+        )
+        return rawY.coerceIn(minY, maxY)
     }
 
     private fun setupOverlayViews() {
@@ -1116,7 +1314,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         ).apply {
             gravity = Gravity.TOP or if (s.edgePillSide == MotionConfig.EDGE_PILL_LEFT) Gravity.START else Gravity.END
             x = (10 * density).roundToInt()
-            y = ((screenH * s.edgePillYPercent) / 100f).roundToInt()
+            y = clampedPillY(((screenH * s.edgePillYPercent) / 100f).roundToInt())
         }
 
         val pill = EdgeSpeedPillView(this, density).apply {
@@ -1151,7 +1349,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         var initialY = 0
         var initialTouchY = 0f
         var moved = false
-        return View.OnTouchListener { _, event ->
+        return View.OnTouchListener { v, event ->
             val params = pillParams ?: return@OnTouchListener false
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
@@ -1163,9 +1361,17 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 MotionEvent.ACTION_MOVE -> {
                     val dy = event.rawY - initialTouchY
                     if (abs(dy) > 6 * density) moved = true
-                    val minY = (screenH * MotionConfig.MIN_EDGE_PILL_Y / 100f).roundToInt()
-                    val maxY = (screenH * MotionConfig.MAX_EDGE_PILL_Y / 100f).roundToInt()
-                    params.y = (initialY + dy.roundToInt()).coerceIn(minY, maxY)
+                    params.y = clampedPillY(initialY + dy.roundToInt())
+                    pillView?.let {
+                        try {
+                            if (it.isAttachedToWindow) windowManager.updateViewLayout(it, params)
+                        } catch (_: Exception) {}
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    params.y = initialY
+                    moved = false
                     pillView?.let {
                         try {
                             if (it.isAttachedToWindow) windowManager.updateViewLayout(it, params)
@@ -1183,7 +1389,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                             .putInt(MotionConfig.KEY_EDGE_PILL_Y_PERCENT, newPercent)
                             .apply()
                         reloadSettings()
+                        lastAppliedSnapshot = buildCurrentSnapshot()
                     } else {
+                        v.performClick()
                         try {
                             val launchIntent = Intent(this, MainActivity::class.java).apply {
                                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -1204,7 +1412,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val view = pillView ?: return
         params.gravity = Gravity.TOP or if (s.edgePillSide == MotionConfig.EDGE_PILL_LEFT) Gravity.START else Gravity.END
         params.x = (10 * density).roundToInt()
-        params.y = ((screenH * s.edgePillYPercent) / 100f).roundToInt()
+        params.y = clampedPillY(((screenH * s.edgePillYPercent) / 100f).roundToInt())
         try {
             if (view.isAttachedToWindow) windowManager.updateViewLayout(view, params)
         } catch (_: Exception) {}
@@ -1212,14 +1420,14 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private fun updatePillAppearance() {
         val s = settings ?: return
-        pillView?.updateStyle(s.dotColor)
+        pillView?.updateStyle(s.dotColor, edgePillSizePercent, edgePillOpacityPercent)
         updatePillPosition()
         updatePillVisibility()
     }
 
     private fun updatePillVisibility() {
         val s = settings ?: return
-        val shouldShow = s.gpsMasterEnabled && s.edgePillEnabled && !manualPaused && !softPaused
+        val shouldShow = s.effectiveEdgePill && !manualPaused && !softPaused
         pillView?.visibility = if (shouldShow) View.VISIBLE else View.GONE
     }
 
@@ -1244,7 +1452,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         currentSensorDelay = targetDelay
 
         if (!fast) {
-            // Mode hemat daya (soft/manual pause): pantau gerakan ringan untuk auto-wake
+            // Mode hemat daya (soft pause): pantau gerakan ringan untuk auto-wake
             val wakeSensor = if (sensorMode == SensorMode.ACCEL_FALLBACK) accelSensor else (linearAccelSensor ?: accelSensor)
             wakeSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
             latestYaw = 0f
@@ -1313,7 +1521,12 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         } catch (_: Exception) {}
     }
 
-    private fun processLinearAccel(rawAxIn: Float, rawAyIn: Float, rawAzIn: Float) {
+    private fun processLinearAccel(
+        rawAxIn: Float,
+        rawAyIn: Float,
+        rawAzIn: Float,
+        sensorTimestampNs: Long = 0L
+    ) {
         if (!rawAxIn.isFinite() || !rawAyIn.isFinite() || !rawAzIn.isFinite()) return
 
         if (sensorMode == SensorMode.PROBE_DUAL && !linearConfirmed && !switchPending) {
@@ -1350,14 +1563,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
 
         val s = settings ?: return
-        if (s.gpsMasterEnabled && !manualPaused) {
+        if (s.effectiveSmoothness && !manualPaused && !softPaused) {
             val activeYaw = if ((nowUptime - lastGyroMs) < 300L) latestYaw else 0f
             tripEngine.onSensorSample(
                 linearAx = rotAx,
                 linearAy = rotAy,
                 yawRadSec = activeYaw,
                 gpsAccelTrendMs2 = gpsFilter.gpsAccelTrendMs2,
-                nowElapsedMs = nowElapsed
+                nowElapsedMs = nowElapsed,
+                sensorTimestampNs = sensorTimestampNs
             )
         }
 
@@ -1447,7 +1661,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 val ax = event.values.getOrNull(0) ?: return
                 val ay = event.values.getOrNull(1) ?: return
                 val az = event.values.getOrNull(2) ?: 0f
-                processLinearAccel(ax, ay, az)
+                processLinearAccel(ax, ay, az, event.timestamp)
             }
             Sensor.TYPE_ACCELEROMETER -> {
                 val ex = event.values.getOrNull(0) ?: return
@@ -1491,7 +1705,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                             gravity[2] = ez
                             gravityInitialized = true
                             hasGravity = true
-                            processLinearAccel(0f, 0f, 0f)
+                            processLinearAccel(0f, 0f, 0f, event.timestamp)
                         } else {
                             // Time-constant 1.0s menjaga manuver belok/rem mulus sambil membuang drift gravitasi
                             val alpha = exp(-dt / 1.0f)
@@ -1499,7 +1713,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                             gravity[1] = alpha * gravity[1] + (1f - alpha) * ey
                             gravity[2] = alpha * gravity[2] + (1f - alpha) * ez
                             hasGravity = true
-                            processLinearAccel(ex - gravity[0], ey - gravity[1], ez - gravity[2])
+                            processLinearAccel(ex - gravity[0], ey - gravity[1], ez - gravity[2], event.timestamp)
                         }
                     }
                     SensorMode.LINEAR_PRIMARY -> Unit
@@ -1520,24 +1734,44 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             ) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun canTrackGps(): Boolean {
+        if (!hasLocationPermission()) return false
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || activeFgsWithLocation
+    }
+
+    private fun isGpsProviderEnabled(): Boolean {
+        return try {
+            locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun restartGpsTick() {
         mainHandler.removeCallbacks(gpsTickRunnable)
         val s = settings ?: return
-        if (s.gpsMasterEnabled && hasLocationPermission() && !manualPaused) {
+        if (wantsAnyGpsFeature(s) && canTrackGps() && !manualPaused && !softPaused && isScreenInteractive) {
             mainHandler.postDelayed(gpsTickRunnable, GPS_TICK_MS)
+        }
+    }
+
+    private fun restartSmartPauseCheck() {
+        mainHandler.removeCallbacks(smartPauseRunnable)
+        if (!serviceDestroyed && isScreenInteractive && !manualPaused) {
+            mainHandler.postDelayed(smartPauseRunnable, SMART_CHECK_MS)
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun updateGpsSubscription(force: Boolean) {
         val s = settings ?: return
-        if (!hasLocationPermission()) {
+        if (!canTrackGps()) {
             stopGpsUpdates()
             currentGpsMode = null
             return
         }
 
-        val activeTracking = s.gpsMasterEnabled && !manualPaused && !softPaused
+        val activeTracking = wantsAnyGpsFeature(s) && !manualPaused && !softPaused
         // Hormati jeda manual: auto-start hanya membangunkan dari soft pause otomatis
         val passiveWake = autoStartEnabled && softPaused && !manualPaused
         if (!activeTracking && !passiveWake) {
@@ -1575,9 +1809,13 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                     Looper.getMainLooper()
                 )
                 isGpsMonitoring = true
+            } else {
+                currentGpsMode = null
             }
         } catch (_: SecurityException) {
+            currentGpsMode = null
         } catch (_: Exception) {
+            currentGpsMode = null
         }
     }
 
@@ -1590,64 +1828,119 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     }
 
     override fun onLocationChanged(location: Location) {
+        if (!canTrackGps()) return
         val nowElapsed = SystemClock.elapsedRealtime()
         val sample = gpsFilter.onLocation(location, nowElapsed) ?: return
         smoothedSpeedKmh = sample.speedKmh
 
-        if (sample.hasFix && sample.speedKmh >= 4f) {
+        if (gpsFilter.isKeepingVehicleAlive(sample)) {
             lastMovementElapsedMs = nowElapsed
+            if (!softPaused) {
+                lastMotionElapsedMs = nowElapsed
+            }
         }
 
+        var wokeFromSoftPause = false
         // Hanya bangunkan otomatis dari soft pause; jeda manual user tetap dihormati
         if (autoStartEnabled && softPaused && !manualPaused &&
             sample.hasFix && sample.speedKmh >= MotionConfig.GPS_AUTO_START_KMH
         ) {
+            wokeFromSoftPause = true
             exitSoftPause()
             MotionTileService.requestSync(this)
         }
 
         val s = settings ?: return
-        if (s.gpsMasterEnabled && !manualPaused) {
-            val stale = !sample.hasFix || sample.isTunnelHold
-            pillView?.updateSpeed(sample.speedKmh.roundToInt(), stale = stale)
+        if (!manualPaused && wantsAnyGpsFeature(s)) {
+            if (s.effectiveEdgePill && !softPaused) {
+                val stale = !sample.hasFix || sample.isTunnelHold
+                pillView?.updateSpeed(sample.speedKmh.roundToInt(), stale = stale)
+            }
             val record = tripEngine.onGpsSample(
                 sample = sample,
                 gpsAccelTrendMs2 = gpsFilter.gpsAccelTrendMs2,
                 presetId = s.preset,
-                enabled = true,
+                enabled = s.effectiveSmoothness,
                 nowWallMs = System.currentTimeMillis(),
                 nowElapsedMs = nowElapsed
             )
             if (record != null) saveTripRecordAsync(record)
         }
 
-        updateGpsSubscription(force = false)
+        if (!wokeFromSoftPause) {
+            updateGpsSubscription(force = false)
+        }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
-    override fun onProviderEnabled(provider: String) = Unit
-    override fun onProviderDisabled(provider: String) = Unit
+
+    override fun onProviderEnabled(provider: String) {
+        if (serviceDestroyed || provider != LocationManager.GPS_PROVIDER) return
+        updateGpsSubscription(force = true)
+        restartGpsTick()
+        updateNotification()
+    }
+
+    override fun onProviderDisabled(provider: String) {
+        if (serviceDestroyed || provider != LocationManager.GPS_PROVIDER) return
+        stopGpsUpdates()
+        currentGpsMode = null
+        gpsFilter.reset()
+        smoothedSpeedKmh = 0f
+        pillView?.updateSpeed(0, stale = true)
+        updateNotification()
+    }
+
+    private fun notifyTripHistoryUpdated(appCtx: Context) {
+        try {
+            val intent = Intent(MotionConfig.ACTION_TRIP_HISTORY_UPDATED).apply {
+                setPackage(appCtx.packageName)
+            }
+            appCtx.sendBroadcast(intent)
+        } catch (_: Throwable) {}
+    }
 
     private fun saveTripRecordAsync(record: TripRecord) {
         val appCtx = applicationContext
-        Thread {
-            try {
-                TripHistoryStore.saveRecord(appCtx, record)
-            } catch (_: Throwable) {}
-        }.start()
+        if (tripIoExecutor.isShutdown) return
+        try {
+            tripIoExecutor.execute {
+                try {
+                    TripHistoryStore.saveRecord(appCtx, record)
+                    notifyTripHistoryUpdated(appCtx)
+                } catch (_: Throwable) {}
+            }
+        } catch (_: RejectedExecutionException) {}
     }
 
-    private fun flushActiveTripSync() {
+    private fun flushActiveTrip(waitForWrite: Boolean) {
         val preset = settings?.preset ?: MotionConfig.PRESET_CAR_MOTO
         val record = tripEngine.flushIfEligible(
             presetId = preset,
             nowWallMs = System.currentTimeMillis(),
             nowElapsedMs = SystemClock.elapsedRealtime()
-        )
-        if (record != null) {
+        ) ?: return
+
+        val appCtx = applicationContext
+        if (!tripIoExecutor.isShutdown) {
             try {
-                TripHistoryStore.saveRecord(applicationContext, record)
+                val future = tripIoExecutor.submit {
+                    try {
+                        TripHistoryStore.saveRecord(appCtx, record)
+                        notifyTripHistoryUpdated(appCtx)
+                    } catch (_: Throwable) {}
+                }
+                if (waitForWrite) {
+                    try {
+                        future.get(400L, TimeUnit.MILLISECONDS)
+                    } catch (_: Throwable) {}
+                }
+            } catch (_: RejectedExecutionException) {}
+        } else if (waitForWrite) {
+            try {
+                TripHistoryStore.saveRecord(appCtx, record)
+                notifyTripHistoryUpdated(appCtx)
             } catch (_: Throwable) {}
         }
     }
@@ -1663,15 +1956,30 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         velX = 0f
         velY = 0f
         motionEnergy = 0f
+        shapeAngle = 0f
         overlayView?.resetExtrude()
     }
 
     private fun checkSmartPause() {
-        if (!smartPauseEnabled || manualPaused) return
-        val idleMs = SystemClock.elapsedRealtime() - lastMotionElapsedMs
-        if (idleMs >= AUTO_STOP_MS && !autoStartEnabled) {
+        if (manualPaused || !isScreenInteractive || serviceDestroyed) return
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val s = settings
+        if (!softPaused && s != null && wantsAnyGpsFeature(s) && canTrackGps() && isGpsProviderEnabled()) {
+            val accelMoving = (nowElapsed - lastAccelMotionElapsedMs) <= ACCEL_TUNNEL_ACTIVE_WINDOW_MS
+            val currentSample = gpsFilter.evaluate(nowElapsed, accelMoving)
+            if (gpsFilter.isKeepingVehicleAlive(currentSample)) {
+                lastMotionElapsedMs = nowElapsed
+                lastMovementElapsedMs = nowElapsed
+                return
+            }
+        }
+        val idleMs = nowElapsed - lastMotionElapsedMs
+        val softPauseMs = softPauseMinutes * 60L * 1000L
+        val autoStopMs = autoStopMinutes * 60L * 1000L
+        val gpsCanWake = autoStartEnabled && canTrackGps() && isGpsProviderEnabled()
+        if (autoStopEnabled && !gpsCanWake && idleMs >= autoStopMs) {
             stoppedExplicitly = true
-            flushActiveTripSync()
+            flushActiveTrip(waitForWrite = true)
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_SERVICE_ENABLED, false)
@@ -1680,14 +1988,16 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             postAutoStopNotification()
             stopForegroundCompat()
             stopSelf()
-        } else if (idleMs >= SOFT_PAUSE_MS && !softPaused) {
+        } else if (smartPauseEnabled && idleMs >= softPauseMs && !softPaused) {
             enterSoftPause()
         }
     }
 
     private fun enterSoftPause() {
+        if (manualPaused || softPaused) return
         softPaused = true
         resetVelocity()
+        mainHandler.removeCallbacks(gpsTickRunnable)
         if (isScreenInteractive) registerSensors(fast = false)
         updatePillVisibility()
         updateGpsSubscription(force = false)
@@ -1697,6 +2007,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     }
 
     private fun exitSoftPause() {
+        if (manualPaused) return
         softPaused = false
         lastMotionElapsedMs = SystemClock.elapsedRealtime()
         isSettled = false
@@ -1758,7 +2069,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private fun stepFrame(frameTimeNanos: Long) {
         val view = overlayView
         val s = settings
-        if (!isRunningFrameLoop || manualPaused || softPaused || !isScreenInteractive || view == null || s == null) {
+        if (serviceDestroyed || !isRunningFrameLoop || manualPaused || softPaused || !isScreenInteractive || view == null || s == null) {
             stopFrameLoop()
             return
         }
@@ -1809,6 +2120,12 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             lastMotionElapsedMs = SystemClock.elapsedRealtime()
         }
 
+        val targetEnergy = (effMag / 2.6f).coerceIn(0f, 1f)
+        val energySpeed = if (targetEnergy > motionEnergy) 14f else 7.5f
+        motionEnergy = (motionEnergy + (dtSec * energySpeed).coerceAtMost(1f) * (targetEnergy - motionEnergy))
+            .finiteOrZero()
+            .coerceIn(0f, 1f)
+
         // Fisika inersia konsisten: percepatan +X -> titik kiri (-dx), +Y -> titik turun (+dy), yaw -> selaras
         val maxVelPx = (tuning.maxSpeedDp * density * sensScale.coerceIn(0.6f, 1.8f)).coerceAtLeast(10f)
         if (effAx != 0f || effYaw != 0f) {
@@ -1818,8 +2135,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             isSettled = false
         }
         velX = (velX.finiteOrZero() * exp(-tuning.dampingX * dtSec)).coerceIn(-maxVelPx, maxVelPx)
-        val dxPx = velX * dtSec
-        scrollX = wrapModulo(scrollX + dxPx, view.getTileW())
+        if (effAx == 0f && effYaw == 0f && abs(velX) < 0.6f * density) velX = 0f
 
         if (effAy != 0f) {
             val ayTerm = effAy * tuning.gainYDp * tuning.longitudinalGainScale
@@ -1827,7 +2143,43 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             isSettled = false
         }
         velY = (velY.finiteOrZero() * exp(-tuning.dampingY * dtSec)).coerceIn(-maxVelPx * 0.85f, maxVelPx * 0.85f)
+        if (effAy == 0f && abs(velY) < 0.6f * density) velY = 0f
+
+        // Pola Standar: satu sumber kebenaran dengan LiveDotPreviewView (StandardLayout + StandardSpringState)
+        if (s.pattern == MotionConfig.PATTERN_STANDARD) {
+            val targetCalm = if (motionEnergy > 0.05f || abs(velX) > 2f * density || abs(velY) > 2f * density) {
+                1.0f
+            } else {
+                0.90f
+            }
+            view.stepStandard(
+                dtSec = dtSec,
+                inputVxPx = velX,
+                inputVyPx = velY,
+                targetCalmDim = targetCalm,
+                s = s
+            )
+            shapeAngle = view.getStandardTiltDeg()
+            if (effAx == 0f && effAy == 0f && effYaw == 0f &&
+                velX == 0f && velY == 0f &&
+                motionEnergy < 0.004f && !view.isStandardActive()
+            ) {
+                motionEnergy = 0f
+                shapeAngle = 0f
+                if (!isSettled) {
+                    isSettled = true
+                    view.snapStandardRest(s, targetCalm)
+                }
+                stopFrameLoop()
+                return
+            }
+            if (isRunningFrameLoop) choreographer?.postFrameCallback(frameCallback)
+            return
+        }
+
+        val dxPx = velX * dtSec
         val dyPx = velY * dtSec
+        scrollX = wrapModulo(scrollX + dxPx, view.getTileW())
         scrollY = wrapModulo(scrollY + dyPx, view.getTileH())
 
         val speedNormX = velX / (260f * density)
@@ -1837,12 +2189,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             shapeAngle = (shapeAngle + velRot * dtSec) % 360f
             dynamicPhase += dtSec * (1.2f + motionEnergy * 2.2f)
         }
-
-        val targetEnergy = (effMag / 2.6f).coerceIn(0f, 1f)
-        val energySpeed = if (targetEnergy > motionEnergy) 14f else 7.5f
-        motionEnergy = (motionEnergy + (dtSec * energySpeed).coerceAtMost(1f) * (targetEnergy - motionEnergy))
-            .finiteOrZero()
-            .coerceIn(0f, 1f)
 
         if (s.pattern == MotionConfig.PATTERN_RAINDROP) {
             val moving = motionEnergy > 0.02f ||
@@ -1866,9 +2212,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                     s = s
                 )
             } else {
-                // Saat diam penuh tetap ~60Hz halus agar hemat daya di layar 120Hz
                 val calmElapsedNs = frameTimeNanos - lastDrawNanos
-                if (lastDrawNanos == 0L || calmElapsedNs >= 15_500_000L) {
+                if (lastDrawNanos == 0L || calmElapsedNs >= CALM_DRAW_INTERVAL_NS) {
                     val stepDt = if (lastDrawNanos == 0L) {
                         dtSec
                     } else {
@@ -1915,6 +2260,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     }
 
     // --- Notification & Foreground Compatibility (Android 14+) ---
+    private fun currentNotifKey(): String =
+        "$manualPaused|$softPaused|$autoStartEnabled|${canTrackGps()}|${isGpsProviderEnabled()}|${settings?.preset ?: MotionConfig.PRESET_CAR_MOTO}"
+
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -1958,7 +2306,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val presetLabel = MotionConfig.profileById(settings?.preset ?: MotionConfig.PRESET_CAR_MOTO)?.label ?: "Kustom"
         val statusText = when {
             manualPaused -> "Overlay dijeda"
-            softPaused && autoStartEnabled -> "Standby auto-start · menunggu gerak"
+            softPaused && autoStartEnabled && canTrackGps() && isGpsProviderEnabled() ->
+                "Standby auto-start · menunggu gerak"
             softPaused -> "Mode hemat daya (tidak ada gerak)"
             else -> "Overlay aktif · $presetLabel"
         }
@@ -1976,9 +2325,12 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     }
 
     private fun updateNotification() {
+        val key = currentNotifKey()
+        if (key == lastNotifKey) return
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIFICATION_ID, buildNotification())
+            lastNotifKey = key
         } catch (_: SecurityException) {}
     }
 
@@ -1987,7 +2339,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             val notif = NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_menu_compass)
                 .setContentTitle("TenangdiJalan dijeda otomatis")
-                .setContentText("Tidak ada pergerakan terdeteksi selama 15 menit.")
+                .setContentText("Tidak ada pergerakan terdeteksi selama $autoStopMinutes menit.")
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .build()
@@ -1996,10 +2348,18 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         } catch (_: SecurityException) {}
     }
 
+    private fun cancelAutoStopNotification() {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(AUTO_STOP_NOTIF_ID)
+        } catch (_: Exception) {}
+    }
+
     private fun startForegroundCompat(force: Boolean) {
-        val wantLocation = settings?.gpsMasterEnabled == true && hasLocationPermission()
+        val wantLocation = settings?.let { wantsAnyGpsFeature(it) } == true && hasLocationPermission()
         if (!force && wantLocation == activeFgsWithLocation) return
         val notification = buildNotification()
+        val key = currentNotifKey()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val fgsTypes = if (wantLocation) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
@@ -2010,6 +2370,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             try {
                 startForeground(NOTIFICATION_ID, notification, fgsTypes)
                 activeFgsWithLocation = wantLocation
+                lastNotifKey = key
             } catch (_: SecurityException) {
                 try {
                     startForeground(
@@ -2017,6 +2378,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                         notification,
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                     )
+                    lastNotifKey = key
                 } catch (_: Throwable) {}
                 activeFgsWithLocation = false
             } catch (_: Throwable) {
@@ -2026,7 +2388,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             try {
                 startForeground(NOTIFICATION_ID, notification)
                 activeFgsWithLocation = wantLocation
-            } catch (_: Throwable) {}
+                lastNotifKey = key
+            } catch (_: Throwable) {
+                activeFgsWithLocation = false
+            }
         }
     }
 
@@ -2036,7 +2401,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         } catch (_: Throwable) {}
     }
 
-    // --- Canvas View: Sterile Screen + WindowInsets Dim + RintikEngine + Extrude ---
+    // --- Canvas View: WindowInsets + StandardLayout (iOS-style) + RintikEngine + Dinamis + Extrude ---
     private class MotionCanvasView(context: Context) : View(context) {
         private var widthPx = 1080
         private var heightPx = 2400
@@ -2044,6 +2409,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private var landscape = false
 
         private var statusBarTopPx = dp(38f)
+        private var navBarBottomPx = 0f
         private var cutoutLeftPx = 0f
         private var cutoutRightPx = 0f
 
@@ -2056,10 +2422,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         private var activeSettings: MotionConfig.MotionSettings? = null
         private var cachedDensityMode: String = ""
+        private var cachedPattern: String = ""
+        private var lastStandardKey: String = ""
         private var tileW = RaindropLayout.TILE_W_DP * pxPerDp
         private var tileH = RaindropLayout.TILE_H_DP * pxPerDp
         private var tilePoints: List<RaindropLayout.DropPoint> = emptyList()
+        private var standardAnchors: List<StandardLayout.AnchorDot> = emptyList()
 
+        private val standardState = StandardSpringState()
+        private var targetStandardCalm = 0.90f
         private val rintikEngine = RintikEngine(20261220L)
         private val globalExtrude = SmoothExtrudeState()
         private val evalOut = FloatArray(2)
@@ -2086,17 +2457,26 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             setOnApplyWindowInsetsListener { _, insets ->
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val statusBars = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
+                    val navBars = insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())
                     val cutout = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout())
                     statusBarTopPx = maxOf(statusBars.top, cutout.top).toFloat()
-                    cutoutLeftPx = cutout.left.toFloat()
-                    cutoutRightPx = cutout.right.toFloat()
+                    navBarBottomPx = maxOf(navBars.bottom, cutout.bottom).toFloat()
+                    cutoutLeftPx = maxOf(cutout.left, navBars.left).toFloat()
+                    cutoutRightPx = maxOf(cutout.right, navBars.right).toFloat()
                 } else {
                     @Suppress("DEPRECATION")
                     val topBase = insets.systemWindowInsetTop
+                    @Suppress("DEPRECATION")
+                    val bottomBase = insets.systemWindowInsetBottom
+                    @Suppress("DEPRECATION")
+                    val leftBase = insets.systemWindowInsetLeft
+                    @Suppress("DEPRECATION")
+                    val rightBase = insets.systemWindowInsetRight
                     val cutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) insets.displayCutout else null
                     statusBarTopPx = maxOf(topBase, cutout?.safeInsetTop ?: 0).toFloat()
-                    cutoutLeftPx = (cutout?.safeInsetLeft ?: 0).toFloat()
-                    cutoutRightPx = (cutout?.safeInsetRight ?: 0).toFloat()
+                    navBarBottomPx = maxOf(bottomBase, cutout?.safeInsetBottom ?: 0).toFloat()
+                    cutoutLeftPx = maxOf(leftBase, cutout?.safeInsetLeft ?: 0).toFloat()
+                    cutoutRightPx = maxOf(rightBase, cutout?.safeInsetRight ?: 0).toFloat()
                 }
                 rebuildMetrics()
                 insets
@@ -2124,16 +2504,44 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         fun getTileH(): Float = tileH.coerceAtLeast(1f)
         fun getFadeAlpha(): Float = fadeAlpha
 
+        fun getStandardTiltDeg(maxTiltDeg: Float = 18f): Float {
+            if (pxPerDp <= 0.01f) return 0f
+            val norm = (standardState.velX / (120f * pxPerDp)).finiteOrZero()
+            return (norm * maxTiltDeg).coerceIn(-maxTiltDeg, maxTiltDeg)
+        }
+
+        fun isStandardActive(): Boolean {
+            val s = activeSettings ?: return false
+            val posThr = 0.2f * pxPerDp
+            val velThr = 0.8f * pxPerDp
+            val moving = abs(standardState.dispX) > posThr ||
+                abs(standardState.dispY) > posThr ||
+                abs(standardState.velX) > velThr ||
+                abs(standardState.velY) > velThr ||
+                standardState.energy > 0.01f
+            val calmPending = abs(standardState.calmDimFactor - targetStandardCalm) > 0.01f
+            val extrudeActive = s.extrudeEnabled &&
+                (standardState.extrudeState.energy > 0.008f || standardState.extrudeState.hasRenderablePath)
+            return moving || calmPending || extrudeActive
+        }
+
         fun hasActiveExtrude(): Boolean {
             val s = activeSettings ?: return false
             if (!s.extrudeEnabled) return false
-            val st = if (s.pattern == MotionConfig.PATTERN_RAINDROP) rintikEngine.extrudeState else globalExtrude
-            return st.energy > 0.008f || st.hasRenderablePath
+            return when (s.pattern) {
+                MotionConfig.PATTERN_STANDARD -> standardState.extrudeState.energy > 0.008f ||
+                    standardState.extrudeState.hasRenderablePath
+                MotionConfig.PATTERN_RAINDROP -> rintikEngine.extrudeState.energy > 0.008f ||
+                    rintikEngine.extrudeState.hasRenderablePath
+                else -> globalExtrude.energy > 0.008f || globalExtrude.hasRenderablePath
+            }
         }
 
         fun resetExtrude() {
             globalExtrude.reset()
             rintikEngine.resetExtrudes()
+            standardState.reset()
+            standardState.calmDimFactor = targetStandardCalm
             invalidate()
         }
 
@@ -2152,6 +2560,14 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         fun applySettings(s: MotionConfig.MotionSettings) {
             activeSettings = s
+            if (cachedPattern != s.pattern) {
+                cachedPattern = s.pattern
+                lastStandardKey = ""
+                globalExtrude.reset()
+                rintikEngine.resetExtrudes()
+                standardState.reset()
+                standardState.calmDimFactor = targetStandardCalm
+            }
             if (cachedDensityMode != s.density) {
                 cachedDensityMode = s.density
                 tilePoints = RaindropLayout.generateTile(s.density)
@@ -2159,6 +2575,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             if (!s.extrudeEnabled) {
                 globalExtrude.reset()
                 rintikEngine.resetExtrudes()
+                standardState.resetExtrude()
             }
             rintikEngine.updateSizeScale(s.size / 100f)
             rebuildMetrics()
@@ -2175,6 +2592,29 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             tileH = RaindropLayout.TILE_H_DP * pxPerDp
 
             val sizeScale = (s.size / 100f).coerceIn(0.4f, 5.0f)
+
+            if (s.pattern == MotionConfig.PATTERN_STANDARD) {
+                val stdKey =
+                    "${w.roundToInt()}_${h.roundToInt()}_${isLand}_${s.areaMode}_${s.density}_${s.spreadPercent}_${s.size}_${statusBarTopPx.roundToInt()}_${navBarBottomPx.roundToInt()}"
+                if (stdKey != lastStandardKey) {
+                    lastStandardKey = stdKey
+                    standardAnchors = StandardLayout.buildAnchors(
+                        frameLeft = 0f,
+                        frameTop = 0f,
+                        frameRight = w,
+                        frameBottom = h,
+                        isLandscape = isLand,
+                        areaMode = s.areaMode,
+                        densityMode = s.density,
+                        spreadPercent = s.spreadPercent,
+                        sizeScale = sizeScale,
+                        pxPerDp = pxPerDp,
+                        topExtraInsetPx = statusBarTopPx,
+                        bottomExtraInsetPx = navBarBottomPx
+                    )
+                }
+            }
+
             val (sidePx, horizPx) = RaindropLayout.computeBandsPx(
                 usableW = w,
                 usableH = h,
@@ -2189,6 +2629,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             val offscreenPad = dp(500f)
             val sLeft = minOf(sideBandW, w * 0.5f - dp(20f))
             val sRight = maxOf(w - sideBandW, w * 0.5f + dp(20f))
+            // AREA_NO_TOP dihapus permanen: hanya AREA_FULL dan AREA_SIDES
             val sTop = if (s.areaMode == MotionConfig.AREA_SIDES) {
                 -offscreenPad
             } else {
@@ -2232,6 +2673,50 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 sizeScale = sizeScale,
                 pxPerDp = pxPerDp
             )
+        }
+
+        fun refreshStandard(s: MotionConfig.MotionSettings) {
+            if (activeSettings !== s) activeSettings = s
+            rotDeg = getStandardTiltDeg()
+            invalidate()
+        }
+
+        fun snapStandardRest(s: MotionConfig.MotionSettings, targetCalmDim: Float) {
+            if (activeSettings !== s) activeSettings = s
+            targetStandardCalm = targetCalmDim
+            standardState.reset()
+            standardState.calmDimFactor = targetCalmDim
+            energy = 0f
+            rotDeg = 0f
+            invalidate()
+        }
+
+        fun stepStandard(
+            dtSec: Float,
+            inputVxPx: Float,
+            inputVyPx: Float,
+            targetCalmDim: Float,
+            s: MotionConfig.MotionSettings
+        ) {
+            if (activeSettings !== s) activeSettings = s
+            targetStandardCalm = targetCalmDim
+            val w = (if (width > 0) width else widthPx).toFloat().coerceAtLeast(dp(120f))
+            val h = (if (height > 0) height else heightPx).toFloat().coerceAtLeast(dp(160f))
+            StandardLayout.stepSpring(
+                state = standardState,
+                dtSec = dtSec,
+                inputVxPx = inputVxPx,
+                inputVyPx = inputVyPx,
+                usableW = w,
+                usableH = h,
+                spreadPercent = s.spreadPercent,
+                pxPerDp = pxPerDp,
+                targetCalmDim = targetCalmDim,
+                settings = s
+            )
+            this.energy = standardState.energy
+            this.rotDeg = getStandardTiltDeg()
+            invalidate()
         }
 
         fun updateMotion(
@@ -2317,8 +2802,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             return sqrt(outX * outX + outY * outY) + minOf(maxOf(dx, dy), 0f) - cr
         }
 
-        private fun statusBarDimFactor(drawX: Float, drawY: Float, viewW: Float): Float {
+        private fun statusBarDimFactor(drawX: Float, drawY: Float, viewW: Float, viewH: Float): Float {
             val inBar = (statusBarTopPx > 0f && drawY < statusBarTopPx) ||
+                (navBarBottomPx > 0f && drawY > viewH - navBarBottomPx) ||
                 (cutoutLeftPx > 0f && drawX < cutoutLeftPx) ||
                 (cutoutRightPx > 0f && drawX > viewW - cutoutRightPx)
             return if (inBar) 0.72f else 1.0f
@@ -2389,26 +2875,100 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             val haloRgb = if (Color.luminance(s.dotColor) < 0.35f) 255 else 0
 
             val sizeScale = (s.size / 100f).coerceIn(0.4f, 5.0f)
-            val effScale = RaindropLayout.effectiveScale(sizeScale)
-            val basePx = RaindropLayout.BASE_DOT_DP * pxPerDp * effScale
+            val effScale = MotionConfig.effectiveScale(sizeScale)
             val padScale = effScale.coerceAtMost(1.6f)
             val shadowShiftY = dp(0.5f) * padScale
             val innerPad = dp(0.7f) * padScale
             val outerPad = dp(1.5f) * padScale
+            val useCompactLayers = s.density == MotionConfig.DENSITY_HIGH ||
+                (s.pattern == MotionConfig.PATTERN_RAINDROP && s.density == MotionConfig.DENSITY_NORMAL)
+
+            canvas.save()
+            canvas.clipRect(0f, 0f, viewW, viewH)
+
+            // Standar (iOS-style): tanpa clipOutPath(sterilePath) agar jangkar & satelit 100% sinkron dengan preview
+            if (s.pattern == MotionConfig.PATTERN_STANDARD) {
+                val stdBasePx = StandardLayout.BASE_DOT_DP * pxPerDp * effScale
+                for (i in standardAnchors.indices) {
+                    val a = standardAnchors[i]
+                    val drawX = a.homeX + standardState.dispX * a.depthScale
+                    val drawY = a.homeY + standardState.dispY * a.depthScale
+                    val radius = stdBasePx * a.sizeFactor +
+                        (if (a.isPrimary) 0.55f else 0.25f) * pxPerDp * standardState.energy
+                    if (radius < dp(0.4f)) continue
+                    if (drawX < -radius * 3f || drawX > viewW + radius * 3f ||
+                        drawY < -radius * 3f || drawY > viewH + radius * 3f
+                    ) {
+                        continue
+                    }
+
+                    val barDim = statusBarDimFactor(drawX, drawY, viewW, viewH)
+                    val dotAlpha = (userAlpha * a.alphaFactor * standardState.calmDimFactor * barDim)
+                        .roundToInt()
+                        .coerceIn(0, 255)
+                    if (dotAlpha < 4) continue
+
+                    val localRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) {
+                        0f
+                    } else {
+                        rotDeg + (a.seed % 360) * 0.25f
+                    }
+
+                    if (s.extrudeEnabled && standardState.extrudeState.hasRenderablePath) {
+                        val dScale = a.depthScale.coerceAtLeast(0.2f)
+                        canvas.save()
+                        canvas.translate(drawX, drawY)
+                        if (dScale != 1f) canvas.scale(dScale, dScale)
+                        SmoothExtrudeRenderer.draw(
+                            canvas = canvas,
+                            paint = trailPaint,
+                            state = standardState.extrudeState,
+                            shapeMode = s.shape,
+                            shapePath = shapePath,
+                            shapeRect = shapeRect,
+                            dotX = 0f,
+                            dotY = 0f,
+                            dotRadiusPx = radius / dScale,
+                            dotColorRgb = s.dotColor,
+                            dotAlphaInt = dotAlpha,
+                            dotLifeAlpha = 1f,
+                            dotRotDeg = localRot,
+                            density = pxPerDp,
+                            enabled = true,
+                            style = s.extrudeStyle,
+                            intensityPercent = s.extrudeIntensity,
+                            thicknessPercent = s.extrudeThickness,
+                            compactLayers = useCompactLayers
+                        )
+                        canvas.restore()
+                    }
+
+                    drawDotWithHalo(
+                        canvas, s.shape, drawX, drawY, radius, dotAlpha,
+                        r, g, b, haloRgb, shadowShiftY, innerPad, outerPad, localRot
+                    )
+                }
+                canvas.restore()
+                return
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                canvas.clipOutPath(sterilePath)
+            } else {
+                @Suppress("DEPRECATION")
+                canvas.clipPath(sterilePath, Region.Op.DIFFERENCE)
+            }
+
+            val basePx = RaindropLayout.BASE_DOT_DP * pxPerDp * effScale
             val shapeReach = if (s.shape == MotionConfig.SHAPE_CIRCLE) 1.0f else 1.24f
             // Blend mulus di sebaran 65%–95% agar tidak loncat saat geser slider
             val wideBlend = ((s.spreadPercent - 65f) / 30f).coerceIn(0f, 1f)
-            val useCompactLayers = s.density == MotionConfig.DENSITY_HIGH
 
             val innerLeft = sterileRect.left + sterileCornerRadius
             val innerRight = sterileRect.right - sterileCornerRadius
             val innerTop = sterileRect.top + sterileCornerRadius
             val innerBottom = sterileRect.bottom - sterileCornerRadius
             val hasInnerReject = innerLeft < innerRight && innerTop < innerBottom
-
-            canvas.save()
-            canvas.clipRect(0f, 0f, viewW, viewH)
-            canvas.clipOutPath(sterilePath)
 
             if (s.pattern == MotionConfig.PATTERN_RAINDROP) {
                 val boost = dp(energy * 1.1f) * effScale.coerceAtMost(1.6f)
@@ -2454,7 +3014,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
                         val narrowAlpha = if (sterileScale < 0.35f) sterileScale / 0.35f else 1f
                         val edgeAlpha = narrowAlpha + (smoothScale - narrowAlpha) * wideBlend
-                        val barDim = statusBarDimFactor(drawX, drawY, viewW)
+                        val barDim = statusBarDimFactor(drawX, drawY, viewW, viewH)
                         val dotAlpha = (userAlpha * m.alphaWeight * lifeAlpha * calmDim * edgeAlpha * barDim)
                             .roundToInt()
                             .coerceIn(0, 255)
@@ -2553,7 +3113,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
                         val narrowAlpha = if (sterileScale < 0.35f) sterileScale / 0.35f else 1f
                         val edgeAlpha = narrowAlpha + (smoothScale - narrowAlpha) * wideBlend
-                        val barDim = statusBarDimFactor(drawX, drawY, viewW)
+                        val barDim = statusBarDimFactor(drawX, drawY, viewW, viewH)
                         val dotAlpha = (userAlpha * p.alphaFactor * edgeAlpha * barDim)
                             .roundToInt()
                             .coerceIn(0, 255)
@@ -2628,19 +3188,49 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private val rect = RectF()
         private var accentColor = Color.WHITE
         private var pillTextColor = Color.WHITE
+        private var sizePercent = DEFAULT_EDGE_PILL_SIZE
+        private var opacityPercent = DEFAULT_EDGE_PILL_OPACITY
 
-        fun updateStyle(color: Int) {
-            if (accentColor == color) return
-            accentColor = color
-            // Jaga keterbacaan teks & border di atas background gelap saat warna titik gelap
-            pillTextColor = if (Color.luminance(color) < 0.35f) Color.WHITE else color
-            borderPaint.color = Color.argb(
-                110,
-                Color.red(pillTextColor),
-                Color.green(pillTextColor),
-                Color.blue(pillTextColor)
-            )
-            textPaint.color = if (isStale) 0x99FFFFFF.toInt() else pillTextColor
+        override fun performClick(): Boolean {
+            super.performClick()
+            return true
+        }
+
+        fun updateStyle(color: Int, newSizePercent: Int, newOpacityPercent: Int) {
+            val clampedSize = newSizePercent.coerceIn(MIN_EDGE_PILL_SIZE, MAX_EDGE_PILL_SIZE)
+            val clampedOpacity = newOpacityPercent.coerceIn(MIN_EDGE_PILL_OPACITY, MAX_EDGE_PILL_OPACITY)
+            val colorChanged = accentColor != color
+            val sizeChanged = sizePercent != clampedSize
+            val opacityChanged = opacityPercent != clampedOpacity
+            if (!colorChanged && !sizeChanged && !opacityChanged) return
+
+            if (colorChanged) {
+                accentColor = color
+                // Jaga keterbacaan teks & border di atas background gelap saat warna titik gelap
+                pillTextColor = if (Color.luminance(color) < 0.35f) Color.WHITE else color
+                borderPaint.color = Color.argb(
+                    110,
+                    Color.red(pillTextColor),
+                    Color.green(pillTextColor),
+                    Color.blue(pillTextColor)
+                )
+                textPaint.color = if (isStale) 0x99FFFFFF.toInt() else pillTextColor
+            }
+
+            if (sizeChanged) {
+                sizePercent = clampedSize
+                val scale = sizePercent / 100f
+                textPaint.textSize = 12f * density * scale
+                unitPaint.textSize = 8f * density * scale
+                borderPaint.strokeWidth = 1f * density * scale.coerceAtLeast(0.8f)
+                requestLayout()
+            }
+
+            if (opacityChanged) {
+                opacityPercent = clampedOpacity
+                alpha = (opacityPercent / 100f).coerceIn(0.2f, 1f)
+            }
+
             invalidate()
         }
 
@@ -2654,16 +3244,18 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val w = (44 * density).roundToInt()
-            val h = (42 * density).roundToInt()
+            val scale = sizePercent / 100f
+            val w = (44f * density * scale).roundToInt().coerceAtLeast(1)
+            val h = (42f * density * scale).roundToInt().coerceAtLeast(1)
             setMeasuredDimension(w, h)
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val pad = 1.5f * density
+            val scale = sizePercent / 100f
+            val pad = 1.5f * density * scale
             rect.set(pad, pad, width - pad, height - pad)
-            val r = 14f * density
+            val r = 14f * density * scale
             canvas.drawRoundRect(rect, r, r, bgPaint)
             canvas.drawRoundRect(rect, r, r, borderPaint)
 

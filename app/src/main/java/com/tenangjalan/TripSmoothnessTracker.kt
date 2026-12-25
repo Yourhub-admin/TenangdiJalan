@@ -43,9 +43,9 @@ data class TripRecord(
 
     val comfortLabel: String
         get() = when {
-            score >= 88 -> "Sangat Halus"
-            score >= 72 -> "Halus"
-            score >= 55 -> "Cukup"
+            score >= MotionConfig.SMOOTH_SCORE_EXCELLENT -> "Sangat Halus"
+            score >= MotionConfig.SMOOTH_SCORE_GOOD -> "Halus"
+            score >= MotionConfig.SMOOTH_SCORE_FAIR -> "Cukup"
             else -> "Perlu Lebih Halus"
         }
 }
@@ -62,8 +62,8 @@ data class LiveTripStatus(
 )
 
 /**
- * Filter kecepatan GPS anti-lonjakan dengan EMA adaptif dan tahanan terowongan
- * berbasis gerak akselerometer.
+ * Filter kecepatan GPS anti-lonjakan dengan EMA adaptif, konfirmasi pemulihan
+ * sinyal 2-hit, dan tahanan terowongan berbasis gerak akselerometer.
  */
 internal class GpsSpeedFilter {
     private val distBuf = FloatArray(1)
@@ -76,7 +76,10 @@ internal class GpsSpeedFilter {
     private var lastLat = Double.NaN
     private var lastLon = Double.NaN
     private var lastMovementAccelMs = 0L
-    private var tunnelHoldActive = false
+
+    // Kandidat lonjakan 2-hit agar keluar terowongan/basement tidak tertahan >5 detik
+    private var pendingJumpKmh = 0f
+    private var pendingJumpElapsedMs = 0L
 
     // Tren percepatan GPS (m/s^2) untuk membantu membedakan rem vs akselerasi
     var gpsAccelTrendMs2: Float = 0f
@@ -91,7 +94,8 @@ internal class GpsSpeedFilter {
         lastLat = Double.NaN
         lastLon = Double.NaN
         lastMovementAccelMs = 0L
-        tunnelHoldActive = false
+        pendingJumpKmh = 0f
+        pendingJumpElapsedMs = 0L
         gpsAccelTrendMs2 = 0f
     }
 
@@ -100,8 +104,8 @@ internal class GpsSpeedFilter {
     }
 
     /**
-     * Memproses fix GPS baru. Mengembalikan null jika titik dibuang karena akurasi buruk
-     * atau lonjakan teleport tidak masuk akal.
+     * Memproses fix GPS baru. Mengembalikan null jika titik dibuang karena akurasi buruk,
+     * duplikat terlalu rapat, atau lonjakan teleport tidak masuk akal.
      */
     fun onLocation(location: Location, nowElapsedMs: Long): GpsSpeedSample? {
         if (!location.hasAccuracy()) return null
@@ -116,10 +120,19 @@ internal class GpsSpeedFilter {
             return null
         }
 
+        if (hasAcceptedFix && nowElapsedMs < lastFixElapsedMs) {
+            return null
+        }
+
         val dtSec = if (hasAcceptedFix && lastFixElapsedMs > 0L) {
-            ((nowElapsedMs - lastFixElapsedMs) / 1000f)
+            (nowElapsedMs - lastFixElapsedMs) / 1000f
         } else {
             -1f
+        }
+
+        // Buang fix duplikat/terlalu rapat agar tidak double-blend EMA
+        if (hasAcceptedFix && dtSec >= 0f && dtSec < MIN_FIX_INTERVAL_SEC) {
+            return null
         }
 
         var distM = 0f
@@ -140,10 +153,16 @@ internal class GpsSpeedFilter {
             rawKmh = location.speed * 3.6f
             if (location.hasSpeedAccuracy()) {
                 val speedAccMs = location.speedAccuracyMetersPerSecond
-                if (!speedAccMs.isNaN() && speedAccMs > MAX_SPEED_ACCURACY_MS && rawKmh > 15f) {
+                if (!speedAccMs.isNaN() &&
+                    (!speedAccMs.isFinite() || speedAccMs > MAX_SPEED_ACCURACY_MS) &&
+                    rawKmh > 15f
+                ) {
                     return null
                 }
             }
+        } else if (hasAcceptedFix && dtSec >= MIN_FIX_INTERVAL_SEC && dtSec < 0.5f) {
+            // Terlalu rapat untuk estimasi jarak tanpa noise -> jangan dipaksa 0 km/j
+            return null
         } else if (dtSec in 0.5f..15f) {
             rawKmh = (distM / dtSec) * 3.6f
         } else {
@@ -152,9 +171,24 @@ internal class GpsSpeedFilter {
 
         if (!rawKmh.isFinite() || rawKmh < 0f || rawKmh > MAX_REASONABLE_KMH) return null
 
-        // Abaikan spike lonjakan kecepatan yang mustahil dalam rentang waktu singkat
-        if (hasAcceptedFix && dtSec in 0.2f..5f && abs(rawKmh - emaSpeedKmh) > MAX_JUMP_KMH) {
-            return null
+        // Tolak spike tunggal >45 km/j; terima bila bacaan ke-2 konsisten dalam 0.15-3.0 dtk
+        var jumpRecovered = false
+        if (hasAcceptedFix && dtSec in MIN_FIX_INTERVAL_SEC..5f && abs(rawKmh - emaSpeedKmh) > MAX_JUMP_KMH) {
+            val matchesPending = pendingJumpElapsedMs > 0L &&
+                (nowElapsedMs - pendingJumpElapsedMs) in JUMP_CONFIRM_MIN_MS..JUMP_CONFIRM_MAX_MS &&
+                abs(rawKmh - pendingJumpKmh) <= JUMP_CONSISTENCY_KMH
+            if (matchesPending) {
+                jumpRecovered = true
+                pendingJumpElapsedMs = 0L
+                pendingJumpKmh = 0f
+            } else {
+                pendingJumpElapsedMs = nowElapsedMs
+                pendingJumpKmh = rawKmh
+                return null
+            }
+        } else {
+            pendingJumpElapsedMs = 0L
+            pendingJumpKmh = 0f
         }
 
         // Redam GPS drift kecil ketika kendaraan praktis berhenti
@@ -163,6 +197,7 @@ internal class GpsSpeedFilter {
         }
 
         val addedDistM = if (
+            !jumpRecovered &&
             hasAcceptedFix &&
             dtSec in 0.2f..30f &&
             rawKmh >= 2.0f &&
@@ -178,7 +213,7 @@ internal class GpsSpeedFilter {
         }
 
         val prevEma = emaSpeedKmh.finiteOrZero()
-        if (!hasAcceptedFix || dtSec > 20f || dtSec < 0f) {
+        if (jumpRecovered || !hasAcceptedFix || dtSec > 20f || dtSec < 0f) {
             emaSpeedKmh = rawKmh
             gpsAccelTrendMs2 = 0f
         } else {
@@ -207,7 +242,6 @@ internal class GpsSpeedFilter {
         lastRawSpeedKmh = rawKmh
         lastLat = lat
         lastLon = lon
-        tunnelHoldActive = false
 
         return GpsSpeedSample(
             speedKmh = emaSpeedKmh.finiteOrZero().coerceAtLeast(0f),
@@ -229,7 +263,6 @@ internal class GpsSpeedFilter {
             lastMovementAccelMs = nowElapsedMs
         }
         if (!hasAcceptedFix || lastFixElapsedMs <= 0L) {
-            tunnelHoldActive = false
             gpsAccelTrendMs2 = 0f
             return GpsSpeedSample(0f, 0f, false, false, -1f, 0L, 0f)
         }
@@ -245,7 +278,6 @@ internal class GpsSpeedFilter {
         }
 
         if (sinceFixMs <= MotionConfig.GPS_SIGNAL_STALE_MS) {
-            tunnelHoldActive = false
             return GpsSpeedSample(
                 speedKmh = emaSpeedKmh.coerceAtLeast(0f),
                 rawSpeedKmh = lastRawSpeedKmh,
@@ -260,7 +292,6 @@ internal class GpsSpeedFilter {
         val maxHoldTotalMs = MotionConfig.GPS_SIGNAL_STALE_MS + MotionConfig.GPS_TUNNEL_HOLD_MS
         val accelRecent = (nowElapsedMs - lastMovementAccelMs) <= ACCEL_TUNNEL_GRACE_MS
         if (sinceFixMs <= maxHoldTotalMs && emaSpeedKmh >= 8f && accelRecent) {
-            tunnelHoldActive = true
             val overSec = (sinceFixMs - MotionConfig.GPS_SIGNAL_STALE_MS) / 1000f
             val heldKmh = (emaSpeedKmh * (1f - 0.015f * overSec))
                 .finiteOrZero()
@@ -276,11 +307,12 @@ internal class GpsSpeedFilter {
             )
         }
 
-        tunnelHoldActive = false
         if (sinceFixMs > maxHoldTotalMs) {
             emaSpeedKmh = 0f
             lastRawSpeedKmh = 0f
             gpsAccelTrendMs2 = 0f
+            pendingJumpKmh = 0f
+            pendingJumpElapsedMs = 0L
         }
         return GpsSpeedSample(
             speedKmh = 0f,
@@ -293,14 +325,23 @@ internal class GpsSpeedFilter {
         )
     }
 
+    /**
+     * Digunakan MotionOverlayService untuk menahan Smart Pause / Auto-Stop
+     * ketika kendaraan masih merayap atau sedang dalam tahanan terowongan.
+     */
     fun isKeepingVehicleAlive(sample: GpsSpeedSample): Boolean =
-        sample.hasFix && (sample.speedKmh.finiteOrZero() >= 4.5f || sample.isTunnelHold)
+        sample.hasFix && (sample.speedKmh.finiteOrZero() >= KEEP_ALIVE_SPEED_KMH || sample.isTunnelHold)
 
     companion object {
         private const val MAX_REASONABLE_KMH = 220f
         private const val MAX_SPEED_ACCURACY_MS = 6.5f
         private const val MAX_JUMP_KMH = 45f
+        private const val JUMP_CONSISTENCY_KMH = 15f
+        private const val JUMP_CONFIRM_MIN_MS = 150L
+        private const val JUMP_CONFIRM_MAX_MS = 3_000L
+        private const val MIN_FIX_INTERVAL_SEC = 0.15f
         private const val ACCEL_TUNNEL_GRACE_MS = 4_500L
+        private const val KEEP_ALIVE_SPEED_KMH = 4.5f
     }
 }
 
@@ -339,13 +380,18 @@ internal class TripSmoothnessEngine {
     private var prevSAy = 0f
     private var sensorInitialized = false
     private var lastSensorElapsedMs = 0L
+    private var lastSensorTimestampNs = 0L
     private var lastBrakeEventMs = 0L
     private var lastAccelEventMs = 0L
     private var lastTurnEventMs = 0L
 
-    // State GPS decel/accel cepat untuk event backup
+    // State GPS decel/accel cepat untuk event backup + anti double-count fix dari evaluate()
     private var lastGpsBrakeMs = 0L
     private var lastGpsAccelMs = 0L
+    private var lastProcessedGpsFixMs = 0L
+
+    private fun cooldownElapsed(lastMs: Long, nowMs: Long, cooldownMs: Long): Boolean =
+        lastMs == 0L || (nowMs - lastMs) >= cooldownMs
 
     fun onGpsSample(
         sample: GpsSpeedSample,
@@ -373,7 +419,12 @@ internal class TripSmoothnessEngine {
                 if (candidateStartElapsedMs == 0L) {
                     candidateStartElapsedMs = nowElapsedMs
                 } else if (nowElapsedMs - candidateStartElapsedMs >= MotionConfig.SMOOTH_START_HOLD_MS) {
-                    beginTrip(safeSpeed, presetId, nowWallMs, nowElapsedMs)
+                    val initFixMs = if (!sample.isTunnelHold && sample.lastFixElapsedMs > 0L) {
+                        sample.lastFixElapsedMs
+                    } else {
+                        0L
+                    }
+                    beginTrip(safeSpeed, presetId, nowWallMs, nowElapsedMs, initFixMs)
                 }
             } else if (!sample.isTunnelHold) {
                 candidateStartElapsedMs = 0L
@@ -386,26 +437,34 @@ internal class TripSmoothnessEngine {
         if (sample.addedDistanceM.isFinite() && sample.addedDistanceM > 0f) {
             distanceM += sample.addedDistanceM
         }
-        if (sample.hasFix) {
+
+        // Akumulasi sampel kecepatan & backup event rem/akselerasi GPS hanya pada fix baru
+        val isNewGpsFix = sample.hasFix &&
+            !sample.isTunnelHold &&
+            sample.lastFixElapsedMs > 0L &&
+            sample.lastFixElapsedMs > lastProcessedGpsFixMs
+
+        if (isNewGpsFix) {
+            lastProcessedGpsFixMs = sample.lastFixElapsedMs
             if (safeSpeed > maxSpeedKmh) maxSpeedKmh = safeSpeed
-            if (!sample.isTunnelHold && safeSpeed >= 1f) {
+            if (safeSpeed >= 1f) {
                 speedSumKmh += safeSpeed.toDouble()
                 speedSampleCount++
             }
-            if (!sample.isTunnelHold) {
-                if (safeAccelTrend <= -3.2f && nowElapsedMs - lastGpsBrakeMs >= EVENT_COOLDOWN_MS &&
-                    nowElapsedMs - lastBrakeEventMs >= EVENT_COOLDOWN_MS
-                ) {
-                    harshBrakeCount++
-                    lastGpsBrakeMs = nowElapsedMs
-                    lastBrakeEventMs = nowElapsedMs
-                } else if (safeAccelTrend >= 2.9f && nowElapsedMs - lastGpsAccelMs >= EVENT_COOLDOWN_MS &&
-                    nowElapsedMs - lastAccelEventMs >= EVENT_COOLDOWN_MS
-                ) {
-                    harshAccelCount++
-                    lastGpsAccelMs = nowElapsedMs
-                    lastAccelEventMs = nowElapsedMs
-                }
+            if (safeAccelTrend <= -3.2f &&
+                cooldownElapsed(lastGpsBrakeMs, nowElapsedMs, EVENT_COOLDOWN_MS) &&
+                cooldownElapsed(lastBrakeEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)
+            ) {
+                harshBrakeCount++
+                lastGpsBrakeMs = nowElapsedMs
+                lastBrakeEventMs = nowElapsedMs
+            } else if (safeAccelTrend >= 2.9f &&
+                cooldownElapsed(lastGpsAccelMs, nowElapsedMs, EVENT_COOLDOWN_MS) &&
+                cooldownElapsed(lastAccelEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)
+            ) {
+                harshAccelCount++
+                lastGpsAccelMs = nowElapsedMs
+                lastAccelEventMs = nowElapsedMs
             }
         }
 
@@ -426,16 +485,21 @@ internal class TripSmoothnessEngine {
 
     /**
      * Dipanggil dari jalur sensor gerak (linear accel m/s^2 & gyro yaw rad/s).
+     * Oper `event.timestamp` ke `sensorTimestampNs` untuk presisi sub-milidetik di 100Hz;
+     * bila dibiarkan 0L, otomatis fallback ke `nowElapsedMs` tanpa mereset filter saat dt <= 0.
      */
     fun onSensorSample(
         linearAx: Float,
         linearAy: Float,
         yawRadSec: Float,
         gpsAccelTrendMs2: Float,
-        nowElapsedMs: Long
+        nowElapsedMs: Long,
+        sensorTimestampNs: Long = 0L
     ) {
         if (!isRecording || currentSpeedKmh < MIN_SCORE_SPEED_KMH) {
             sensorInitialized = false
+            lastSensorTimestampNs = 0L
+            lastSensorElapsedMs = 0L
             return
         }
         if (!linearAx.isFinite() || !linearAy.isFinite() || !yawRadSec.isFinite()) {
@@ -443,24 +507,37 @@ internal class TripSmoothnessEngine {
         }
 
         val safeAccelTrend = gpsAccelTrendMs2.finiteOrZero()
-        val rawDt = if (lastSensorElapsedMs == 0L) {
-            0.016f
+        val rawDt: Float
+        if (sensorTimestampNs > 0L) {
+            if (!sensorInitialized || lastSensorTimestampNs <= 0L) {
+                seedSensorFilter(linearAx, linearAy, yawRadSec, nowElapsedMs, sensorTimestampNs)
+                return
+            }
+            rawDt = (sensorTimestampNs - lastSensorTimestampNs) / 1_000_000_000f
+            if (!rawDt.isFinite() || rawDt <= 0f) return
+            if (rawDt > MAX_SENSOR_GAP_SEC) {
+                seedSensorFilter(linearAx, linearAy, yawRadSec, nowElapsedMs, sensorTimestampNs)
+                return
+            }
+            if (rawDt < MIN_SENSOR_DT_SEC) return
+            lastSensorTimestampNs = sensorTimestampNs
+            lastSensorElapsedMs = nowElapsedMs
         } else {
-            (nowElapsedMs - lastSensorElapsedMs) / 1000f
+            if (!sensorInitialized) {
+                seedSensorFilter(linearAx, linearAy, yawRadSec, nowElapsedMs, 0L)
+                return
+            }
+            rawDt = (nowElapsedMs - lastSensorElapsedMs) / 1000f
+            if (!rawDt.isFinite() || rawDt <= 0f) return
+            if (rawDt > MAX_SENSOR_GAP_SEC) {
+                seedSensorFilter(linearAx, linearAy, yawRadSec, nowElapsedMs, 0L)
+                return
+            }
+            if (rawDt < MIN_SENSOR_DT_SEC) return
+            lastSensorElapsedMs = nowElapsedMs
         }
-        lastSensorElapsedMs = nowElapsedMs
 
-        if (!sensorInitialized || !rawDt.isFinite() || rawDt <= 0f || rawDt > 0.25f) {
-            sAx = linearAx
-            sAy = linearAy
-            sYaw = yawRadSec
-            prevSAx = linearAx
-            prevSAy = linearAy
-            sensorInitialized = true
-            return
-        }
-
-        val dt = rawDt.coerceIn(0.005f, 0.08f)
+        val dt = rawDt.coerceIn(MIN_SENSOR_DT_SEC, MAX_SENSOR_DT_SEC)
         val alpha = 1f - exp(-dt * LOWPASS_HZ)
         prevSAx = sAx
         prevSAy = sAy
@@ -470,6 +547,7 @@ internal class TripSmoothnessEngine {
 
         if (!sAx.isFinite() || !sAy.isFinite() || !sYaw.isFinite()) {
             sensorInitialized = false
+            lastSensorTimestampNs = 0L
             return
         }
 
@@ -483,39 +561,59 @@ internal class TripSmoothnessEngine {
             if (excess.isFinite()) jerkLoad = (jerkLoad.finiteOrZero() + excess * dt).finiteOrZero()
         }
 
-        // Event tajam dengan cooldown agar 1 pengereman tidak dihitung berulang
+        // Klasifikasikan manuver terlebih dahulu agar cooldown satu kategori tidak bocor ke kategori lain
         if (horizMag >= 3.6f && jerkMag >= 5.2f) {
             when {
-                safeAccelTrend <= -0.5f && nowElapsedMs - lastBrakeEventMs >= EVENT_COOLDOWN_MS -> {
-                    harshBrakeCount++
-                    lastBrakeEventMs = nowElapsedMs
+                safeAccelTrend <= -0.5f -> {
+                    if (cooldownElapsed(lastBrakeEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)) {
+                        harshBrakeCount++
+                        lastBrakeEventMs = nowElapsedMs
+                    }
                 }
-                safeAccelTrend >= 0.5f && nowElapsedMs - lastAccelEventMs >= EVENT_COOLDOWN_MS -> {
-                    harshAccelCount++
-                    lastAccelEventMs = nowElapsedMs
+                safeAccelTrend >= 0.5f -> {
+                    if (cooldownElapsed(lastAccelEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)) {
+                        harshAccelCount++
+                        lastAccelEventMs = nowElapsedMs
+                    }
                 }
-                abs(sYaw) >= 0.48f && currentSpeedKmh >= 15f && nowElapsedMs - lastTurnEventMs >= TURN_COOLDOWN_MS -> {
-                    sharpTurnCount++
-                    lastTurnEventMs = nowElapsedMs
+                abs(sYaw) >= 0.48f && currentSpeedKmh >= 15f -> {
+                    if (cooldownElapsed(lastTurnEventMs, nowElapsedMs, TURN_COOLDOWN_MS)) {
+                        sharpTurnCount++
+                        lastTurnEventMs = nowElapsedMs
+                    }
                 }
-                nowElapsedMs - lastBrakeEventMs >= EVENT_COOLDOWN_MS -> {
-                    harshBrakeCount++
-                    lastBrakeEventMs = nowElapsedMs
-                }
+                // Tanpa konfirmasi tren GPS maupun yaw (mis. lubang jalan / HP diangkat), abaikan
             }
         } else if (
             currentSpeedKmh >= 15f &&
             abs(sYaw) >= 0.58f &&
             horizMag >= 2.2f &&
-            nowElapsedMs - lastTurnEventMs >= TURN_COOLDOWN_MS
+            cooldownElapsed(lastTurnEventMs, nowElapsedMs, TURN_COOLDOWN_MS)
         ) {
             sharpTurnCount++
             lastTurnEventMs = nowElapsedMs
         }
     }
 
+    private fun seedSensorFilter(
+        linearAx: Float,
+        linearAy: Float,
+        yawRadSec: Float,
+        nowElapsedMs: Long,
+        sensorTimestampNs: Long
+    ) {
+        sAx = linearAx
+        sAy = linearAy
+        sYaw = yawRadSec
+        prevSAx = linearAx
+        prevSAy = linearAy
+        lastSensorElapsedMs = nowElapsedMs
+        lastSensorTimestampNs = sensorTimestampNs
+        sensorInitialized = true
+    }
+
     /**
-     * Tutup sesi aktif jika user mematikan GPS Master atau service dimatikan.
+     * Tutup sesi aktif jika user mematikan GPS Master, Skor Kehalusan, atau service dimatikan.
      */
     fun flushIfEligible(presetId: String, nowWallMs: Long, nowElapsedMs: Long): TripRecord? {
         if (!isRecording) {
@@ -553,7 +651,8 @@ internal class TripSmoothnessEngine {
         initialSpeedKmh: Float,
         presetId: String,
         nowWallMs: Long,
-        nowElapsedMs: Long
+        nowElapsedMs: Long,
+        initialFixElapsedMs: Long = 0L
     ) {
         val backdateMs = (nowElapsedMs - candidateStartElapsedMs).coerceIn(0L, MotionConfig.SMOOTH_START_HOLD_MS)
         isRecording = true
@@ -577,11 +676,13 @@ internal class TripSmoothnessEngine {
 
         sensorInitialized = false
         lastSensorElapsedMs = 0L
+        lastSensorTimestampNs = 0L
         lastBrakeEventMs = 0L
         lastAccelEventMs = 0L
         lastTurnEventMs = 0L
         lastGpsBrakeMs = 0L
         lastGpsAccelMs = 0L
+        lastProcessedGpsFixMs = initialFixElapsedMs
     }
 
     private fun finalizeIfEligible(nowWallMs: Long, nowElapsedMs: Long): TripRecord? {
@@ -659,11 +760,21 @@ internal class TripSmoothnessEngine {
         jerkLoad = 0f
         sensorInitialized = false
         lastSensorElapsedMs = 0L
+        lastSensorTimestampNs = 0L
+        lastBrakeEventMs = 0L
+        lastAccelEventMs = 0L
+        lastTurnEventMs = 0L
+        lastGpsBrakeMs = 0L
+        lastGpsAccelMs = 0L
+        lastProcessedGpsFixMs = 0L
     }
 
     companion object {
         private const val MIN_SCORE_SPEED_KMH = 10f
         private const val LOWPASS_HZ = 4.0f
+        private const val MIN_SENSOR_DT_SEC = 0.004f
+        private const val MAX_SENSOR_DT_SEC = 0.08f
+        private const val MAX_SENSOR_GAP_SEC = 0.25f
         private const val EVENT_COOLDOWN_MS = 2_000L
         private const val TURN_COOLDOWN_MS = 2_200L
     }
@@ -681,7 +792,7 @@ internal object TripHistoryStore {
         val file = File(context.filesDir, FILE_NAME)
         if (!file.exists()) return emptyList()
         return try {
-            val raw = file.readText()
+            val raw = file.readText(Charsets.UTF_8)
             if (raw.isBlank()) return emptyList()
             val arr = JSONArray(raw)
             val result = ArrayList<TripRecord>(arr.length())
@@ -762,9 +873,9 @@ internal object TripHistoryStore {
                 arr.put(toJson(r))
             }
             val payload = arr.toString()
-            tmp.writeText(payload)
+            tmp.writeText(payload, Charsets.UTF_8)
             if (!tmp.renameTo(target)) {
-                target.writeText(payload)
+                target.writeText(payload, Charsets.UTF_8)
                 tmp.delete()
             }
         } catch (_: Throwable) {
