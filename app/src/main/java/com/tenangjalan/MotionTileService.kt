@@ -195,7 +195,7 @@ class MotionTileService : TileService() {
         val tile = qsTile ?: return
         tile.state = state
         tile.label = "TenangdiJalan"
-        tile.icon = Icon.createWithResource(this, android.R.drawable.ic_menu_compass)
+        tile.icon = Icon.createWithResource(this, R.drawable.ic_qs_motion)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = subtitle
         }
