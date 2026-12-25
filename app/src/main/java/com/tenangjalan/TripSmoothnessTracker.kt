@@ -43,9 +43,9 @@ data class TripRecord(
 
     val comfortLabel: String
         get() = when {
-            score >= 88 -> "Sangat Halus"
-            score >= 72 -> "Halus"
-            score >= 55 -> "Cukup"
+            score >= MotionConfig.SMOOTH_SCORE_EXCELLENT -> "Sangat Halus"
+            score >= MotionConfig.SMOOTH_SCORE_GOOD -> "Halus"
+            score >= MotionConfig.SMOOTH_SCORE_FAIR -> "Cukup"
             else -> "Perlu Lebih Halus"
         }
 }
@@ -76,7 +76,6 @@ internal class GpsSpeedFilter {
     private var lastLat = Double.NaN
     private var lastLon = Double.NaN
     private var lastMovementAccelMs = 0L
-    private var tunnelHoldActive = false
 
     // Tren percepatan GPS (m/s^2) untuk membantu membedakan rem vs akselerasi
     var gpsAccelTrendMs2: Float = 0f
@@ -91,7 +90,6 @@ internal class GpsSpeedFilter {
         lastLat = Double.NaN
         lastLon = Double.NaN
         lastMovementAccelMs = 0L
-        tunnelHoldActive = false
         gpsAccelTrendMs2 = 0f
     }
 
@@ -117,7 +115,7 @@ internal class GpsSpeedFilter {
         }
 
         val dtSec = if (hasAcceptedFix && lastFixElapsedMs > 0L) {
-            ((nowElapsedMs - lastFixElapsedMs) / 1000f)
+            (nowElapsedMs - lastFixElapsedMs) / 1000f
         } else {
             -1f
         }
@@ -207,7 +205,6 @@ internal class GpsSpeedFilter {
         lastRawSpeedKmh = rawKmh
         lastLat = lat
         lastLon = lon
-        tunnelHoldActive = false
 
         return GpsSpeedSample(
             speedKmh = emaSpeedKmh.finiteOrZero().coerceAtLeast(0f),
@@ -229,7 +226,6 @@ internal class GpsSpeedFilter {
             lastMovementAccelMs = nowElapsedMs
         }
         if (!hasAcceptedFix || lastFixElapsedMs <= 0L) {
-            tunnelHoldActive = false
             gpsAccelTrendMs2 = 0f
             return GpsSpeedSample(0f, 0f, false, false, -1f, 0L, 0f)
         }
@@ -245,7 +241,6 @@ internal class GpsSpeedFilter {
         }
 
         if (sinceFixMs <= MotionConfig.GPS_SIGNAL_STALE_MS) {
-            tunnelHoldActive = false
             return GpsSpeedSample(
                 speedKmh = emaSpeedKmh.coerceAtLeast(0f),
                 rawSpeedKmh = lastRawSpeedKmh,
@@ -260,7 +255,6 @@ internal class GpsSpeedFilter {
         val maxHoldTotalMs = MotionConfig.GPS_SIGNAL_STALE_MS + MotionConfig.GPS_TUNNEL_HOLD_MS
         val accelRecent = (nowElapsedMs - lastMovementAccelMs) <= ACCEL_TUNNEL_GRACE_MS
         if (sinceFixMs <= maxHoldTotalMs && emaSpeedKmh >= 8f && accelRecent) {
-            tunnelHoldActive = true
             val overSec = (sinceFixMs - MotionConfig.GPS_SIGNAL_STALE_MS) / 1000f
             val heldKmh = (emaSpeedKmh * (1f - 0.015f * overSec))
                 .finiteOrZero()
@@ -276,7 +270,6 @@ internal class GpsSpeedFilter {
             )
         }
 
-        tunnelHoldActive = false
         if (sinceFixMs > maxHoldTotalMs) {
             emaSpeedKmh = 0f
             lastRawSpeedKmh = 0f
@@ -293,14 +286,19 @@ internal class GpsSpeedFilter {
         )
     }
 
+    /**
+     * Digunakan MotionOverlayService untuk menahan Smart Pause / Auto-Stop
+     * ketika kendaraan masih merayap atau sedang dalam tahanan terowongan.
+     */
     fun isKeepingVehicleAlive(sample: GpsSpeedSample): Boolean =
-        sample.hasFix && (sample.speedKmh.finiteOrZero() >= 4.5f || sample.isTunnelHold)
+        sample.hasFix && (sample.speedKmh.finiteOrZero() >= KEEP_ALIVE_SPEED_KMH || sample.isTunnelHold)
 
     companion object {
         private const val MAX_REASONABLE_KMH = 220f
         private const val MAX_SPEED_ACCURACY_MS = 6.5f
         private const val MAX_JUMP_KMH = 45f
         private const val ACCEL_TUNNEL_GRACE_MS = 4_500L
+        private const val KEEP_ALIVE_SPEED_KMH = 4.5f
     }
 }
 
@@ -515,7 +513,7 @@ internal class TripSmoothnessEngine {
     }
 
     /**
-     * Tutup sesi aktif jika user mematikan GPS Master atau service dimatikan.
+     * Tutup sesi aktif jika user mematikan GPS Master, Skor Kehalusan, atau service dimatikan.
      */
     fun flushIfEligible(presetId: String, nowWallMs: Long, nowElapsedMs: Long): TripRecord? {
         if (!isRecording) {
