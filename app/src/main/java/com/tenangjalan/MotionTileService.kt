@@ -4,175 +4,261 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.SharedPreferences
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import androidx.core.content.ContextCompat
-import java.util.Locale
 
 class MotionTileService : TileService() {
 
     companion object {
-        private const val TILE_LABEL = "TenangdiJalan"
-        private const val STATUS_ACTIVE = "Aktif"
-        private const val STATUS_STARTING = "Memulai..."
-        private const val STATUS_PAUSED = "Dijeda"
-        private const val STATUS_OFF = "Mati"
-        private const val STATUS_NO_OVERLAY = "Perlu izin overlay"
+        private const val REQ_OPEN_MAIN = 101
+        private const val REQ_OPEN_OVERLAY_SETTINGS = 102
+        private const val SYNC_FALLBACK_DELAY_MS = 650L
 
         fun requestSync(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+            val appCtx = context.applicationContext ?: context
             try {
                 requestListeningState(
-                    context.applicationContext,
-                    ComponentName(context.applicationContext, MotionTileService::class.java)
+                    appCtx,
+                    ComponentName(appCtx, MotionTileService::class.java)
                 )
             } catch (_: Throwable) {
             }
         }
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val fallbackSyncRunnable = Runnable { updateTile() }
+
     override fun onTileAdded() {
         super.onTileAdded()
-        syncTile()
+        updateTile()
     }
 
     override fun onStartListening() {
         super.onStartListening()
-        syncTile()
+        updateTile()
+    }
+
+    override fun onStopListening() {
+        mainHandler.removeCallbacks(fallbackSyncRunnable)
+        super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(fallbackSyncRunnable)
+        super.onDestroy()
     }
 
     override fun onClick() {
         super.onClick()
-        val running = MotionOverlayService.isRunning
-
-        if (running) {
-            val willPause = !MotionOverlayService.isPaused
-            applyTileState(
-                state = if (willPause) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE,
-                statusText = if (willPause) STATUS_PAUSED else STATUS_ACTIVE
-            )
-            try {
-                // Pakai startService() karena foreground service sudah hidup;
-                // cabang ACTION_TOGGLE_PAUSE tidak memanggil ulang startForeground().
-                val toggleIntent = Intent(this, MotionOverlayService::class.java).apply {
-                    action = MotionOverlayService.ACTION_TOGGLE_PAUSE
-                }
-                startService(toggleIntent)
-            } catch (_: Throwable) {
-                syncTile()
-                openMainActivity()
-            }
-            return
-        }
-
-        if (!Settings.canDrawOverlays(this)) {
-            applyTileState(Tile.STATE_INACTIVE, STATUS_NO_OVERLAY)
-            openMainActivity()
-            return
-        }
-
-        val prefs = getSharedPreferences(MotionOverlayService.PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit()
-            .putBoolean(MotionOverlayService.KEY_SERVICE_ENABLED, true)
-            .putBoolean(MotionOverlayService.KEY_PAUSED, false)
-            .apply()
-
-        applyTileState(Tile.STATE_ACTIVE, STATUS_STARTING)
-
-        try {
-            val startIntent = Intent(this, MotionOverlayService::class.java)
-            ContextCompat.startForegroundService(this, startIntent)
-        } catch (_: Throwable) {
-            prefs.edit()
-                .putBoolean(MotionOverlayService.KEY_SERVICE_ENABLED, false)
-                .apply()
-            syncTile()
-            openMainActivity()
-        }
-    }
-
-    private fun syncTile() {
-        val prefs = getSharedPreferences(MotionOverlayService.PREFS_NAME, Context.MODE_PRIVATE)
-        val running = MotionOverlayService.isRunning
-        val paused = if (running) {
-            MotionOverlayService.isPaused
-        } else {
-            safeGetBoolean(prefs, MotionOverlayService.KEY_PAUSED, false)
-        }
+        mainHandler.removeCallbacks(fallbackSyncRunnable)
 
         when {
-            running && !paused -> applyTileState(Tile.STATE_ACTIVE, STATUS_ACTIVE)
-            running && paused -> applyTileState(Tile.STATE_INACTIVE, STATUS_PAUSED)
-            !Settings.canDrawOverlays(this) -> applyTileState(Tile.STATE_INACTIVE, STATUS_NO_OVERLAY)
-            else -> applyTileState(Tile.STATE_INACTIVE, STATUS_OFF)
+            !MotionOverlayService.isRunning -> handleStartOverlay()
+            MotionOverlayService.isPaused -> handleResumeOverlay()
+            else -> handleStopOverlay()
         }
     }
 
-    private fun applyTileState(state: Int, statusText: String) {
+    private fun handleStartOverlay() {
+        if (!Settings.canDrawOverlays(this)) {
+            updateTile(overrideSubtitle = "Butuh izin")
+            startActivityAndCollapseCompat(
+                intent = buildOverlayPermissionIntent(),
+                requestCode = REQ_OPEN_OVERLAY_SETTINGS,
+                fallbackIntent = buildMainActivityIntent(),
+                fallbackRequestCode = REQ_OPEN_MAIN
+            )
+            return
+        }
+
+        val prefs = getSharedPreferences(MotionConfig.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean(MotionConfig.KEY_SERVICE_ENABLED, true)
+            .putBoolean(MotionConfig.KEY_PAUSED, false)
+            .apply()
+
+        val startIntent = Intent(this, MotionOverlayService::class.java)
+        try {
+            ContextCompat.startForegroundService(this, startIntent)
+            applyTileState(
+                state = Tile.STATE_ACTIVE,
+                subtitle = "Menyalakan...",
+                description = "TenangdiJalan sedang diaktifkan."
+            )
+            scheduleFallbackSync()
+        } catch (_: Throwable) {
+            // Android 14/15/16 atau OEM bisa menolak start FGS langsung dari TileService
+            // saat belum ada window overlay/activity yang visible.
+            prefs.edit().putBoolean(MotionConfig.KEY_SERVICE_ENABLED, false).apply()
+            applyTileState(
+                state = Tile.STATE_INACTIVE,
+                subtitle = "Buka app",
+                description = "Gagal menyalakan langsung. Membuka TenangdiJalan."
+            )
+            startActivityAndCollapseCompat(
+                intent = buildMainActivityIntent(),
+                requestCode = REQ_OPEN_MAIN
+            )
+        }
+    }
+
+    private fun handleResumeOverlay() {
+        val resumeIntent = Intent(this, MotionOverlayService::class.java).apply {
+            action = MotionConfig.ACTION_TOGGLE_PAUSE
+        }
+        try {
+            startService(resumeIntent)
+            applyTileState(
+                state = Tile.STATE_ACTIVE,
+                subtitle = "Melanjutkan...",
+                description = "TenangdiJalan sedang dilanjutkan."
+            )
+            scheduleFallbackSync()
+        } catch (_: Throwable) {
+            startActivityAndCollapseCompat(
+                intent = buildMainActivityIntent(),
+                requestCode = REQ_OPEN_MAIN
+            )
+        }
+    }
+
+    private fun handleStopOverlay() {
+        val stopIntent = Intent(this, MotionOverlayService::class.java).apply {
+            action = MotionConfig.ACTION_STOP_SERVICE
+        }
+        try {
+            startService(stopIntent)
+            applyTileState(
+                state = Tile.STATE_INACTIVE,
+                subtitle = "Mematikan...",
+                description = "TenangdiJalan sedang dihentikan."
+            )
+            scheduleFallbackSync()
+        } catch (_: Throwable) {
+            try {
+                stopService(Intent(this, MotionOverlayService::class.java))
+            } catch (_: Throwable) {
+            }
+            getSharedPreferences(MotionConfig.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(MotionConfig.KEY_SERVICE_ENABLED, false)
+                .putBoolean(MotionConfig.KEY_PAUSED, false)
+                .apply()
+            updateTile()
+        }
+    }
+
+    private fun scheduleFallbackSync() {
+        mainHandler.removeCallbacks(fallbackSyncRunnable)
+        mainHandler.postDelayed(fallbackSyncRunnable, SYNC_FALLBACK_DELAY_MS)
+    }
+
+    private fun updateTile(overrideSubtitle: String? = null) {
+        val hasOverlayPerm = Settings.canDrawOverlays(this)
+        val running = MotionOverlayService.isRunning
+        val paused = MotionOverlayService.isPaused
+
+        when {
+            running && paused -> applyTileState(
+                state = Tile.STATE_INACTIVE,
+                subtitle = overrideSubtitle ?: "Dijeda",
+                description = "TenangdiJalan dijeda. Ketuk untuk melanjutkan."
+            )
+            running -> applyTileState(
+                state = Tile.STATE_ACTIVE,
+                subtitle = overrideSubtitle ?: "Aktif",
+                description = "TenangdiJalan aktif. Ketuk untuk menghentikan."
+            )
+            !hasOverlayPerm -> applyTileState(
+                state = Tile.STATE_INACTIVE,
+                subtitle = overrideSubtitle ?: "Butuh izin",
+                description = "TenangdiJalan membutuhkan izin tampil di atas aplikasi."
+            )
+            else -> applyTileState(
+                state = Tile.STATE_INACTIVE,
+                subtitle = overrideSubtitle ?: "Mati",
+                description = "TenangdiJalan mati. Ketuk untuk mengaktifkan."
+            )
+        }
+    }
+
+    private fun applyTileState(state: Int, subtitle: String, description: String) {
         val tile = qsTile ?: return
-        tile.label = TILE_LABEL
-        // Pakai ikon bawaan sistem yang sama dengan notifikasi service agar bebas error drawable hilang.
-        tile.icon = Icon.createWithResource(this, android.R.drawable.ic_menu_compass)
         tile.state = state
-        tile.contentDescription = "$TILE_LABEL: $statusText"
+        tile.label = "TenangdiJalan"
+        tile.icon = Icon.createWithResource(this, android.R.drawable.ic_menu_compass)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = statusText
+            tile.subtitle = subtitle
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            tile.stateDescription = statusText
+            tile.contentDescription = description
         }
         tile.updateTile()
     }
 
-    private fun openMainActivity() {
-        val action = {
-            val launchIntent = Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    val pi = PendingIntent.getActivity(
-                        this,
-                        101,
-                        launchIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
-                    startActivityAndCollapse(pi)
-                } else {
-                    @Suppress("DEPRECATION")
-                    startActivityAndCollapse(launchIntent)
-                }
-            } catch (_: Throwable) {
-                try {
-                    startActivity(launchIntent)
-                } catch (_: Throwable) {
-                }
-            }
-        }
-        if (isLocked) {
-            unlockAndRun(action)
-        } else {
-            action()
+    private fun buildOverlayPermissionIntent(): Intent {
+        return Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName")
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
 
-    private fun safeGetBoolean(prefs: SharedPreferences, key: String, default: Boolean): Boolean {
-        return try {
-            prefs.getBoolean(key, default)
-        } catch (_: ClassCastException) {
-            when (val raw = prefs.all[key]) {
-                is Boolean -> raw
-                is Number -> raw.toInt() != 0
-                is String -> when (raw.trim().lowercase(Locale.ROOT)) {
-                    "true", "1" -> true
-                    "false", "0" -> false
-                    else -> default
-                }
-                else -> default
+    private fun buildMainActivityIntent(): Intent {
+        return Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+    }
+
+    private fun startActivityAndCollapseCompat(
+        intent: Intent,
+        requestCode: Int,
+        fallbackIntent: Intent? = null,
+        fallbackRequestCode: Int = REQ_OPEN_MAIN
+    ) {
+        fun launch(target: Intent, reqCode: Int) {
+            target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pi = PendingIntent.getActivity(
+                    this,
+                    reqCode,
+                    target,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                startActivityAndCollapse(pi)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(target)
             }
+        }
+
+        val action = Runnable {
+            try {
+                launch(intent, requestCode)
+            } catch (_: Throwable) {
+                if (fallbackIntent != null) {
+                    try {
+                        launch(fallbackIntent, fallbackRequestCode)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+
+        if (isLocked) {
+            unlockAndRun(action)
+        } else {
+            action.run()
         }
     }
 }
