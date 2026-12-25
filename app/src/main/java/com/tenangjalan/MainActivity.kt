@@ -42,20 +42,21 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import android.widget.ImageView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
-import org.json.JSONArray
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
-import java.io.File
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
@@ -84,12 +85,12 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_SCROLL_Y = "state_scroll_y"
         private const val GITHUB_RELEASES_API =
             "https://api.github.com/repos/Yourhub-admin/TenangdiJalan/releases/latest"
-        private const val TRIP_HISTORY_FILENAME = "trip_smoothness_history.json"
+        private const val LEGACY_KEY_SOFT_PAUSE_MINUTES = "soft_pause_minutes"
 
         private const val SERVICE_SYNC_INTERVAL_MS = 120L
         private const val SERVICE_SYNC_MAX_POLLS = 6
 
-        // UI-only persistence keys (tidak menyentuh MotionConfig)
+        // UI-only persistence keys (tidak menyentuh skema MotionConfig)
         private const val UI_CARD_PROFILE = "ui_card_profile_expanded"
         private const val UI_CARD_APPEARANCE = "ui_card_appearance_expanded"
         private const val UI_CARD_EXTRUDE = "ui_card_extrude_expanded"
@@ -126,17 +127,16 @@ class MainActivity : AppCompatActivity() {
         private const val COL_DANGER_BG = 0xFF33151B.toInt()
     }
 
+    private data class SliderWidgets(
+        val row: LinearLayout,
+        val seekBar: SeekBar,
+        val valueText: TextView,
+        val labelText: TextView
+    )
+
     private lateinit var prefs: SharedPreferences
     private lateinit var settings: MotionConfig.MotionSettings
     private val mainHandler = Handler(Looper.getMainLooper())
-
-    // Extra prefs independen (dikelola bersama MotionOverlayService)
-    private var autoStartEnabled = false
-    private var edgePillSizePercent = MotionOverlayService.DEFAULT_EDGE_PILL_SIZE
-    private var edgePillOpacityPercent = MotionOverlayService.DEFAULT_EDGE_PILL_OPACITY
-    private var autoStopEnabled = true
-    private var softPauseMinutes = MotionOverlayService.DEFAULT_SOFT_PAUSE_MINUTES
-    private var autoStopMinutes = MotionOverlayService.DEFAULT_AUTO_STOP_MINUTES
 
     private var isBindingUi = false
     private var historyReceiverRegistered = false
@@ -144,6 +144,7 @@ class MainActivity : AppCompatActivity() {
     private var styleBroadcastScheduled = false
     private var isCheckingUpdate = false
     private var cachedOverlayGranted = false
+    private var lastHexBorderColor = 0
 
     // Service state polling & double-tap guard
     private var isServiceActionPending = false
@@ -177,7 +178,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Header & Hero Views
+    // Root & System Bar Inset Containers
     private lateinit var mainScrollView: ScrollView
     private lateinit var statusDotView: View
     private lateinit var statusTextView: TextView
@@ -214,7 +215,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sbColorValue: SeekBar
     private lateinit var valColorValue: TextView
     private lateinit var colorSwatchView: View
+    private lateinit var colorSwatchDrawable: GradientDrawable
     private lateinit var hexInput: EditText
+    private lateinit var hexInputDrawable: GradientDrawable
     private lateinit var hexErrorText: TextView
     private lateinit var btnApplyHex: TextView
     private val patternChipMap = LinkedHashMap<String, TextView>()
@@ -225,6 +228,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var valOpacity: TextView
     private lateinit var sbSize: SeekBar
     private lateinit var valSize: TextView
+    private lateinit var lblSpread: TextView
     private lateinit var sbSpread: SeekBar
     private lateinit var valSpread: TextView
 
@@ -240,8 +244,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sbExtrudeIntensity: SeekBar
     private lateinit var valExtrudeIntensity: TextView
 
-    // Card 4: GPS & Edge Pill (semua switch dipisah & independen)
+    // Card 4: GPS Adaptif & Edge Speed Pill (Opsi A: GPS Master Gate)
     private lateinit var swGpsMaster: Switch
+    private lateinit var gpsGateHintText: TextView
+    private lateinit var gpsSubControlsContainer: LinearLayout
     private lateinit var swAutoStart: Switch
     private lateinit var swEdgePill: Switch
     private val pillSideChipMap = LinkedHashMap<String, TextView>()
@@ -255,17 +261,18 @@ class MainActivity : AppCompatActivity() {
 
     // Card 5: Power Automation
     private lateinit var swSmartPause: Switch
-    private lateinit var sbSoftPauseMin: SeekBar
-    private lateinit var valSoftPauseMin: TextView
-    private lateinit var softPauseRowContainer: LinearLayout
+    private lateinit var sbSmartPauseMin: SeekBar
+    private lateinit var valSmartPauseMin: TextView
+    private lateinit var smartPauseRowContainer: LinearLayout
     private lateinit var swAutoStop: Switch
     private lateinit var sbAutoStopMin: SeekBar
     private lateinit var valAutoStopMin: TextView
     private lateinit var autoStopRowContainer: LinearLayout
     private lateinit var powerHintText: TextView
 
-    // Card 6: Smoothness & History
+    // Card 6: Smoothness & History (TripHistoryStore)
     private lateinit var swSmoothness: Switch
+    private lateinit var smoothnessStandbyHint: TextView
     private lateinit var historyListContainer: LinearLayout
     private lateinit var historyEmptyText: TextView
     private lateinit var historyMoreText: TextView
@@ -336,7 +343,10 @@ class MainActivity : AppCompatActivity() {
             prefsListenerRegistered = false
         }
         if (historyReceiverRegistered) {
-            try { unregisterReceiver(historyReceiver) } catch (_: Exception) {}
+            try {
+                unregisterReceiver(historyReceiver)
+            } catch (_: Exception) {
+            }
             historyReceiverRegistered = false
         }
         super.onDestroy()
@@ -370,7 +380,11 @@ class MainActivity : AppCompatActivity() {
                     scheduleStyleBroadcast(immediate = true)
                     Toast.makeText(this, "Izin lokasi aktif", Toast.LENGTH_SHORT).show()
                 } else {
-                    Toast.makeText(this, "Izin lokasi dibutuhkan untuk fitur GPS yang aktif", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        this,
+                        "Izin lokasi dibutuhkan agar fitur GPS berjalan akurat",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
             REQ_NOTIFICATION -> {
@@ -383,31 +397,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadAllPrefs() {
+        // Migrasi aman key lama soft_pause_minutes bila key baru belum ada
+        if (!prefs.contains(MotionConfig.KEY_SMART_PAUSE_MINUTES) &&
+            prefs.contains(LEGACY_KEY_SOFT_PAUSE_MINUTES)
+        ) {
+            val legacyMin = MotionConfig.safeGetInt(
+                prefs,
+                LEGACY_KEY_SOFT_PAUSE_MINUTES,
+                MotionConfig.DEFAULT_SMART_PAUSE_MINUTES
+            ).coerceIn(MotionConfig.MIN_SMART_PAUSE_MINUTES, MotionConfig.MAX_SMART_PAUSE_MINUTES)
+            prefs.edit()
+                .putInt(MotionConfig.KEY_SMART_PAUSE_MINUTES, legacyMin)
+                .remove(LEGACY_KEY_SOFT_PAUSE_MINUTES)
+                .apply()
+        }
         settings = MotionConfig.loadAndMigrate(prefs)
-        // Dipisah dari settings.gpsMasterEnabled agar switch benar-benar independen
-        autoStartEnabled = prefs.getBoolean(MotionConfig.KEY_AUTO_START, false)
-
-        edgePillSizePercent = prefs.getInt(
-            MotionOverlayService.KEY_EDGE_PILL_SIZE,
-            MotionOverlayService.DEFAULT_EDGE_PILL_SIZE
-        ).coerceIn(MotionOverlayService.MIN_EDGE_PILL_SIZE, MotionOverlayService.MAX_EDGE_PILL_SIZE)
-
-        edgePillOpacityPercent = prefs.getInt(
-            MotionOverlayService.KEY_EDGE_PILL_OPACITY,
-            MotionOverlayService.DEFAULT_EDGE_PILL_OPACITY
-        ).coerceIn(MotionOverlayService.MIN_EDGE_PILL_OPACITY, MotionOverlayService.MAX_EDGE_PILL_OPACITY)
-
-        autoStopEnabled = prefs.getBoolean(MotionOverlayService.KEY_AUTO_STOP_ENABLED, true)
-
-        softPauseMinutes = prefs.getInt(
-            MotionOverlayService.KEY_SOFT_PAUSE_MINUTES,
-            MotionOverlayService.DEFAULT_SOFT_PAUSE_MINUTES
-        ).coerceIn(MotionOverlayService.MIN_SOFT_PAUSE_MINUTES, MotionOverlayService.MAX_SOFT_PAUSE_MINUTES)
-
-        autoStopMinutes = prefs.getInt(
-            MotionOverlayService.KEY_AUTO_STOP_MINUTES,
-            MotionOverlayService.DEFAULT_AUTO_STOP_MINUTES
-        ).coerceIn(MotionOverlayService.MIN_AUTO_STOP_MINUTES, MotionOverlayService.MAX_AUTO_STOP_MINUTES)
     }
 
     private fun updatePrefsAndReload(block: SharedPreferences.Editor.() -> Unit) {
@@ -415,7 +419,7 @@ class MainActivity : AppCompatActivity() {
         editor.block()
         editor.apply()
         loadAllPrefs()
-        livePreview.applyState(settings, edgePillSizePercent, edgePillOpacityPercent)
+        livePreview.applyState(settings)
         refreshSummaries()
         scheduleStyleBroadcast(immediate = false)
     }
@@ -457,48 +461,54 @@ class MainActivity : AppCompatActivity() {
         bindStateToUi()
     }
 
-    // --- UI Construction (dibangun sekali, adaptif untuk layar pendek/landscape) ---
+    // --- UI Construction (full programmatic Kotlin + WindowInsets aman) ---
     private fun buildRootUi() {
         val config = resources.configuration
         val isCompactLayout =
             config.orientation == Configuration.ORIENTATION_LANDSCAPE || config.screenHeightDp < 640
         val previewWidthDp = when {
-            isCompactLayout -> 96
-            config.screenHeightDp < 740 -> 102
-            else -> 116
+            isCompactLayout -> 92
+            config.screenHeightDp < 740 -> 98
+            else -> 110
         }
         val previewHeightDp = when {
-            isCompactLayout -> 162
-            config.screenHeightDp < 740 -> 172
-            else -> 196
+            isCompactLayout -> 152
+            config.screenHeightDp < 740 -> 162
+            else -> 180
         }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(COL_BG)
-            fitsSystemWindows = true
         }
 
         val heroSection = buildHeroPreviewSection(previewWidthDp, previewHeightDp)
         val actionStrip = buildActionStrip()
         permissionBanner = buildPermissionBanner()
 
+        val baseSidePad = dp(16)
+        val baseTopPad = dp(10)
+        val baseBottomPad = dp(24)
+
         val topContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(10))
+            setPadding(baseSidePad, baseTopPad, baseSidePad, dp(8))
             setBackgroundColor(COL_BG)
         }
         topContainer.addView(buildHeaderRow())
         if (!isCompactLayout) {
-            topContainer.addView(spacerV(10))
+            topContainer.addView(spacerV(8))
             topContainer.addView(heroSection)
-            topContainer.addView(spacerV(10))
+            topContainer.addView(spacerV(8))
             topContainer.addView(actionStrip)
             topContainer.addView(permissionBanner)
         }
         root.addView(
             topContainer,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         )
 
         root.addView(
@@ -514,7 +524,7 @@ class MainActivity : AppCompatActivity() {
 
         val listContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(28))
+            setPadding(baseSidePad, dp(10), baseSidePad, baseBottomPad)
         }
 
         if (isCompactLayout) {
@@ -541,7 +551,10 @@ class MainActivity : AppCompatActivity() {
 
         mainScrollView.addView(
             listContainer,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         )
         root.addView(
             mainScrollView,
@@ -549,6 +562,30 @@ class MainActivity : AppCompatActivity() {
         )
 
         setContentView(root)
+
+        WindowCompat.getInsetsController(window, root).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            topContainer.setPadding(
+                baseSidePad + bars.left,
+                baseTopPad + bars.top,
+                baseSidePad + bars.right,
+                dp(8)
+            )
+            listContainer.setPadding(
+                baseSidePad + bars.left,
+                dp(10),
+                baseSidePad + bars.right,
+                baseBottomPad + bars.bottom
+            )
+            insets
+        }
+        ViewCompat.requestApplyInsets(root)
     }
 
     private fun buildHeaderRow(): View {
@@ -559,7 +596,7 @@ class MainActivity : AppCompatActivity() {
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val title = TextView(this).apply {
             text = "TenangdiJalan"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
         }
@@ -608,7 +645,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         livePreview = LiveDotPreviewView(this)
-        heroCard.addView(livePreview, LinearLayout.LayoutParams(dp(previewWidthDp), dp(previewHeightDp)))
+        heroCard.addView(
+            livePreview,
+            LinearLayout.LayoutParams(dp(previewWidthDp), dp(previewHeightDp))
+        )
         heroCard.addView(spacerH(14))
 
         val controlsCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -628,7 +668,7 @@ class MainActivity : AppCompatActivity() {
         controlsCol.addView(previewTitle)
         controlsCol.addView(spacerV(3))
         controlsCol.addView(previewHint)
-        controlsCol.addView(spacerV(10))
+        controlsCol.addView(spacerV(9))
 
         controlsCol.addView(miniLabel("Latar Preview"))
         controlsCol.addView(spacerV(4))
@@ -646,7 +686,7 @@ class MainActivity : AppCompatActivity() {
         modeRow.addView(spacerH(6))
         modeRow.addView(btnThemeLight, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         controlsCol.addView(modeRow)
-        controlsCol.addView(spacerV(8))
+        controlsCol.addView(spacerV(6))
 
         val paletteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         MotionConfig.previewThemes.forEachIndexed { idx, palette ->
@@ -663,7 +703,7 @@ class MainActivity : AppCompatActivity() {
             paletteRow.addView(chip, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
         controlsCol.addView(paletteRow)
-        controlsCol.addView(spacerV(10))
+        controlsCol.addView(spacerV(9))
 
         btnTestMotion = TextView(this).apply {
             text = "Tes Gerak"
@@ -677,10 +717,16 @@ class MainActivity : AppCompatActivity() {
         }
         controlsCol.addView(
             btnTestMotion,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         )
 
-        heroCard.addView(controlsCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        heroCard.addView(
+            controlsCol,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
         return heroCard
     }
 
@@ -696,7 +742,7 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Color.WHITE)
-            setPadding(dp(14), dp(11), dp(14), dp(11))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
             background = roundRect(COL_ACCENT, 12f)
             setOnClickListener { onPrimaryToggleClicked() }
         }
@@ -707,7 +753,7 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
-            setPadding(dp(16), dp(11), dp(16), dp(11))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
             background = roundRect(COL_CARD, 12f, COL_BORDER, 1)
             setOnClickListener { onPauseToggleClicked() }
         }
@@ -749,7 +795,7 @@ class MainActivity : AppCompatActivity() {
         return banner
     }
 
-    // --- Accordion Builder (tanpa scroll jump) ---
+    // --- Accordion Builder (ImageView ic_chevron_down, tanpa scroll jump) ---
     private fun buildAccordionCard(
         prefKey: String,
         defaultExpanded: Boolean,
@@ -788,18 +834,18 @@ class MainActivity : AppCompatActivity() {
         titleCol.addView(titleTv)
         titleCol.addView(spacerV(2))
         titleCol.addView(summaryTv)
-        
+
         val chevron = ImageView(this).apply {
-    setImageResource(R.drawable.ic_chevron_down)
-    scaleType = ImageView.ScaleType.CENTER_INSIDE
-    imageTintList = ColorStateList.valueOf(COL_TEXT_SECONDARY) // atau Color.WHITE kalau mau terang
-    rotation = if (initiallyExpanded) 180f else 0f
-    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-    layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
-        gravity = Gravity.CENTER_VERTICAL
-        marginStart = dp(8)
-    }
-}
+            setImageResource(R.drawable.ic_chevron_down)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            imageTintList = ColorStateList.valueOf(COL_TEXT_SECONDARY)
+            rotation = if (initiallyExpanded) 180f else 0f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                marginStart = dp(8)
+            }
+        }
 
         header.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(chevron)
@@ -822,9 +868,9 @@ class MainActivity : AppCompatActivity() {
             body.visibility = if (nextExpanded) View.VISIBLE else View.GONE
             divider.visibility = if (nextExpanded) View.VISIBLE else View.GONE
             chevron.animate()
-    .rotation(if (nextExpanded) 180f else 0f)
-    .setDuration(180L)
-    .start()
+                .rotation(if (nextExpanded) 180f else 0f)
+                .setDuration(180L)
+                .start()
         }
 
         card.addView(header)
@@ -872,7 +918,7 @@ class MainActivity : AppCompatActivity() {
             body.addView(profileDescText)
             body.addView(spacerV(12))
 
-            val (row, sb, valTv) = buildSliderRow(
+            val sens = buildSliderRow(
                 label = "Sensitivitas Gerak",
                 min = MotionConfig.MIN_SENSITIVITY,
                 max = MotionConfig.MAX_SENSITIVITY,
@@ -886,13 +932,13 @@ class MainActivity : AppCompatActivity() {
                     bindProfileChipHighlights()
                 }
             }
-            sbSensitivity = sb
-            valSensitivity = valTv
-            body.addView(row)
+            sbSensitivity = sens.seekBar
+            valSensitivity = sens.valueText
+            body.addView(sens.row)
         }
     }
 
-    // --- Card 2: Tampilan & Warna Titik (2D Spectrum + Brightness + HEX Manual) ---
+    // --- Card 2: Tampilan & Warna Titik (Standar / Rintik / Dinamis) ---
     private fun buildAppearanceCard(): View {
         return buildAccordionCard(
             prefKey = UI_CARD_APPEARANCE,
@@ -924,7 +970,7 @@ class MainActivity : AppCompatActivity() {
             )
             body.addView(spacerV(10))
 
-            val (valRow, valSb, valTv) = buildSliderRow(
+            val colorVal = buildSliderRow(
                 label = "Kecerahan Warna",
                 min = 0,
                 max = 100,
@@ -949,9 +995,9 @@ class MainActivity : AppCompatActivity() {
                     syncColorUi(updateHexText = true)
                 }
             }
-            sbColorValue = valSb
-            valColorValue = valTv
-            body.addView(valRow)
+            sbColorValue = colorVal.seekBar
+            valColorValue = colorVal.valueText
+            body.addView(colorVal.row)
             body.addView(spacerV(10))
 
             body.addView(miniLabel("Kode Warna HEX Manual"))
@@ -961,12 +1007,13 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            colorSwatchView = View(this).apply {
-                background = roundRect(settings.dotColor, 8f, COL_BORDER, 1)
-            }
+            colorSwatchDrawable = roundRect(settings.dotColor, 8f, COL_BORDER, 1)
+            colorSwatchView = View(this).apply { background = colorSwatchDrawable }
             hexRow.addView(colorSwatchView, LinearLayout.LayoutParams(dp(36), dp(36)))
             hexRow.addView(spacerH(8))
 
+            hexInputDrawable = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
+            lastHexBorderColor = COL_BORDER
             hexInput = EditText(this).apply {
                 hint = "#FFFFFF"
                 setHintTextColor(COL_TEXT_MUTED)
@@ -980,7 +1027,7 @@ class MainActivity : AppCompatActivity() {
                 filters = arrayOf(InputFilter.LengthFilter(16))
                 isSingleLine = true
                 setPadding(dp(12), dp(8), dp(12), dp(8))
-                background = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
+                background = hexInputDrawable
                 setOnEditorActionListener { _, actionId, _ ->
                     if (actionId == EditorInfo.IME_ACTION_DONE) {
                         applyHexFromInput()
@@ -992,14 +1039,14 @@ class MainActivity : AppCompatActivity() {
                     override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                         if (!isBindingUi && hexErrorText.visibility == View.VISIBLE) {
                             hexErrorText.visibility = View.GONE
-                            background = roundRect(COL_CARD_SUBTLE, 9f, COL_ACCENT, 1)
+                            setHexBorderColor(COL_ACCENT)
                         }
                     }
                     override fun afterTextChanged(s: Editable?) = Unit
                 })
                 setOnFocusChangeListener { _, hasFocus ->
                     if (hexErrorText.visibility != View.VISIBLE) {
-                        background = roundRect(COL_CARD_SUBTLE, 9f, if (hasFocus) COL_ACCENT else COL_BORDER, 1)
+                        setHexBorderColor(if (hasFocus) COL_ACCENT else COL_BORDER)
                     }
                 }
             }
@@ -1031,53 +1078,61 @@ class MainActivity : AppCompatActivity() {
 
             body.addView(miniLabel("Pola Gerak"))
             body.addView(spacerV(5))
-            body.addView(buildSegmentedRow(
-                items = listOf(
-                    MotionConfig.PATTERN_RAINDROP to "Rintik",
-                    MotionConfig.PATTERN_DYNAMIC to "Dinamis"
-                ),
-                mapOut = patternChipMap
-            ) { id ->
-                updatePrefsAndReload { putString(MotionConfig.KEY_PATTERN, id) }
-                bindAppearanceChipHighlights()
-            })
+            body.addView(
+                buildSegmentedRow(
+                    items = listOf(
+                        MotionConfig.PATTERN_STANDARD to "Standar",
+                        MotionConfig.PATTERN_RAINDROP to "Rintik",
+                        MotionConfig.PATTERN_DYNAMIC to "Dinamis"
+                    ),
+                    mapOut = patternChipMap
+                ) { id ->
+                    updatePrefsAndReload { putString(MotionConfig.KEY_PATTERN, id) }
+                    bindAppearanceChipHighlights()
+                    bindSpreadLabel()
+                }
+            )
             body.addView(spacerV(10))
 
             body.addView(miniLabel("Area Titik"))
             body.addView(spacerV(5))
-            body.addView(buildSegmentedRow(
-                items = listOf(
-                    MotionConfig.AREA_FULL to "Full Sisi",
-                    MotionConfig.AREA_SIDES to "Pinggir"
-                ),
-                mapOut = areaChipMap
-            ) { id ->
-                updatePrefsAndReload {
-                    putString(MotionConfig.KEY_AREA_MODE, id)
-                    markCustomPresetIfTuned(this)
+            body.addView(
+                buildSegmentedRow(
+                    items = listOf(
+                        MotionConfig.AREA_FULL to "Full Sisi",
+                        MotionConfig.AREA_SIDES to "Pinggir"
+                    ),
+                    mapOut = areaChipMap
+                ) { id ->
+                    updatePrefsAndReload {
+                        putString(MotionConfig.KEY_AREA_MODE, id)
+                        markCustomPresetIfTuned(this)
+                    }
+                    bindAppearanceChipHighlights()
+                    bindProfileChipHighlights()
                 }
-                bindAppearanceChipHighlights()
-                bindProfileChipHighlights()
-            })
+            )
             body.addView(spacerV(10))
 
             body.addView(miniLabel("Kepadatan"))
             body.addView(spacerV(5))
-            body.addView(buildSegmentedRow(
-                items = listOf(
-                    MotionConfig.DENSITY_LOW to "Sedikit",
-                    MotionConfig.DENSITY_NORMAL to "Normal",
-                    MotionConfig.DENSITY_HIGH to "Banyak"
-                ),
-                mapOut = densityChipMap
-            ) { id ->
-                updatePrefsAndReload {
-                    putString(MotionConfig.KEY_DENSITY, id)
-                    markCustomPresetIfTuned(this)
+            body.addView(
+                buildSegmentedRow(
+                    items = listOf(
+                        MotionConfig.DENSITY_LOW to "Sedikit",
+                        MotionConfig.DENSITY_NORMAL to "Normal",
+                        MotionConfig.DENSITY_HIGH to "Banyak"
+                    ),
+                    mapOut = densityChipMap
+                ) { id ->
+                    updatePrefsAndReload {
+                        putString(MotionConfig.KEY_DENSITY, id)
+                        markCustomPresetIfTuned(this)
+                    }
+                    bindAppearanceChipHighlights()
+                    bindProfileChipHighlights()
                 }
-                bindAppearanceChipHighlights()
-                bindProfileChipHighlights()
-            })
+            )
             body.addView(spacerV(10))
 
             body.addView(miniLabel("Bentuk Titik"))
@@ -1104,7 +1159,7 @@ class MainActivity : AppCompatActivity() {
             body.addView(shapeScroll)
             body.addView(spacerV(12))
 
-            val (opRow, opSb, opTv) = buildSliderRow(
+            val op = buildSliderRow(
                 label = "Opasitas Titik",
                 min = MotionConfig.MIN_OPACITY,
                 max = MotionConfig.MAX_OPACITY,
@@ -1118,12 +1173,12 @@ class MainActivity : AppCompatActivity() {
                     bindProfileChipHighlights()
                 }
             }
-            sbOpacity = opSb
-            valOpacity = opTv
-            body.addView(opRow)
+            sbOpacity = op.seekBar
+            valOpacity = op.valueText
+            body.addView(op.row)
             body.addView(spacerV(8))
 
-            val (szRow, szSb, szTv) = buildSliderRow(
+            val sz = buildSliderRow(
                 label = "Ukuran Titik",
                 min = MotionConfig.MIN_DOT_SIZE,
                 max = MotionConfig.MAX_DOT_SIZE,
@@ -1137,12 +1192,12 @@ class MainActivity : AppCompatActivity() {
                     bindProfileChipHighlights()
                 }
             }
-            sbSize = szSb
-            valSize = szTv
-            body.addView(szRow)
+            sbSize = sz.seekBar
+            valSize = sz.valueText
+            body.addView(sz.row)
             body.addView(spacerV(8))
 
-            val (spRow, spSb, spTv) = buildSliderRow(
+            val sp = buildSliderRow(
                 label = "Sebaran Area",
                 min = MotionConfig.MIN_SPREAD,
                 max = MotionConfig.MAX_SPREAD,
@@ -1156,9 +1211,10 @@ class MainActivity : AppCompatActivity() {
                     bindProfileChipHighlights()
                 }
             }
-            sbSpread = spSb
-            valSpread = spTv
-            body.addView(spRow)
+            lblSpread = sp.labelText
+            sbSpread = sp.seekBar
+            valSpread = sp.valueText
+            body.addView(sp.row)
         }
     }
 
@@ -1191,41 +1247,45 @@ class MainActivity : AppCompatActivity() {
 
             extrudeControlsContainer.addView(miniLabel("Mode Reaksi"))
             extrudeControlsContainer.addView(spacerV(5))
-            extrudeControlsContainer.addView(buildSegmentedRow(
-                items = listOf(
-                    MotionConfig.EXTRUDE_MODE_IMPULSE to "Impuls",
-                    MotionConfig.EXTRUDE_MODE_SPEED to "Kecepatan"
-                ),
-                mapOut = extrudeModeChipMap
-            ) { id ->
-                updatePrefsAndReload {
-                    putString(MotionConfig.KEY_EXTRUDE_MODE, id)
-                    markCustomPresetIfTuned(this)
+            extrudeControlsContainer.addView(
+                buildSegmentedRow(
+                    items = listOf(
+                        MotionConfig.EXTRUDE_MODE_IMPULSE to "Impuls",
+                        MotionConfig.EXTRUDE_MODE_SPEED to "Kecepatan"
+                    ),
+                    mapOut = extrudeModeChipMap
+                ) { id ->
+                    updatePrefsAndReload {
+                        putString(MotionConfig.KEY_EXTRUDE_MODE, id)
+                        markCustomPresetIfTuned(this)
+                    }
+                    bindExtrudeChipHighlights()
+                    bindProfileChipHighlights()
                 }
-                bindExtrudeChipHighlights()
-                bindProfileChipHighlights()
-            })
+            )
             extrudeControlsContainer.addView(spacerV(10))
 
             extrudeControlsContainer.addView(miniLabel("Gaya Jejak"))
             extrudeControlsContainer.addView(spacerV(5))
-            extrudeControlsContainer.addView(buildSegmentedRow(
-                items = listOf(
-                    MotionConfig.EXTRUDE_STYLE_SOLID to "Solid",
-                    MotionConfig.EXTRUDE_STYLE_DASHED to "Putus-putus"
-                ),
-                mapOut = extrudeStyleChipMap
-            ) { id ->
-                updatePrefsAndReload {
-                    putString(MotionConfig.KEY_EXTRUDE_STYLE, id)
-                    markCustomPresetIfTuned(this)
+            extrudeControlsContainer.addView(
+                buildSegmentedRow(
+                    items = listOf(
+                        MotionConfig.EXTRUDE_STYLE_SOLID to "Solid",
+                        MotionConfig.EXTRUDE_STYLE_DASHED to "Putus-putus"
+                    ),
+                    mapOut = extrudeStyleChipMap
+                ) { id ->
+                    updatePrefsAndReload {
+                        putString(MotionConfig.KEY_EXTRUDE_STYLE, id)
+                        markCustomPresetIfTuned(this)
+                    }
+                    bindExtrudeChipHighlights()
+                    bindProfileChipHighlights()
                 }
-                bindExtrudeChipHighlights()
-                bindProfileChipHighlights()
-            })
+            )
             extrudeControlsContainer.addView(spacerV(12))
 
-            val (lenRow, lenSb, lenTv) = buildSliderRow(
+            val len = buildSliderRow(
                 label = "Panjang Jejak",
                 min = MotionConfig.MIN_EXTRUDE_LENGTH,
                 max = MotionConfig.MAX_EXTRUDE_LENGTH,
@@ -1239,12 +1299,12 @@ class MainActivity : AppCompatActivity() {
                     bindProfileChipHighlights()
                 }
             }
-            sbExtrudeLength = lenSb
-            valExtrudeLength = lenTv
-            extrudeControlsContainer.addView(lenRow)
+            sbExtrudeLength = len.seekBar
+            valExtrudeLength = len.valueText
+            extrudeControlsContainer.addView(len.row)
             extrudeControlsContainer.addView(spacerV(8))
 
-            val (thRow, thSb, thTv) = buildSliderRow(
+            val th = buildSliderRow(
                 label = "Ketebalan",
                 min = MotionConfig.MIN_EXTRUDE_THICKNESS,
                 max = MotionConfig.MAX_EXTRUDE_THICKNESS,
@@ -1258,12 +1318,12 @@ class MainActivity : AppCompatActivity() {
                     bindProfileChipHighlights()
                 }
             }
-            sbExtrudeThickness = thSb
-            valExtrudeThickness = thTv
-            extrudeControlsContainer.addView(thRow)
+            sbExtrudeThickness = th.seekBar
+            valExtrudeThickness = th.valueText
+            extrudeControlsContainer.addView(th.row)
             extrudeControlsContainer.addView(spacerV(8))
 
-            val (inRow, inSb, inTv) = buildSliderRow(
+            val inten = buildSliderRow(
                 label = "Intensitas",
                 min = MotionConfig.MIN_EXTRUDE_INTENSITY,
                 max = MotionConfig.MAX_EXTRUDE_INTENSITY,
@@ -1277,15 +1337,15 @@ class MainActivity : AppCompatActivity() {
                     bindProfileChipHighlights()
                 }
             }
-            sbExtrudeIntensity = inSb
-            valExtrudeIntensity = inTv
-            extrudeControlsContainer.addView(inRow)
+            sbExtrudeIntensity = inten.seekBar
+            valExtrudeIntensity = inten.valueText
+            extrudeControlsContainer.addView(inten.row)
 
             body.addView(extrudeControlsContainer)
         }
     }
 
-    // --- Card 4: GPS Adaptif & Edge Speed Pill (semua switch dipisah & independen) ---
+    // --- Card 4: GPS Adaptif & Edge Speed Pill (Opsi A: Master Gate) ---
     private fun buildGpsCard(): View {
         return buildAccordionCard(
             prefKey = UI_CARD_GPS,
@@ -1295,7 +1355,7 @@ class MainActivity : AppCompatActivity() {
         ) { body ->
             val (masterRow, masterSw) = buildSwitchRow(
                 title = "GPS Master",
-                subtitle = "Baca data lokasi & kecepatan GPS live secara mandiri"
+                subtitle = "Sakelar utama hardware GPS untuk Auto-Start, Edge Pill & Skor Kehalusan"
             ) { checked ->
                 if (!isBindingUi) {
                     updatePrefsAndReload {
@@ -1304,13 +1364,20 @@ class MainActivity : AppCompatActivity() {
                     if (checked) {
                         promptLocationPermissionIfNeeded()
                     }
+                    bindGpsEnabledState()
                     updatePowerHint()
                     refreshServiceStatusAndPermissions()
-                    bindGpsEnabledState()
                 }
             }
             swGpsMaster = masterSw
             body.addView(masterRow)
+
+            gpsGateHintText = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(COL_WARNING)
+                setPadding(0, dp(6), 0, 0)
+            }
+            body.addView(gpsGateHintText)
             body.addView(spacerV(10))
             body.addView(
                 View(this).apply { setBackgroundColor(COL_BORDER) },
@@ -1318,62 +1385,60 @@ class MainActivity : AppCompatActivity() {
             )
             body.addView(spacerV(10))
 
+            gpsSubControlsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
             val (autoRow, autoSw) = buildSwitchRow(
                 title = "Bangun Otomatis (Auto-Start)",
-                subtitle = "Otomatis jalankan overlay saat GPS mendeteksi kendaraan bergerak"
+                subtitle = "Bangunkan overlay dari Smart Pause saat GPS mendeteksi kendaraan jalan"
             ) { checked ->
                 if (!isBindingUi) {
                     updatePrefsAndReload { putBoolean(MotionConfig.KEY_AUTO_START, checked) }
-                    if (checked) {
-                        promptLocationPermissionIfNeeded()
-                    }
                     updatePowerHint()
                     refreshServiceStatusAndPermissions()
                 }
             }
             swAutoStart = autoSw
-            body.addView(autoRow)
-            body.addView(spacerV(10))
-            body.addView(
+            gpsSubControlsContainer.addView(autoRow)
+            gpsSubControlsContainer.addView(spacerV(10))
+            gpsSubControlsContainer.addView(
                 View(this).apply { setBackgroundColor(COL_BORDER) },
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
             )
-            body.addView(spacerV(10))
+            gpsSubControlsContainer.addView(spacerV(10))
 
             val (pillRow, pillSw) = buildSwitchRow(
                 title = "Tampilkan Edge Speed Pill",
-                subtitle = "Indikator km/j kecil di tepi layar (independen)"
+                subtitle = "Indikator km/j ringkas di tepi layar"
             ) { checked ->
                 if (!isBindingUi) {
                     updatePrefsAndReload { putBoolean(MotionConfig.KEY_EDGE_PILL_ENABLED, checked) }
-                    if (checked) {
-                        promptLocationPermissionIfNeeded()
-                    }
                     bindGpsEnabledState()
                     refreshServiceStatusAndPermissions()
                 }
             }
             swEdgePill = pillSw
-            body.addView(pillRow)
-            body.addView(spacerV(10))
+            gpsSubControlsContainer.addView(pillRow)
+            gpsSubControlsContainer.addView(spacerV(10))
 
             pillControlsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
             pillControlsContainer.addView(miniLabel("Sisi Layar"))
             pillControlsContainer.addView(spacerV(5))
-            pillControlsContainer.addView(buildSegmentedRow(
-                items = listOf(
-                    MotionConfig.EDGE_PILL_LEFT to "Kiri",
-                    MotionConfig.EDGE_PILL_RIGHT to "Kanan"
-                ),
-                mapOut = pillSideChipMap
-            ) { id ->
-                updatePrefsAndReload { putString(MotionConfig.KEY_EDGE_PILL_SIDE, id) }
-                bindPillChipHighlights()
-            })
+            pillControlsContainer.addView(
+                buildSegmentedRow(
+                    items = listOf(
+                        MotionConfig.EDGE_PILL_LEFT to "Kiri",
+                        MotionConfig.EDGE_PILL_RIGHT to "Kanan"
+                    ),
+                    mapOut = pillSideChipMap
+                ) { id ->
+                    updatePrefsAndReload { putString(MotionConfig.KEY_EDGE_PILL_SIDE, id) }
+                    bindPillChipHighlights()
+                }
+            )
             pillControlsContainer.addView(spacerV(12))
 
-            val (pyRow, pySb, pyTv) = buildSliderRow(
+            val py = buildSliderRow(
                 label = "Posisi Vertikal Pill",
                 min = MotionConfig.MIN_EDGE_PILL_Y,
                 max = MotionConfig.MAX_EDGE_PILL_Y,
@@ -1383,39 +1448,39 @@ class MainActivity : AppCompatActivity() {
                     updatePrefsAndReload { putInt(MotionConfig.KEY_EDGE_PILL_Y_PERCENT, newVal) }
                 }
             }
-            sbPillY = pySb
-            valPillY = pyTv
-            pillControlsContainer.addView(pyRow)
+            sbPillY = py.seekBar
+            valPillY = py.valueText
+            pillControlsContainer.addView(py.row)
             pillControlsContainer.addView(spacerV(8))
 
-            val (psRow, psSb, psTv) = buildSliderRow(
+            val ps = buildSliderRow(
                 label = "Ukuran Pill",
-                min = MotionOverlayService.MIN_EDGE_PILL_SIZE,
-                max = MotionOverlayService.MAX_EDGE_PILL_SIZE,
+                min = MotionConfig.MIN_EDGE_PILL_SIZE,
+                max = MotionConfig.MAX_EDGE_PILL_SIZE,
                 unit = "%"
             ) { newVal, fromUser ->
                 if (fromUser && !isBindingUi) {
-                    updatePrefsAndReload { putInt(MotionOverlayService.KEY_EDGE_PILL_SIZE, newVal) }
+                    updatePrefsAndReload { putInt(MotionConfig.KEY_EDGE_PILL_SIZE, newVal) }
                 }
             }
-            sbPillSize = psSb
-            valPillSize = psTv
-            pillControlsContainer.addView(psRow)
+            sbPillSize = ps.seekBar
+            valPillSize = ps.valueText
+            pillControlsContainer.addView(ps.row)
             pillControlsContainer.addView(spacerV(8))
 
-            val (poRow, poSb, poTv) = buildSliderRow(
+            val po = buildSliderRow(
                 label = "Opasitas Pill",
-                min = MotionOverlayService.MIN_EDGE_PILL_OPACITY,
-                max = MotionOverlayService.MAX_EDGE_PILL_OPACITY,
+                min = MotionConfig.MIN_EDGE_PILL_OPACITY,
+                max = MotionConfig.MAX_EDGE_PILL_OPACITY,
                 unit = "%"
             ) { newVal, fromUser ->
                 if (fromUser && !isBindingUi) {
-                    updatePrefsAndReload { putInt(MotionOverlayService.KEY_EDGE_PILL_OPACITY, newVal) }
+                    updatePrefsAndReload { putInt(MotionConfig.KEY_EDGE_PILL_OPACITY, newVal) }
                 }
             }
-            sbPillOpacity = poSb
-            valPillOpacity = poTv
-            pillControlsContainer.addView(poRow)
+            sbPillOpacity = po.seekBar
+            valPillOpacity = po.valueText
+            pillControlsContainer.addView(po.row)
             pillControlsContainer.addView(spacerV(6))
 
             pillControlsContainer.addView(TextView(this).apply {
@@ -1424,7 +1489,8 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(COL_TEXT_MUTED)
             })
 
-            body.addView(pillControlsContainer)
+            gpsSubControlsContainer.addView(pillControlsContainer)
+            body.addView(gpsSubControlsContainer)
         }
     }
 
@@ -1442,7 +1508,7 @@ class MainActivity : AppCompatActivity() {
             ) { checked ->
                 if (!isBindingUi) {
                     updatePrefsAndReload { putBoolean(MotionConfig.KEY_SMART_PAUSE, checked) }
-                    setContainerEnabled(softPauseRowContainer, checked)
+                    setContainerEnabled(smartPauseRowContainer, checked)
                     updatePowerHint()
                 }
             }
@@ -1450,22 +1516,22 @@ class MainActivity : AppCompatActivity() {
             body.addView(spRow)
             body.addView(spacerV(8))
 
-            softPauseRowContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            val (spmRow, spmSb, spmTv) = buildSliderRow(
+            smartPauseRowContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val spm = buildSliderRow(
                 label = "Waktu Jeda Otomatis",
-                min = MotionOverlayService.MIN_SOFT_PAUSE_MINUTES,
-                max = MotionOverlayService.MAX_SOFT_PAUSE_MINUTES,
+                min = MotionConfig.MIN_SMART_PAUSE_MINUTES,
+                max = MotionConfig.MAX_SMART_PAUSE_MINUTES,
                 unit = " mnt"
             ) { newVal, fromUser ->
                 if (fromUser && !isBindingUi) {
-                    updatePrefsAndReload { putInt(MotionOverlayService.KEY_SOFT_PAUSE_MINUTES, newVal) }
+                    updatePrefsAndReload { putInt(MotionConfig.KEY_SMART_PAUSE_MINUTES, newVal) }
                     updatePowerHint()
                 }
             }
-            sbSoftPauseMin = spmSb
-            valSoftPauseMin = spmTv
-            softPauseRowContainer.addView(spmRow)
-            body.addView(softPauseRowContainer)
+            sbSmartPauseMin = spm.seekBar
+            valSmartPauseMin = spm.valueText
+            smartPauseRowContainer.addView(spm.row)
+            body.addView(smartPauseRowContainer)
             body.addView(spacerV(10))
             body.addView(
                 View(this).apply { setBackgroundColor(COL_BORDER) },
@@ -1478,7 +1544,7 @@ class MainActivity : AppCompatActivity() {
                 subtitle = "Hentikan service total setelah lama nggak ada gerak"
             ) { checked ->
                 if (!isBindingUi) {
-                    updatePrefsAndReload { putBoolean(MotionOverlayService.KEY_AUTO_STOP_ENABLED, checked) }
+                    updatePrefsAndReload { putBoolean(MotionConfig.KEY_AUTO_STOP_ENABLED, checked) }
                     setContainerEnabled(autoStopRowContainer, checked)
                     updatePowerHint()
                 }
@@ -1488,20 +1554,20 @@ class MainActivity : AppCompatActivity() {
             body.addView(spacerV(8))
 
             autoStopRowContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            val (asmRow, asmSb, asmTv) = buildSliderRow(
+            val asm = buildSliderRow(
                 label = "Waktu Matikan Otomatis",
-                min = MotionOverlayService.MIN_AUTO_STOP_MINUTES,
-                max = MotionOverlayService.MAX_AUTO_STOP_MINUTES,
+                min = MotionConfig.MIN_AUTO_STOP_MINUTES,
+                max = MotionConfig.MAX_AUTO_STOP_MINUTES,
                 unit = " mnt"
             ) { newVal, fromUser ->
                 if (fromUser && !isBindingUi) {
-                    updatePrefsAndReload { putInt(MotionOverlayService.KEY_AUTO_STOP_MINUTES, newVal) }
+                    updatePrefsAndReload { putInt(MotionConfig.KEY_AUTO_STOP_MINUTES, newVal) }
                     updatePowerHint()
                 }
             }
-            sbAutoStopMin = asmSb
-            valAutoStopMin = asmTv
-            autoStopRowContainer.addView(asmRow)
+            sbAutoStopMin = asm.seekBar
+            valAutoStopMin = asm.valueText
+            autoStopRowContainer.addView(asm.row)
             body.addView(autoStopRowContainer)
             body.addView(spacerV(8))
 
@@ -1513,7 +1579,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- Card 6: Skor Kehalusan & Riwayat Perjalanan ---
+    // --- Card 6: Skor Kehalusan & Riwayat Perjalanan (TripHistoryStore) ---
     private fun buildHistoryCard(): View {
         return buildAccordionCard(
             prefKey = UI_CARD_HISTORY,
@@ -1523,18 +1589,28 @@ class MainActivity : AppCompatActivity() {
         ) { body ->
             val (smRow, smSw) = buildSwitchRow(
                 title = "Catat Skor Kehalusan",
-                subtitle = "Simpan riwayat perjalanan secara mandiri"
+                subtitle = "Simpan riwayat perjalanan lokal (100% offline)"
             ) { checked ->
                 if (!isBindingUi) {
                     updatePrefsAndReload { putBoolean(MotionConfig.KEY_SMOOTHNESS_ENABLED, checked) }
-                    if (checked) {
+                    if (checked && settings.gpsMasterEnabled) {
                         promptLocationPermissionIfNeeded()
                     }
+                    bindGpsEnabledState()
                     refreshServiceStatusAndPermissions()
                 }
             }
             swSmoothness = smSw
             body.addView(smRow)
+
+            smoothnessStandbyHint = TextView(this).apply {
+                text = "GPS Master nonaktif — perekaman standby sampai GPS Master dinyalakan."
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(COL_WARNING)
+                setPadding(0, dp(5), 0, 0)
+                visibility = View.GONE
+            }
+            body.addView(smoothnessStandbyHint)
             body.addView(spacerV(10))
 
             historyEmptyText = TextView(this).apply {
@@ -1558,7 +1634,7 @@ class MainActivity : AppCompatActivity() {
             body.addView(spacerV(8))
 
             btnClearHistory = TextView(this).apply {
-                text = "Hapus Riwayat"
+                text = "Hapus Semua Riwayat"
                 gravity = Gravity.CENTER
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -1571,7 +1647,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- Card 7: Pembaruan & Sistem ---
+    // --- Card 7: Izin & Pembaruan ---
     private fun buildSystemCard(): View {
         return buildAccordionCard(
             prefKey = UI_CARD_SYSTEM,
@@ -1579,17 +1655,23 @@ class MainActivity : AppCompatActivity() {
             title = "Izin & Pembaruan",
             summarySetter = { sumSystem = it }
         ) { body ->
-            val (ovRow, ovStatus) = buildInfoActionRow("Tampil di Atas Aplikasi") { openOverlayPermissionSettings() }
+            val (ovRow, ovStatus) = buildInfoActionRow("Tampil di Atas Aplikasi") {
+                openOverlayPermissionSettings()
+            }
             permOverlayStatus = ovStatus
             body.addView(ovRow)
             body.addView(spacerV(6))
 
-            val (locRow, locStatus) = buildInfoActionRow("Lokasi (GPS)") { requestLocationPermission() }
+            val (locRow, locStatus) = buildInfoActionRow("Lokasi (GPS)") {
+                requestLocationPermission()
+            }
             permLocationStatus = locStatus
             body.addView(locRow)
             body.addView(spacerV(6))
 
-            val (ntRow, ntStatus) = buildInfoActionRow("Notifikasi") { requestNotificationPermissionOrSettings() }
+            val (ntRow, ntStatus) = buildInfoActionRow("Notifikasi") {
+                requestNotificationPermissionOrSettings()
+            }
             permNotifStatus = ntStatus
             body.addView(ntRow)
             body.addView(spacerV(12))
@@ -1626,11 +1708,12 @@ class MainActivity : AppCompatActivity() {
     private fun bindStateToUi() {
         isBindingUi = true
         try {
-            livePreview.applyState(settings, edgePillSizePercent, edgePillOpacityPercent)
+            livePreview.applyState(settings)
             bindThemeControls()
             bindProfileControls()
             syncColorUi(updateHexText = !hexInput.hasFocus())
             bindAppearanceChipHighlights()
+            bindSpreadLabel()
 
             sbOpacity.progress = (settings.opacity - MotionConfig.MIN_OPACITY).coerceIn(0, sbOpacity.max)
             setTextIfChanged(valOpacity, "${settings.opacity}%")
@@ -1642,37 +1725,45 @@ class MainActivity : AppCompatActivity() {
             swExtrude.isChecked = settings.extrudeEnabled
             setContainerEnabled(extrudeControlsContainer, settings.extrudeEnabled)
             bindExtrudeChipHighlights()
-            sbExtrudeLength.progress = (settings.extrudeLength - MotionConfig.MIN_EXTRUDE_LENGTH).coerceIn(0, sbExtrudeLength.max)
+            sbExtrudeLength.progress =
+                (settings.extrudeLength - MotionConfig.MIN_EXTRUDE_LENGTH).coerceIn(0, sbExtrudeLength.max)
             setTextIfChanged(valExtrudeLength, "${settings.extrudeLength}%")
-            sbExtrudeThickness.progress = (settings.extrudeThickness - MotionConfig.MIN_EXTRUDE_THICKNESS).coerceIn(0, sbExtrudeThickness.max)
+            sbExtrudeThickness.progress =
+                (settings.extrudeThickness - MotionConfig.MIN_EXTRUDE_THICKNESS).coerceIn(0, sbExtrudeThickness.max)
             setTextIfChanged(valExtrudeThickness, "${settings.extrudeThickness}%")
-            sbExtrudeIntensity.progress = (settings.extrudeIntensity - MotionConfig.MIN_EXTRUDE_INTENSITY).coerceIn(0, sbExtrudeIntensity.max)
+            sbExtrudeIntensity.progress =
+                (settings.extrudeIntensity - MotionConfig.MIN_EXTRUDE_INTENSITY).coerceIn(0, sbExtrudeIntensity.max)
             setTextIfChanged(valExtrudeIntensity, "${settings.extrudeIntensity}%")
 
             swGpsMaster.isChecked = settings.gpsMasterEnabled
-            swAutoStart.isChecked = autoStartEnabled
+            swAutoStart.isChecked = settings.autoStartEnabled
             swEdgePill.isChecked = settings.edgePillEnabled
             bindPillChipHighlights()
-            sbPillY.progress = (settings.edgePillYPercent - MotionConfig.MIN_EDGE_PILL_Y).coerceIn(0, sbPillY.max)
+            sbPillY.progress =
+                (settings.edgePillYPercent - MotionConfig.MIN_EDGE_PILL_Y).coerceIn(0, sbPillY.max)
             setTextIfChanged(valPillY, "${settings.edgePillYPercent}%")
-            sbPillSize.progress = (edgePillSizePercent - MotionOverlayService.MIN_EDGE_PILL_SIZE).coerceIn(0, sbPillSize.max)
-            setTextIfChanged(valPillSize, "$edgePillSizePercent%")
-            sbPillOpacity.progress = (edgePillOpacityPercent - MotionOverlayService.MIN_EDGE_PILL_OPACITY).coerceIn(0, sbPillOpacity.max)
-            setTextIfChanged(valPillOpacity, "$edgePillOpacityPercent%")
-            bindGpsEnabledState()
+            sbPillSize.progress =
+                (settings.edgePillSize - MotionConfig.MIN_EDGE_PILL_SIZE).coerceIn(0, sbPillSize.max)
+            setTextIfChanged(valPillSize, "${settings.edgePillSize}%")
+            sbPillOpacity.progress =
+                (settings.edgePillOpacity - MotionConfig.MIN_EDGE_PILL_OPACITY).coerceIn(0, sbPillOpacity.max)
+            setTextIfChanged(valPillOpacity, "${settings.edgePillOpacity}%")
 
             swSmartPause.isChecked = settings.smartPauseEnabled
-            sbSoftPauseMin.progress = (softPauseMinutes - MotionOverlayService.MIN_SOFT_PAUSE_MINUTES).coerceIn(0, sbSoftPauseMin.max)
-            setTextIfChanged(valSoftPauseMin, "$softPauseMinutes mnt")
-            setContainerEnabled(softPauseRowContainer, settings.smartPauseEnabled)
+            sbSmartPauseMin.progress =
+                (settings.smartPauseMinutes - MotionConfig.MIN_SMART_PAUSE_MINUTES).coerceIn(0, sbSmartPauseMin.max)
+            setTextIfChanged(valSmartPauseMin, "${settings.smartPauseMinutes} mnt")
+            setContainerEnabled(smartPauseRowContainer, settings.smartPauseEnabled)
 
-            swAutoStop.isChecked = autoStopEnabled
-            sbAutoStopMin.progress = (autoStopMinutes - MotionOverlayService.MIN_AUTO_STOP_MINUTES).coerceIn(0, sbAutoStopMin.max)
-            setTextIfChanged(valAutoStopMin, "$autoStopMinutes mnt")
-            setContainerEnabled(autoStopRowContainer, autoStopEnabled)
-            updatePowerHint()
+            swAutoStop.isChecked = settings.autoStopEnabled
+            sbAutoStopMin.progress =
+                (settings.autoStopMinutes - MotionConfig.MIN_AUTO_STOP_MINUTES).coerceIn(0, sbAutoStopMin.max)
+            setTextIfChanged(valAutoStopMin, "${settings.autoStopMinutes} mnt")
+            setContainerEnabled(autoStopRowContainer, settings.autoStopEnabled)
 
             swSmoothness.isChecked = settings.smoothnessEnabled
+            bindGpsEnabledState()
+            updatePowerHint()
             refreshSummaries()
         } finally {
             isBindingUi = false
@@ -1692,7 +1783,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindProfileControls() {
         bindProfileChipHighlights()
-        sbSensitivity.progress = (settings.sensitivity - MotionConfig.MIN_SENSITIVITY).coerceIn(0, sbSensitivity.max)
+        sbSensitivity.progress =
+            (settings.sensitivity - MotionConfig.MIN_SENSITIVITY).coerceIn(0, sbSensitivity.max)
         setTextIfChanged(valSensitivity, "${settings.sensitivity}%")
     }
 
@@ -1701,6 +1793,21 @@ class MainActivity : AppCompatActivity() {
         val desc = MotionConfig.profileById(settings.preset)?.description
             ?: "Pengaturan kustom · disesuaikan manual"
         setTextIfChanged(profileDescText, desc)
+    }
+
+    private fun bindSpreadLabel() {
+        val label = if (settings.pattern == MotionConfig.PATTERN_STANDARD) {
+            "Sebaran Pinggir"
+        } else {
+            "Sebaran Area"
+        }
+        setTextIfChanged(lblSpread, label)
+    }
+
+    private fun setHexBorderColor(strokeColor: Int) {
+        if (lastHexBorderColor == strokeColor) return
+        lastHexBorderColor = strokeColor
+        hexInputDrawable.setStroke(dp(1), strokeColor)
     }
 
     private fun syncColorUi(updateHexText: Boolean) {
@@ -1713,7 +1820,7 @@ class MainActivity : AppCompatActivity() {
         isBindingUi = true
         sbColorValue.progress = pct
         setTextIfChanged(valColorValue, "$pct%")
-        colorSwatchView.background = roundRect(settings.dotColor, 8f, COL_BORDER, 1)
+        colorSwatchDrawable.setColor(settings.dotColor)
         if (updateHexText) {
             val hexStr = MotionConfig.colorToHex(settings.dotColor)
             if (hexInput.text.toString() != hexStr) {
@@ -1721,7 +1828,7 @@ class MainActivity : AppCompatActivity() {
                 hexInput.setSelection(hexInput.text.length)
             }
             hexErrorText.visibility = View.GONE
-            hexInput.background = roundRect(COL_CARD_SUBTLE, 9f, if (hexInput.hasFocus()) COL_ACCENT else COL_BORDER, 1)
+            setHexBorderColor(if (hexInput.hasFocus()) COL_ACCENT else COL_BORDER)
         }
         isBindingUi = prevBind
     }
@@ -1743,22 +1850,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindGpsEnabledState() {
-        // Semua switch GPS berdiri sendiri; hanya kontrol sub-opsi pill yang mengikuti swEdgePill
-        swAutoStart.isEnabled = true
-        swAutoStart.alpha = 1f
-        swEdgePill.isEnabled = true
-        swEdgePill.alpha = 1f
-        setContainerEnabled(pillControlsContainer, settings.edgePillEnabled)
+        // Opsi A (Master Gate): sub-toggle tetap menyimpan preferensi tanpa di-override,
+        // namun dibekukan secara visual & hardware saat GPS Master nonaktif.
+        val masterOn = settings.gpsMasterEnabled
+        gpsGateHintText.visibility = if (masterOn) View.GONE else View.VISIBLE
+        if (!masterOn) {
+            setTextIfChanged(
+                gpsGateHintText,
+                "GPS Master nonaktif — sub-fitur di bawah standby, setelan lo tetap tersimpan."
+            )
+        }
+        setContainerEnabled(gpsSubControlsContainer, masterOn, applyAlpha = true)
+        if (masterOn) {
+            setContainerEnabled(pillControlsContainer, settings.edgePillEnabled, applyAlpha = true)
+        } else {
+            // Hindari double-dimming pada container bersarang
+            pillControlsContainer.alpha = 1f
+        }
+        smoothnessStandbyHint.visibility =
+            if (!masterOn && settings.smoothnessEnabled) View.VISIBLE else View.GONE
     }
 
     private fun updatePowerHint() {
-        val isConflict = autoStopEnabled && settings.smartPauseEnabled &&
-            !autoStartEnabled && autoStopMinutes <= softPauseMinutes
+        val effAutoStart = settings.effectiveAutoStart
+        val isConflict = settings.autoStopEnabled && settings.smartPauseEnabled &&
+            !effAutoStart && settings.autoStopMinutes <= settings.smartPauseMinutes
         val msg = when {
-            autoStopEnabled && autoStartEnabled ->
+            settings.autoStopEnabled && effAutoStart ->
                 "Catatan: Auto-Start aktif — Auto-Stop mengikuti status standby kendaraan."
+            settings.autoStopEnabled && settings.autoStartEnabled && !settings.gpsMasterEnabled ->
+                "Auto-Start tersimpan tapi GPS Master nonaktif — Auto-Stop berjalan normal."
             isConflict ->
-                "Perhatian: Waktu Auto-Stop ($autoStopMinutes mnt) lebih cepat atau sama dengan Jeda Otomatis ($softPauseMinutes mnt)."
+                "Perhatian: Waktu Auto-Stop (${settings.autoStopMinutes} mnt) lebih cepat atau sama dengan Jeda Otomatis (${settings.smartPauseMinutes} mnt)."
             else ->
                 "Jeda Otomatis meredupkan overlay; Auto-Stop menghentikan service total."
         }
@@ -1771,7 +1894,7 @@ class MainActivity : AppCompatActivity() {
         setTextIfChanged(sumProfile, "$presetName · Sensitivitas ${settings.sensitivity}%")
 
         val hex = MotionConfig.colorToHex(settings.dotColor)
-        val patName = if (settings.pattern == MotionConfig.PATTERN_RAINDROP) "Rintik" else "Dinamis"
+        val patName = MotionConfig.patternLabel(settings.pattern)
         val areaName = if (settings.areaMode == MotionConfig.AREA_FULL) "Full Sisi" else "Pinggir"
         setTextIfChanged(sumAppearance, "$hex · $patName · $areaName · ${settings.size}% · ${settings.opacity}%")
 
@@ -1784,19 +1907,27 @@ class MainActivity : AppCompatActivity() {
         }
         setTextIfChanged(sumExtrude, extrudeTxt)
 
-        val gpsParts = mutableListOf<String>()
-        gpsParts.add(if (settings.gpsMasterEnabled) "GPS on" else "GPS off")
-        gpsParts.add(if (autoStartEnabled) "Auto on" else "Auto off")
-        if (settings.edgePillEnabled) {
-            val side = if (settings.edgePillSide == MotionConfig.EDGE_PILL_LEFT) "Kiri" else "Kanan"
-            gpsParts.add("Pill $side ($edgePillSizePercent% · $edgePillOpacityPercent%)")
+        if (!settings.gpsMasterEnabled) {
+            val saved = mutableListOf<String>()
+            if (settings.autoStartEnabled) saved.add("Auto")
+            if (settings.edgePillEnabled) saved.add("Pill")
+            if (settings.smoothnessEnabled) saved.add("Skor")
+            val suffix = if (saved.isNotEmpty()) " (${saved.joinToString("/")} standby)" else ""
+            setTextIfChanged(sumGps, "GPS off$suffix")
         } else {
-            gpsParts.add("Pill off")
+            val gpsParts = mutableListOf("GPS on")
+            gpsParts.add(if (settings.effectiveAutoStart) "Auto on" else "Auto off")
+            if (settings.effectiveEdgePill) {
+                val side = if (settings.edgePillSide == MotionConfig.EDGE_PILL_LEFT) "Kiri" else "Kanan"
+                gpsParts.add("Pill $side (${settings.edgePillSize}% · ${settings.edgePillOpacity}%)")
+            } else {
+                gpsParts.add("Pill off")
+            }
+            setTextIfChanged(sumGps, gpsParts.joinToString(" · "))
         }
-        setTextIfChanged(sumGps, gpsParts.joinToString(" · "))
 
-        val pauseTxt = if (settings.smartPauseEnabled) "Jeda ${softPauseMinutes}m" else "Jeda off"
-        val stopTxt = if (autoStopEnabled) "Stop ${autoStopMinutes}m" else "Stop off"
+        val pauseTxt = if (settings.smartPauseEnabled) "Jeda ${settings.smartPauseMinutes}m" else "Jeda off"
+        val stopTxt = if (settings.autoStopEnabled) "Stop ${settings.autoStopMinutes}m" else "Stop off"
         setTextIfChanged(sumPower, "$pauseTxt · $stopTxt")
 
         val installedVer = readInstalledVersionName()
@@ -1807,13 +1938,13 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    // --- Manual HEX Parsing & Apply (termasuk paste 8-digit #AARRGGBB & spasi) ---
+    // --- Manual HEX Parsing & Apply (termasuk paste #AARRGGBB & spasi) ---
     private fun applyHexFromInput() {
         val raw = hexInput.text?.toString().orEmpty()
         val parsed = parseHexColor(raw)
         if (parsed == null) {
             hexErrorText.visibility = View.VISIBLE
-            hexInput.background = roundRect(COL_CARD_SUBTLE, 9f, COL_DANGER, 1)
+            setHexBorderColor(COL_DANGER)
             return
         }
         val hsv = FloatArray(3)
@@ -1849,7 +1980,6 @@ class MainActivity : AppCompatActivity() {
             }
             8 -> {
                 if (clean.any { !isHexChar(it) }) return null
-                // Terima paste #AARRGGBB; opasitas tetap diatur oleh slider Opasitas Titik
                 clean.substring(2, 8)
             }
             else -> return null
@@ -1898,7 +2028,11 @@ class MainActivity : AppCompatActivity() {
             val alreadyAsked = prefs.getBoolean(UI_NOTIF_PERM_REQUESTED, false)
             if (!alreadyAsked) {
                 prefs.edit().putBoolean(UI_NOTIF_PERM_REQUESTED, true).apply()
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATION)
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_NOTIFICATION
+                )
                 return
             }
         }
@@ -2040,10 +2174,12 @@ class MainActivity : AppCompatActivity() {
         permNotifStatus.setTextColor(if (notifOk) COL_SUCCESS else COL_TEXT_SECONDARY)
 
         val activeGpsFeatures = mutableListOf<String>()
-        if (settings.gpsMasterEnabled) activeGpsFeatures.add("GPS Master")
-        if (autoStartEnabled) activeGpsFeatures.add("Auto-Start")
-        if (settings.edgePillEnabled) activeGpsFeatures.add("Edge Pill")
-        if (settings.smoothnessEnabled) activeGpsFeatures.add("Skor Kehalusan")
+        if (settings.gpsMasterEnabled) {
+            activeGpsFeatures.add("GPS Master")
+            if (settings.effectiveAutoStart) activeGpsFeatures.add("Auto-Start")
+            if (settings.effectiveEdgePill) activeGpsFeatures.add("Edge Pill")
+            if (settings.effectiveSmoothness) activeGpsFeatures.add("Skor Kehalusan")
+        }
 
         when {
             !cachedOverlayGranted -> {
@@ -2153,7 +2289,9 @@ class MainActivity : AppCompatActivity() {
     private fun requestNotificationPermissionOrSettings() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission()) {
             val alreadyAsked = prefs.getBoolean(UI_NOTIF_PERM_REQUESTED, false)
-            if (!alreadyAsked || ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.POST_NOTIFICATIONS)) {
+            if (!alreadyAsked ||
+                ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.POST_NOTIFICATIONS)
+            ) {
                 prefs.edit().putBoolean(UI_NOTIF_PERM_REQUESTED, true).apply()
                 ActivityCompat.requestPermissions(
                     this,
@@ -2168,80 +2306,13 @@ class MainActivity : AppCompatActivity() {
                 putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
             }
             startActivity(intent)
-        } catch (_: Throwable) {}
-    }
-
-    // --- Defensive Trip History Viewer ---
-    private data class TripPreviewItem(
-        val startMs: Long,
-        val durationMs: Long,
-        val distanceM: Double,
-        val avgSpeedKmh: Double,
-        val score: Int,
-        val harshBrakeCount: Int
-    )
-
-    private fun readTripHistoryDefensively(): List<TripPreviewItem> {
-        val file = File(filesDir, TRIP_HISTORY_FILENAME)
-        if (!file.exists()) return emptyList()
-        return try {
-            val raw = file.readText().trim()
-            if (raw.isEmpty()) return emptyList()
-            val arr = if (raw.startsWith("[")) {
-                JSONArray(raw)
-            } else {
-                val obj = JSONObject(raw)
-                obj.optJSONArray("trips") ?: obj.optJSONArray("records") ?: JSONArray()
-            }
-            val list = ArrayList<TripPreviewItem>(arr.length())
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i) ?: continue
-                val score = when {
-                    item.has("score") -> item.optInt("score", -1)
-                    item.has("smoothnessScore") -> item.optInt("smoothnessScore", -1)
-                    else -> -1
-                }
-                val rawDist = item.optDouble("distanceM", 0.0)
-                val rawAvg = item.optDouble("avgSpeedKmh", 0.0)
-                list.add(
-                    TripPreviewItem(
-                        startMs = item.optLong("startTimeMs", item.optLong("timestampMs", 0L)),
-                        durationMs = item.optLong("durationMs", 0L).coerceAtLeast(0L),
-                        distanceM = if (rawDist.isFinite() && rawDist >= 0.0) rawDist else 0.0,
-                        avgSpeedKmh = if (rawAvg.isFinite() && rawAvg >= 0.0) rawAvg else 0.0,
-                        score = score,
-                        harshBrakeCount = item.optInt("harshBrakeCount", 0).coerceAtLeast(0)
-                    )
-                )
-            }
-            list.sortedByDescending { it.startMs }
         } catch (_: Throwable) {
-            emptyList()
         }
     }
 
-    private fun clearTripHistoryPreservingFormat() {
-        val file = File(filesDir, TRIP_HISTORY_FILENAME)
-        if (!file.exists()) return
-        val raw = file.readText().trim()
-        if (raw.startsWith("{")) {
-            val obj = JSONObject(raw)
-            when {
-                obj.has("trips") -> obj.put("trips", JSONArray())
-                obj.has("records") -> obj.put("records", JSONArray())
-                else -> {
-                    file.writeText("[]")
-                    return
-                }
-            }
-            file.writeText(obj.toString())
-        } else {
-            file.writeText("[]")
-        }
-    }
-
+    // --- Trip History Viewer (Single Source of Truth: TripHistoryStore) ---
     private fun refreshHistorySection() {
-        val items = readTripHistoryDefensively()
+        val items = TripHistoryStore.loadAll(this)
         historyListContainer.removeAllViews()
         if (items.isEmpty()) {
             historyEmptyText.visibility = View.VISIBLE
@@ -2254,13 +2325,8 @@ class MainActivity : AppCompatActivity() {
         historyEmptyText.visibility = View.GONE
         btnClearHistory.visibility = View.VISIBLE
 
-        val scored = items.filter { it.score >= 0 }
-        val avgScoreText = if (scored.isNotEmpty()) {
-            "Rata-rata ${scored.map { it.score }.average().roundToInt()}"
-        } else {
-            "${items.size} tercatat"
-        }
-        setTextIfChanged(sumHistory, "${items.size} perjalanan · $avgScoreText")
+        val avgScore = items.map { it.score }.average().roundToInt()
+        setTextIfChanged(sumHistory, "${items.size} perjalanan · Rata-rata $avgScore")
 
         val sdf = SimpleDateFormat("dd MMM · HH:mm", Locale.getDefault())
         items.take(5).forEachIndexed { idx, trip ->
@@ -2270,11 +2336,12 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(10), dp(8), dp(10), dp(8))
                 background = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
+                setOnClickListener { showTripDetailDialog(trip, sdf) }
             }
             val leftCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            val dateStr = if (trip.startMs > 0L) sdf.format(Date(trip.startMs)) else "Perjalanan"
-            val distKm = trip.distanceM / 1000.0
-            val durMin = (trip.durationMs / 60_000L).coerceAtLeast(0L)
+            val dateStr = if (trip.startTimeMs > 0L) sdf.format(Date(trip.startTimeMs)) else "Perjalanan"
+            val distStr = TripHistoryStore.formatDistance(trip.distanceM)
+            val durStr = TripHistoryStore.formatDuration(trip.durationMs)
             leftCol.addView(TextView(this).apply {
                 text = dateStr
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -2282,32 +2349,25 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(COL_TEXT_PRIMARY)
             })
             leftCol.addView(TextView(this).apply {
-                text = String.format(
-                    Locale.getDefault(),
-                    "%.1f km · %d mnt · rem keras %d",
-                    distKm,
-                    durMin,
-                    trip.harshBrakeCount
-                )
+                text = "$distStr · $durStr · ${trip.comfortLabel} · rem ${trip.harshBrakeCount}"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(COL_TEXT_SECONDARY)
             })
             row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-            if (trip.score >= 0) {
-                val scoreColor = when {
-                    trip.score >= 80 -> COL_SUCCESS
-                    trip.score >= 60 -> COL_WARNING
-                    else -> COL_DANGER
-                }
-                row.addView(TextView(this).apply {
-                    text = "${trip.score}"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                    setTextColor(scoreColor)
-                    setPadding(dp(8), 0, dp(2), 0)
-                })
+            val scoreColor = when {
+                trip.score >= MotionConfig.SMOOTH_SCORE_EXCELLENT -> COL_SUCCESS
+                trip.score >= MotionConfig.SMOOTH_SCORE_GOOD -> 0xFF4ADE80.toInt()
+                trip.score >= MotionConfig.SMOOTH_SCORE_FAIR -> COL_WARNING
+                else -> COL_DANGER
             }
+            row.addView(TextView(this).apply {
+                text = "${trip.score}"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(scoreColor)
+                setPadding(dp(8), 0, dp(2), 0)
+            })
             historyListContainer.addView(row)
         }
 
@@ -2319,14 +2379,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showTripDetailDialog(trip: TripRecord, sdf: SimpleDateFormat) {
+        val dateStr = if (trip.startTimeMs > 0L) sdf.format(Date(trip.startTimeMs)) else "Perjalanan"
+        val presetName = MotionConfig.profileById(trip.presetUsed)?.label ?: "Kustom"
+        val detail = String.format(
+            Locale.getDefault(),
+            "Skor: %d (%s)\nProfil: %s\nJarak: %s\nDurasi: %s\nKecepatan rata-rata: %.0f km/j (maks %.0f km/j)\n\nKejadian tercatat (%d):\n• Rem keras: %d\n• Akselerasi keras: %d\n• Belok tajam: %d",
+            trip.score,
+            trip.comfortLabel,
+            presetName,
+            TripHistoryStore.formatDistance(trip.distanceM),
+            TripHistoryStore.formatDuration(trip.durationMs),
+            trip.avgSpeedKmh,
+            trip.maxSpeedKmh,
+            trip.totalEvents,
+            trip.harshBrakeCount,
+            trip.harshAccelCount,
+            trip.sharpTurnCount
+        )
+        AlertDialog.Builder(this)
+            .setTitle(dateStr)
+            .setMessage(detail)
+            .setPositiveButton("Tutup", null)
+            .setNegativeButton("Hapus") { _, _ ->
+                TripHistoryStore.deleteRecord(this, trip.id)
+                refreshHistorySection()
+                Toast.makeText(this, "Catatan perjalanan dihapus", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
     private fun confirmClearHistory() {
         AlertDialog.Builder(this)
-            .setTitle("Hapus riwayat perjalanan?")
-            .setMessage("Semua catatan skor kehalusan lokal akan dihapus.")
+            .setTitle("Hapus semua riwayat perjalanan?")
+            .setMessage("Semua catatan skor kehalusan lokal akan dihapus permanen.")
             .setPositiveButton("Hapus") { _, _ ->
-                try {
-                    clearTripHistoryPreservingFormat()
-                } catch (_: Throwable) {}
+                TripHistoryStore.clearAll(this)
                 refreshHistorySection()
                 Toast.makeText(this, "Riwayat dihapus", Toast.LENGTH_SHORT).show()
             }
@@ -2446,11 +2534,12 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                val safeDownloadUrl = if (apkUrl.startsWith("https://") || apkUrl.startsWith("http://")) {
-                    apkUrl
-                } else {
-                    "https://github.com/Yourhub-admin/TenangdiJalan/releases"
-                }
+                val safeDownloadUrl =
+                    if (apkUrl.startsWith("https://") || apkUrl.startsWith("http://")) {
+                        apkUrl
+                    } else {
+                        "https://github.com/Yourhub-admin/TenangdiJalan/releases"
+                    }
 
                 handler.post {
                     val act = activityRef.get() ?: return@post
@@ -2474,12 +2563,14 @@ class MainActivity : AppCompatActivity() {
                             .setPositiveButton("Unduh") { _, _ ->
                                 try {
                                     act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeDownloadUrl)))
-                                } catch (_: Throwable) {}
+                                } catch (_: Throwable) {
+                                }
                             }
                             .setNegativeButton("Nanti", null)
                             .show()
                     } else {
-                        val label = if (currentVersion != "unknown") "v$currentVersion" else tag.ifEmpty { "terbaru" }
+                        val label =
+                            if (currentVersion != "unknown") "v$currentVersion" else tag.ifEmpty { "terbaru" }
                         Toast.makeText(act, "Sudah paling baru ($label)", Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -2515,7 +2606,11 @@ class MainActivity : AppCompatActivity() {
         return row
     }
 
-    private fun makeCompactChip(label: String, horizontalPadDp: Int = 8, onClick: () -> Unit): TextView {
+    private fun makeCompactChip(
+        label: String,
+        horizontalPadDp: Int = 8,
+        onClick: () -> Unit
+    ): TextView {
         return TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
@@ -2524,17 +2619,31 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(horizontalPadDp), dp(8), dp(horizontalPadDp), dp(8))
             setTextColor(COL_TEXT_SECONDARY)
             background = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
+            tag = false
             setOnClickListener { onClick() }
         }
     }
 
     private fun styleChip(tv: TextView, selected: Boolean) {
+        if (tv.tag == selected) return
+        tv.tag = selected
+        val bg = tv.background as? GradientDrawable
         if (selected) {
             tv.setTextColor(Color.WHITE)
-            tv.background = roundRect(COL_ACCENT_BG, 9f, COL_ACCENT, 1)
+            if (bg != null) {
+                bg.setColor(COL_ACCENT_BG)
+                bg.setStroke(dp(1), COL_ACCENT)
+            } else {
+                tv.background = roundRect(COL_ACCENT_BG, 9f, COL_ACCENT, 1)
+            }
         } else {
             tv.setTextColor(COL_TEXT_SECONDARY)
-            tv.background = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
+            if (bg != null) {
+                bg.setColor(COL_CARD_SUBTLE)
+                bg.setStroke(dp(1), COL_BORDER)
+            } else {
+                tv.background = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
+            }
         }
     }
 
@@ -2544,7 +2653,7 @@ class MainActivity : AppCompatActivity() {
         max: Int,
         unit: String,
         onChange: (value: Int, fromUser: Boolean) -> Unit
-    ): Triple<LinearLayout, SeekBar, TextView> {
+    ): SliderWidgets {
         val wrapper = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2582,8 +2691,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         wrapper.addView(header)
-        wrapper.addView(seekBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        return Triple(wrapper, seekBar, valueTv)
+        wrapper.addView(
+            seekBar,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        return SliderWidgets(wrapper, seekBar, valueTv, titleTv)
     }
 
     private fun buildSwitchRow(
@@ -2755,7 +2870,12 @@ class MainActivity : AppCompatActivity() {
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
-            drawRect.set(1f, 1f, (w - 1).coerceAtLeast(1).toFloat(), (h - 1).coerceAtLeast(1).toFloat())
+            drawRect.set(
+                1f,
+                1f,
+                (w - 1).coerceAtLeast(1).toFloat(),
+                (h - 1).coerceAtLeast(1).toFloat()
+            )
             clipPath.reset()
             clipPath.addRoundRect(drawRect, 10f * density, 10f * density, Path.Direction.CW)
         }
@@ -2767,7 +2887,6 @@ class MainActivity : AppCompatActivity() {
             canvas.clipPath(clipPath)
             canvas.drawBitmap(hueSatBitmap, null, drawRect, bitmapPaint)
 
-            // Batasi penggelapan visual di 210 agar peta Hue/Sat tetap terlihat saat kecerahan 0%
             val darknessAlpha = ((1f - curVal) * 210f).roundToInt().coerceIn(0, 210)
             if (darknessAlpha > 0) {
                 shadePaint.color = Color.argb(darknessAlpha, 0, 0, 0)
@@ -2805,7 +2924,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- Interactive Live Phone Mockup (reuse RintikEngine & SmoothExtrudeRenderer asli) ---
+    // --- Interactive Live Phone Mockup (Standar, Rintik & Dinamis) ---
     private class LiveDotPreviewView(context: Context) : View(context) {
         private val density = resources.displayMetrics.density.coerceAtLeast(1f)
         private val choreographer = Choreographer.getInstance()
@@ -2813,8 +2932,6 @@ class MainActivity : AppCompatActivity() {
         private var lastFrameNanos = 0L
 
         private var activeSettings: MotionConfig.MotionSettings? = null
-        private var pillSizePct = MotionOverlayService.DEFAULT_EDGE_PILL_SIZE
-        private var pillOpacityPct = MotionOverlayService.DEFAULT_EDGE_PILL_OPACITY
 
         private val bezelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xFF192338.toInt()
@@ -2868,15 +2985,18 @@ class MainActivity : AppCompatActivity() {
 
         private var cachedThemeKey = ""
         private var cachedDensityMode = ""
+        private var lastPattern = ""
         private var lastMetricKey = ""
         private var lastAppliedSizePct = -1
         private var tilePoints: List<RaindropLayout.DropPoint> = emptyList()
+        private var standardAnchors: List<StandardLayout.AnchorDot> = emptyList()
         private var tileW = 100f
         private var tileH = 100f
         private var simDensity = 1f
         private var innerGrowBandPx = 8f
         private var sterileCornerRadius = 10f
 
+        private val standardState = StandardSpringState()
         private val rintikEngine = RintikEngine(20261224L)
         private val globalExtrude = SmoothExtrudeState()
         private val evalOut = FloatArray(2)
@@ -2903,20 +3023,20 @@ class MainActivity : AppCompatActivity() {
                 override fun doFrame(nanos: Long) {
                     if (!loopRunning) return
                     stepSimulation(nanos)
-                    choreographer.postFrameCallback(this)
+                    if (loopRunning) {
+                        choreographer.postFrameCallback(this)
+                    }
                 }
             }
 
-        fun applyState(s: MotionConfig.MotionSettings, pillSize: Int, pillOpacity: Int) {
+        fun applyState(s: MotionConfig.MotionSettings) {
             activeSettings = s
-            pillSizePct = pillSize.coerceIn(
-                MotionOverlayService.MIN_EDGE_PILL_SIZE,
-                MotionOverlayService.MAX_EDGE_PILL_SIZE
-            )
-            pillOpacityPct = pillOpacity.coerceIn(
-                MotionOverlayService.MIN_EDGE_PILL_OPACITY,
-                MotionOverlayService.MAX_EDGE_PILL_OPACITY
-            )
+            if (lastPattern != s.pattern) {
+                lastPattern = s.pattern
+                globalExtrude.reset()
+                rintikEngine.resetExtrudes()
+                standardState.reset()
+            }
             if (cachedDensityMode != s.density) {
                 cachedDensityMode = s.density
                 tilePoints = RaindropLayout.generateTile(s.density)
@@ -2924,12 +3044,14 @@ class MainActivity : AppCompatActivity() {
             if (!s.extrudeEnabled) {
                 globalExtrude.reset()
                 rintikEngine.resetExtrudes()
+                standardState.resetExtrude()
             }
             if (lastAppliedSizePct != s.size) {
                 lastAppliedSizePct = s.size
                 rintikEngine.updateSizeScale(s.size / 100f)
             }
             rebuildMetricsIfNeeded()
+            startLoop()
             invalidate()
         }
 
@@ -2966,7 +3088,12 @@ class MainActivity : AppCompatActivity() {
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
             val pad = 1.5f * density
-            bezelRect.set(pad, pad, (w - pad).coerceAtLeast(pad + 1f), (h - pad).coerceAtLeast(pad + 1f))
+            bezelRect.set(
+                pad,
+                pad,
+                (w - pad).coerceAtLeast(pad + 1f),
+                (h - pad).coerceAtLeast(pad + 1f)
+            )
             val bezelInset = 4f * density
             screenRect.set(
                 bezelRect.left + bezelInset,
@@ -2987,7 +3114,8 @@ class MainActivity : AppCompatActivity() {
             val h = screenRect.height()
             if (w <= 4f || h <= 4f) return
 
-            val metricKey = "${w.roundToInt()}_${h.roundToInt()}_${s.areaMode}_${s.density}_${s.spreadPercent}_${s.size}"
+            val metricKey =
+                "${w.roundToInt()}_${h.roundToInt()}_${s.pattern}_${s.areaMode}_${s.density}_${s.spreadPercent}_${s.size}"
             if (metricKey == lastMetricKey) return
             lastMetricKey = metricKey
 
@@ -2996,6 +3124,24 @@ class MainActivity : AppCompatActivity() {
             tileH = RaindropLayout.TILE_H_DP * simDensity
 
             val sizeScale = (s.size / 100f).coerceIn(0.4f, 5.0f)
+
+            if (s.pattern == MotionConfig.PATTERN_STANDARD) {
+                standardAnchors = StandardLayout.buildAnchors(
+                    frameLeft = screenRect.left,
+                    frameTop = screenRect.top,
+                    frameRight = screenRect.right,
+                    frameBottom = screenRect.bottom,
+                    isLandscape = false,
+                    areaMode = s.areaMode,
+                    densityMode = s.density,
+                    spreadPercent = s.spreadPercent,
+                    sizeScale = sizeScale,
+                    pxPerDp = simDensity,
+                    topExtraInsetPx = 10f * density,
+                    bottomExtraInsetPx = 2f * density
+                )
+            }
+
             val (sidePx, horizPx) = RaindropLayout.computeBandsPx(
                 usableW = w,
                 usableH = h,
@@ -3018,7 +3164,8 @@ class MainActivity : AppCompatActivity() {
                 screenRect.bottom - minOf(horizPx, h * 0.42f)
             }
             sterileRect.set(sLeft, sTop, sRight, sBottom)
-            sterileCornerRadius = minOf(12f * density, minOf(sterileRect.width(), sterileRect.height()) * 0.35f)
+            sterileCornerRadius =
+                minOf(12f * density, minOf(sterileRect.width(), sterileRect.height()) * 0.35f)
             sterilePath.reset()
             sterilePath.addRoundRect(sterileRect, sterileCornerRadius, sterileCornerRadius, Path.Direction.CW)
 
@@ -3084,33 +3231,67 @@ class MainActivity : AppCompatActivity() {
             rotDeg = (rotDeg + (velX / (240f * simDensity) * 55f) * dtSec) % 360f
             dynamicPhase += dtSec * (1.4f + energy * 2.0f)
 
-            if (s.pattern == MotionConfig.PATTERN_RAINDROP) {
-                rintikEngine.step(
-                    dtSec = dtSec,
-                    dxPx = dxPx,
-                    dyPx = dyPx,
-                    vxPx = velX,
-                    vyPx = velY,
-                    timeScale = 1.0f,
-                    targetCalmDim = if (energy > 0.05f) 1.0f else 0.90f,
-                    settings = s
-                )
-            } else {
-                SmoothExtrudeRenderer.update(
-                    state = globalExtrude,
-                    dxPx = dxPx,
-                    dyPx = dyPx,
-                    vxPx = velX,
-                    vyPx = velY,
-                    dtSec = dtSec,
-                    density = simDensity,
-                    enabled = s.extrudeEnabled,
-                    mode = s.extrudeMode,
-                    style = s.extrudeStyle,
-                    intensityPercent = s.extrudeIntensity,
-                    lengthPercent = s.extrudeLength,
-                    thicknessPercent = s.extrudeThickness
-                )
+            when (s.pattern) {
+                MotionConfig.PATTERN_STANDARD -> {
+                    val targetCalm = if (energy > 0.05f || isDragging || demoRemainingSec > 0f) {
+                        1.0f
+                    } else {
+                        0.90f
+                    }
+                    StandardLayout.stepSpring(
+                        state = standardState,
+                        dtSec = dtSec,
+                        inputVxPx = velX,
+                        inputVyPx = velY,
+                        usableW = screenRect.width(),
+                        usableH = screenRect.height(),
+                        spreadPercent = s.spreadPercent,
+                        pxPerDp = simDensity,
+                        targetCalmDim = targetCalm,
+                        settings = s
+                    )
+                    val settled = !isDragging &&
+                        demoRemainingSec <= 0f &&
+                        velX == 0f && velY == 0f &&
+                        standardState.dispX == 0f && standardState.dispY == 0f &&
+                        standardState.velX == 0f && standardState.velY == 0f &&
+                        standardState.energy == 0f &&
+                        !standardState.extrudeState.hasRenderablePath &&
+                        abs(standardState.calmDimFactor - targetCalm) < 0.01f
+                    if (settled) {
+                        standardState.calmDimFactor = targetCalm
+                        stopLoop()
+                    }
+                }
+                MotionConfig.PATTERN_RAINDROP -> {
+                    rintikEngine.step(
+                        dtSec = dtSec,
+                        dxPx = dxPx,
+                        dyPx = dyPx,
+                        vxPx = velX,
+                        vyPx = velY,
+                        timeScale = 1.0f,
+                        targetCalmDim = if (energy > 0.05f) 1.0f else 0.90f,
+                        settings = s
+                    )
+                }
+                else -> {
+                    SmoothExtrudeRenderer.update(
+                        state = globalExtrude,
+                        dxPx = dxPx,
+                        dyPx = dyPx,
+                        vxPx = velX,
+                        vyPx = velY,
+                        dtSec = dtSec,
+                        density = simDensity,
+                        enabled = s.extrudeEnabled,
+                        mode = s.extrudeMode,
+                        style = s.extrudeStyle,
+                        intensityPercent = s.extrudeIntensity,
+                        lengthPercent = s.extrudeLength,
+                        thicknessPercent = s.extrudeThickness
+                    )
+                }
             }
             invalidate()
         }
@@ -3155,107 +3336,152 @@ class MainActivity : AppCompatActivity() {
             canvas.clipPath(screenClipPath)
             canvas.drawRect(screenRect, bgPaint)
 
-            sterileGuidePaint.color = if (s.previewDark) 0x26FFFFFF else 0x220F172A
-            canvas.drawPath(sterilePath, sterileGuidePaint)
-
-            canvas.save()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                canvas.clipOutPath(sterilePath)
-            } else {
-                @Suppress("DEPRECATION")
-                canvas.clipPath(sterilePath, Region.Op.DIFFERENCE)
-            }
-
             val baseAlpha = (s.opacity / 100f * 255f).roundToInt().coerceIn(0, 255)
             val r = Color.red(s.dotColor)
             val g = Color.green(s.dotColor)
             val b = Color.blue(s.dotColor)
             val haloRgb = if (ColorUtils.calculateLuminance(s.dotColor) < 0.35) 255 else 0
-            val effScale = RaindropLayout.effectiveScale((s.size / 100f).coerceIn(0.4f, 5.0f))
-            val basePx = RaindropLayout.BASE_DOT_DP * simDensity * effScale
-            val shapeReach = if (s.shape == MotionConfig.SHAPE_CIRCLE) 1.0f else 1.24f
+            val effScale = MotionConfig.effectiveScale((s.size / 100f).coerceIn(0.4f, 5.0f))
 
-            if (s.pattern == MotionConfig.PATTERN_RAINDROP) {
-                val boost = 0.8f * simDensity * energy
-                val clusters = rintikEngine.clusters
-                for (ci in clusters.indices) {
-                    val c = clusters[ci]
-                    if (c.resting || c.members.isEmpty()) continue
-                    val mainR = basePx * c.members[0].sizeFactor + boost
-                    for (mi in c.members.indices) {
-                        val m = c.members[mi]
-                        if (!RintikEngine.evaluateMember(c.ageSec, m, evalOut)) continue
-                        val lifeA = evalOut[0]
-                        val lifeS = evalOut[1]
-                        val memberR = basePx * m.sizeFactor + boost
-                        RintikEngine.computeMemberOffset(m, mainR, memberR, simDensity, offsetOut)
-                        val dx = c.xPx + offsetOut[0]
-                        val dy = c.yPx + offsetOut[1]
-                        val sdf = distanceToSterile(dx, dy)
-                        if (sdf <= 0f) continue
-                        val radBefore = memberR * lifeS
-                        val growDist = maxOf(innerGrowBandPx, radBefore * shapeReach * 1.15f)
-                        val t = (sdf / growDist).coerceIn(0f, 1f)
-                        val sc = minOf(t * t * (3f - 2f * t), (sdf / (radBefore * shapeReach)).coerceIn(0f, 1f))
-                        if (sc <= 0.05f) continue
-                        val rad = radBefore * sc
-                        val aInt = (baseAlpha * m.alphaWeight * lifeA * rintikEngine.calmDimFactor * sc)
-                            .roundToInt().coerceIn(0, 255)
-                        if (aInt < 4) continue
-                        val localRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else rotDeg + (m.seed % 360) * 0.25f
+            if (s.pattern == MotionConfig.PATTERN_STANDARD) {
+                val basePx = StandardLayout.BASE_DOT_DP * simDensity * effScale
+                for (i in standardAnchors.indices) {
+                    val a = standardAnchors[i]
+                    val dx = a.homeX + standardState.dispX * a.depthScale
+                    val dy = a.homeY + standardState.dispY * a.depthScale
+                    val rad = basePx * a.sizeFactor +
+                        (if (a.isPrimary) 0.55f else 0.25f) * simDensity * standardState.energy
+                    val aInt = (baseAlpha * a.alphaFactor * standardState.calmDimFactor)
+                        .roundToInt()
+                        .coerceIn(0, 255)
+                    if (aInt < 4) continue
+                    val localRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else {
+                        rotDeg + (a.seed % 360) * 0.25f
+                    }
 
+                    if (s.extrudeEnabled && standardState.extrudeState.hasRenderablePath) {
+                        val dScale = a.depthScale.coerceAtLeast(0.2f)
+                        canvas.save()
+                        canvas.translate(dx, dy)
+                        if (dScale != 1f) canvas.scale(dScale, dScale)
                         SmoothExtrudeRenderer.draw(
-                            canvas, trailPaint, rintikEngine.extrudeState, s.shape, shapePath, shapeRect,
-                            dx, dy, rad, s.dotColor, aInt, lifeA, localRot, simDensity,
-                            s.extrudeEnabled, s.extrudeStyle, s.extrudeIntensity, s.extrudeThickness,
+                            canvas, trailPaint, standardState.extrudeState, s.shape, shapePath, shapeRect,
+                            0f, 0f, rad / dScale, s.dotColor, aInt, 1f, localRot, simDensity,
+                            true, s.extrudeStyle, s.extrudeIntensity, s.extrudeThickness,
                             compactLayers = true
                         )
-                        drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot)
+                        canvas.restore()
                     }
+                    drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot)
                 }
             } else {
-                val baseX = screenRect.left + previewWrapModulo(scrollX, tileW) - tileW
-                val baseY = screenRect.top + previewWrapModulo(scrollY, tileH) - tileH
-                var ty = 0
-                while (baseY + ty * tileH <= screenRect.bottom + tileH) {
-                    val tileY = baseY + ty * tileH
-                    var tx = 0
-                    while (baseX + tx * tileW <= screenRect.right + tileW) {
-                        val tileX = baseX + tx * tileW
-                        for (i in tilePoints.indices) {
-                            val p = tilePoints[i]
-                            val dx = tileX + p.u * tileW + 2f * simDensity * sin(dynamicPhase * 0.85f + p.seed)
-                            val dy = tileY + p.v * tileH + 2f * simDensity * cos(dynamicPhase * 0.8f + p.seed * 1.3f)
-                            if (dx < screenRect.left - 12f || dx > screenRect.right + 12f ||
-                                dy < screenRect.top - 12f || dy > screenRect.bottom + 12f
-                            ) continue
+                sterileGuidePaint.color = if (s.previewDark) 0x26FFFFFF else 0x220F172A
+                canvas.drawPath(sterilePath, sterileGuidePaint)
+
+                canvas.save()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    canvas.clipOutPath(sterilePath)
+                } else {
+                    @Suppress("DEPRECATION")
+                    canvas.clipPath(sterilePath, Region.Op.DIFFERENCE)
+                }
+
+                val basePx = RaindropLayout.BASE_DOT_DP * simDensity * effScale
+                val shapeReach = if (s.shape == MotionConfig.SHAPE_CIRCLE) 1.0f else 1.24f
+
+                if (s.pattern == MotionConfig.PATTERN_RAINDROP) {
+                    val boost = 0.8f * simDensity * energy
+                    val clusters = rintikEngine.clusters
+                    for (ci in clusters.indices) {
+                        val c = clusters[ci]
+                        if (c.resting || c.members.isEmpty()) continue
+                        val mainR = basePx * c.members[0].sizeFactor + boost
+                        for (mi in c.members.indices) {
+                            val m = c.members[mi]
+                            if (!RintikEngine.evaluateMember(c.ageSec, m, evalOut)) continue
+                            val lifeA = evalOut[0]
+                            val lifeS = evalOut[1]
+                            val memberR = basePx * m.sizeFactor + boost
+                            RintikEngine.computeMemberOffset(m, mainR, memberR, simDensity, offsetOut)
+                            val dx = c.xPx + offsetOut[0]
+                            val dy = c.yPx + offsetOut[1]
                             val sdf = distanceToSterile(dx, dy)
                             if (sdf <= 0f) continue
-                            val dynScale = 0.90f + 0.20f * sin(dynamicPhase + p.seed * 1.37f)
-                            val fullR = basePx * p.sizeFactor * dynScale + energy * simDensity
-                            val growDist = maxOf(innerGrowBandPx, fullR * shapeReach * 1.15f)
+                            val radBefore = memberR * lifeS
+                            val growDist = maxOf(innerGrowBandPx, radBefore * shapeReach * 1.15f)
                             val t = (sdf / growDist).coerceIn(0f, 1f)
-                            val sc = minOf(t * t * (3f - 2f * t), (sdf / (fullR * shapeReach)).coerceIn(0f, 1f))
+                            val sc = minOf(
+                                t * t * (3f - 2f * t),
+                                (sdf / (radBefore * shapeReach)).coerceIn(0f, 1f)
+                            )
                             if (sc <= 0.05f) continue
-                            val rad = fullR * sc
-                            val aInt = (baseAlpha * p.alphaFactor * sc).roundToInt().coerceIn(0, 255)
+                            val rad = radBefore * sc
+                            val aInt = (baseAlpha * m.alphaWeight * lifeA * rintikEngine.calmDimFactor * sc)
+                                .roundToInt()
+                                .coerceIn(0, 255)
                             if (aInt < 4) continue
-                            val localRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else rotDeg + p.seed * 4f
+                            val localRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else {
+                                rotDeg + (m.seed % 360) * 0.25f
+                            }
 
                             SmoothExtrudeRenderer.draw(
-                                canvas, trailPaint, globalExtrude, s.shape, shapePath, shapeRect,
-                                dx, dy, rad, s.dotColor, aInt, 1f, localRot, simDensity,
+                                canvas, trailPaint, rintikEngine.extrudeState, s.shape, shapePath, shapeRect,
+                                dx, dy, rad, s.dotColor, aInt, lifeA, localRot, simDensity,
                                 s.extrudeEnabled, s.extrudeStyle, s.extrudeIntensity, s.extrudeThickness,
                                 compactLayers = true
                             )
                             drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot)
                         }
-                        tx++
                     }
-                    ty++
+                } else {
+                    val baseX = screenRect.left + previewWrapModulo(scrollX, tileW) - tileW
+                    val baseY = screenRect.top + previewWrapModulo(scrollY, tileH) - tileH
+                    var ty = 0
+                    while (baseY + ty * tileH <= screenRect.bottom + tileH) {
+                        val tileY = baseY + ty * tileH
+                        var tx = 0
+                        while (baseX + tx * tileW <= screenRect.right + tileW) {
+                            val tileX = baseX + tx * tileW
+                            for (i in tilePoints.indices) {
+                                val p = tilePoints[i]
+                                val dx = tileX + p.u * tileW + 2f * simDensity * sin(dynamicPhase * 0.85f + p.seed)
+                                val dy = tileY + p.v * tileH + 2f * simDensity * cos(dynamicPhase * 0.8f + p.seed * 1.3f)
+                                if (dx < screenRect.left - 12f || dx > screenRect.right + 12f ||
+                                    dy < screenRect.top - 12f || dy > screenRect.bottom + 12f
+                                ) continue
+                                val sdf = distanceToSterile(dx, dy)
+                                if (sdf <= 0f) continue
+                                val dynScale = 0.90f + 0.20f * sin(dynamicPhase + p.seed * 1.37f)
+                                val fullR = basePx * p.sizeFactor * dynScale + energy * simDensity
+                                val growDist = maxOf(innerGrowBandPx, fullR * shapeReach * 1.15f)
+                                val t = (sdf / growDist).coerceIn(0f, 1f)
+                                val sc = minOf(
+                                    t * t * (3f - 2f * t),
+                                    (sdf / (fullR * shapeReach)).coerceIn(0f, 1f)
+                                )
+                                if (sc <= 0.05f) continue
+                                val rad = fullR * sc
+                                val aInt = (baseAlpha * p.alphaFactor * sc).roundToInt().coerceIn(0, 255)
+                                if (aInt < 4) continue
+                                val localRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else {
+                                    rotDeg + p.seed * 4f
+                                }
+
+                                SmoothExtrudeRenderer.draw(
+                                    canvas, trailPaint, globalExtrude, s.shape, shapePath, shapeRect,
+                                    dx, dy, rad, s.dotColor, aInt, 1f, localRot, simDensity,
+                                    s.extrudeEnabled, s.extrudeStyle, s.extrudeIntensity, s.extrudeThickness,
+                                    compactLayers = true
+                                )
+                                drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot)
+                            }
+                            tx++
+                        }
+                        ty++
+                    }
                 }
+                canvas.restore()
             }
-            canvas.restore()
 
             val islandW = 28f * density
             val islandH = 5.5f * density
@@ -3263,8 +3489,9 @@ class MainActivity : AppCompatActivity() {
             val iy = screenRect.top + 5f * density
             canvas.drawRoundRect(ix, iy, ix + islandW, iy + islandH, islandH, islandH, notchPaint)
 
-            if (s.edgePillEnabled) {
-                val scale = pillSizePct / 100f
+            // Selaras Opsi A: tampilkan Edge Speed Pill di preview saat GPS Master & Edge Pill aktif
+            if (s.effectiveEdgePill) {
+                val scale = s.edgePillSize / 100f
                 val pw = 44f * simDensity * scale * 1.45f
                 val ph = 42f * simDensity * scale * 1.45f
                 val marginX = 4f * density
@@ -3273,14 +3500,14 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     screenRect.right - marginX - pw
                 }
-                // Posisi Y mengacu pada tepi atas pill (samakan rumus ini dengan MotionOverlayService)
                 val rawPy = screenRect.top + screenRect.height() * (s.edgePillYPercent / 100f)
                 val py = rawPy.coerceIn(
                     screenRect.top + 12f * density,
                     (screenRect.bottom - ph - 4f * density).coerceAtLeast(screenRect.top + 12f * density)
                 )
-                val alphaFactor = (pillOpacityPct / 100f).coerceIn(0.2f, 1f)
-                val pillTextColor = if (ColorUtils.calculateLuminance(s.dotColor) < 0.35) Color.WHITE else s.dotColor
+                val alphaFactor = (s.edgePillOpacity / 100f).coerceIn(0.2f, 1f)
+                val pillTextColor =
+                    if (ColorUtils.calculateLuminance(s.dotColor) < 0.35) Color.WHITE else s.dotColor
 
                 pillRect.set(px, py, px + pw, py + ph)
                 val corner = 12f * simDensity * scale * 1.45f
@@ -3334,7 +3561,12 @@ class MainActivity : AppCompatActivity() {
             haloRgb: Int,
             rot: Float
         ) {
-            haloPaint.color = Color.argb((alphaInt * 0.22f).roundToInt().coerceIn(0, 120), haloRgb, haloRgb, haloRgb)
+            haloPaint.color = Color.argb(
+                (alphaInt * 0.22f).roundToInt().coerceIn(0, 120),
+                haloRgb,
+                haloRgb,
+                haloRgb
+            )
             dotPaint.color = Color.argb(alphaInt, r, g, b)
             if (shapeMode == MotionConfig.SHAPE_CIRCLE) {
                 canvas.drawCircle(px, py, radius + 0.7f * simDensity, haloPaint)
@@ -3359,6 +3591,7 @@ class MainActivity : AppCompatActivity() {
                     demoRemainingSec = 0f
                     lastTouchX = event.x
                     lastTouchY = event.y
+                    startLoop()
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
