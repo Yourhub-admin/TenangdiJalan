@@ -667,7 +667,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private var lastNotifKey: String? = null
 
     private var isScreenInteractive = true
-    private var screenOffElapsedMs = 0L
     private var manualPaused = false
     private var softPaused = false
     private var stoppedExplicitly = false
@@ -796,9 +795,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     isScreenInteractive = false
-                    if (screenOffElapsedMs == 0L) {
-                        screenOffElapsedMs = SystemClock.elapsedRealtime()
-                    }
                     mainHandler.removeCallbacks(smartPauseRunnable)
                     mainHandler.removeCallbacks(gpsTickRunnable)
                     stopFrameLoop()
@@ -806,7 +802,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     isScreenInteractive = true
-                    screenOffElapsedMs = 0L
                     if (!manualPaused) {
                         if (softPaused) {
                             // Daftarkan ulang wake sensor biar nggak nyangkut tidur permanen
@@ -845,7 +840,6 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         isScreenInteractive = pm?.isInteractive ?: true
-        screenOffElapsedMs = if (isScreenInteractive) 0L else SystemClock.elapsedRealtime()
 
         linearAccelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
         accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -1527,7 +1521,12 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         } catch (_: Exception) {}
     }
 
-    private fun processLinearAccel(rawAxIn: Float, rawAyIn: Float, rawAzIn: Float) {
+    private fun processLinearAccel(
+        rawAxIn: Float,
+        rawAyIn: Float,
+        rawAzIn: Float,
+        sensorTimestampNs: Long = 0L
+    ) {
         if (!rawAxIn.isFinite() || !rawAyIn.isFinite() || !rawAzIn.isFinite()) return
 
         if (sensorMode == SensorMode.PROBE_DUAL && !linearConfirmed && !switchPending) {
@@ -1564,14 +1563,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
 
         val s = settings ?: return
-        if (s.effectiveSmoothness && !manualPaused) {
+        if (s.effectiveSmoothness && !manualPaused && !softPaused) {
             val activeYaw = if ((nowUptime - lastGyroMs) < 300L) latestYaw else 0f
             tripEngine.onSensorSample(
                 linearAx = rotAx,
                 linearAy = rotAy,
                 yawRadSec = activeYaw,
                 gpsAccelTrendMs2 = gpsFilter.gpsAccelTrendMs2,
-                nowElapsedMs = nowElapsed
+                nowElapsedMs = nowElapsed,
+                sensorTimestampNs = sensorTimestampNs
             )
         }
 
@@ -1661,7 +1661,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 val ax = event.values.getOrNull(0) ?: return
                 val ay = event.values.getOrNull(1) ?: return
                 val az = event.values.getOrNull(2) ?: 0f
-                processLinearAccel(ax, ay, az)
+                processLinearAccel(ax, ay, az, event.timestamp)
             }
             Sensor.TYPE_ACCELEROMETER -> {
                 val ex = event.values.getOrNull(0) ?: return
@@ -1705,7 +1705,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                             gravity[2] = ez
                             gravityInitialized = true
                             hasGravity = true
-                            processLinearAccel(0f, 0f, 0f)
+                            processLinearAccel(0f, 0f, 0f, event.timestamp)
                         } else {
                             // Time-constant 1.0s menjaga manuver belok/rem mulus sambil membuang drift gravitasi
                             val alpha = exp(-dt / 1.0f)
@@ -1713,7 +1713,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                             gravity[1] = alpha * gravity[1] + (1f - alpha) * ey
                             gravity[2] = alpha * gravity[2] + (1f - alpha) * ez
                             hasGravity = true
-                            processLinearAccel(ex - gravity[0], ey - gravity[1], ez - gravity[2])
+                            processLinearAccel(ex - gravity[0], ey - gravity[1], ez - gravity[2], event.timestamp)
                         }
                     }
                     SensorMode.LINEAR_PRIMARY -> Unit
@@ -1892,6 +1892,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         updateNotification()
     }
 
+    private fun notifyTripHistoryUpdated(appCtx: Context) {
+        try {
+            val intent = Intent(MotionConfig.ACTION_TRIP_HISTORY_UPDATED).apply {
+                setPackage(appCtx.packageName)
+            }
+            appCtx.sendBroadcast(intent)
+        } catch (_: Throwable) {}
+    }
+
     private fun saveTripRecordAsync(record: TripRecord) {
         val appCtx = applicationContext
         if (tripIoExecutor.isShutdown) return
@@ -1899,6 +1908,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             tripIoExecutor.execute {
                 try {
                     TripHistoryStore.saveRecord(appCtx, record)
+                    notifyTripHistoryUpdated(appCtx)
                 } catch (_: Throwable) {}
             }
         } catch (_: RejectedExecutionException) {}
@@ -1918,6 +1928,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 val future = tripIoExecutor.submit {
                     try {
                         TripHistoryStore.saveRecord(appCtx, record)
+                        notifyTripHistoryUpdated(appCtx)
                     } catch (_: Throwable) {}
                 }
                 if (waitForWrite) {
@@ -1929,6 +1940,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         } else if (waitForWrite) {
             try {
                 TripHistoryStore.saveRecord(appCtx, record)
+                notifyTripHistoryUpdated(appCtx)
             } catch (_: Throwable) {}
         }
     }
