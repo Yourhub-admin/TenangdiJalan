@@ -385,9 +385,10 @@ internal class TripSmoothnessEngine {
     private var lastAccelEventMs = 0L
     private var lastTurnEventMs = 0L
 
-    // State GPS decel/accel cepat untuk event backup
+    // State GPS decel/accel cepat untuk event backup + anti double-count fix dari evaluate()
     private var lastGpsBrakeMs = 0L
     private var lastGpsAccelMs = 0L
+    private var lastProcessedGpsFixMs = 0L
 
     private fun cooldownElapsed(lastMs: Long, nowMs: Long, cooldownMs: Long): Boolean =
         lastMs == 0L || (nowMs - lastMs) >= cooldownMs
@@ -418,7 +419,12 @@ internal class TripSmoothnessEngine {
                 if (candidateStartElapsedMs == 0L) {
                     candidateStartElapsedMs = nowElapsedMs
                 } else if (nowElapsedMs - candidateStartElapsedMs >= MotionConfig.SMOOTH_START_HOLD_MS) {
-                    beginTrip(safeSpeed, presetId, nowWallMs, nowElapsedMs)
+                    val initFixMs = if (!sample.isTunnelHold && sample.lastFixElapsedMs > 0L) {
+                        sample.lastFixElapsedMs
+                    } else {
+                        0L
+                    }
+                    beginTrip(safeSpeed, presetId, nowWallMs, nowElapsedMs, initFixMs)
                 }
             } else if (!sample.isTunnelHold) {
                 candidateStartElapsedMs = 0L
@@ -431,28 +437,34 @@ internal class TripSmoothnessEngine {
         if (sample.addedDistanceM.isFinite() && sample.addedDistanceM > 0f) {
             distanceM += sample.addedDistanceM
         }
-        if (sample.hasFix) {
+
+        // Akumulasi sampel kecepatan & backup event rem/akselerasi GPS hanya pada fix baru
+        val isNewGpsFix = sample.hasFix &&
+            !sample.isTunnelHold &&
+            sample.lastFixElapsedMs > 0L &&
+            sample.lastFixElapsedMs > lastProcessedGpsFixMs
+
+        if (isNewGpsFix) {
+            lastProcessedGpsFixMs = sample.lastFixElapsedMs
             if (safeSpeed > maxSpeedKmh) maxSpeedKmh = safeSpeed
-            if (!sample.isTunnelHold && safeSpeed >= 1f) {
+            if (safeSpeed >= 1f) {
                 speedSumKmh += safeSpeed.toDouble()
                 speedSampleCount++
             }
-            if (!sample.isTunnelHold) {
-                if (safeAccelTrend <= -3.2f &&
-                    cooldownElapsed(lastGpsBrakeMs, nowElapsedMs, EVENT_COOLDOWN_MS) &&
-                    cooldownElapsed(lastBrakeEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)
-                ) {
-                    harshBrakeCount++
-                    lastGpsBrakeMs = nowElapsedMs
-                    lastBrakeEventMs = nowElapsedMs
-                } else if (safeAccelTrend >= 2.9f &&
-                    cooldownElapsed(lastGpsAccelMs, nowElapsedMs, EVENT_COOLDOWN_MS) &&
-                    cooldownElapsed(lastAccelEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)
-                ) {
-                    harshAccelCount++
-                    lastGpsAccelMs = nowElapsedMs
-                    lastAccelEventMs = nowElapsedMs
-                }
+            if (safeAccelTrend <= -3.2f &&
+                cooldownElapsed(lastGpsBrakeMs, nowElapsedMs, EVENT_COOLDOWN_MS) &&
+                cooldownElapsed(lastBrakeEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)
+            ) {
+                harshBrakeCount++
+                lastGpsBrakeMs = nowElapsedMs
+                lastBrakeEventMs = nowElapsedMs
+            } else if (safeAccelTrend >= 2.9f &&
+                cooldownElapsed(lastGpsAccelMs, nowElapsedMs, EVENT_COOLDOWN_MS) &&
+                cooldownElapsed(lastAccelEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)
+            ) {
+                harshAccelCount++
+                lastGpsAccelMs = nowElapsedMs
+                lastAccelEventMs = nowElapsedMs
             }
         }
 
@@ -639,7 +651,8 @@ internal class TripSmoothnessEngine {
         initialSpeedKmh: Float,
         presetId: String,
         nowWallMs: Long,
-        nowElapsedMs: Long
+        nowElapsedMs: Long,
+        initialFixElapsedMs: Long = 0L
     ) {
         val backdateMs = (nowElapsedMs - candidateStartElapsedMs).coerceIn(0L, MotionConfig.SMOOTH_START_HOLD_MS)
         isRecording = true
@@ -669,6 +682,7 @@ internal class TripSmoothnessEngine {
         lastTurnEventMs = 0L
         lastGpsBrakeMs = 0L
         lastGpsAccelMs = 0L
+        lastProcessedGpsFixMs = initialFixElapsedMs
     }
 
     private fun finalizeIfEligible(nowWallMs: Long, nowElapsedMs: Long): TripRecord? {
@@ -752,6 +766,7 @@ internal class TripSmoothnessEngine {
         lastTurnEventMs = 0L
         lastGpsBrakeMs = 0L
         lastGpsAccelMs = 0L
+        lastProcessedGpsFixMs = 0L
     }
 
     companion object {
