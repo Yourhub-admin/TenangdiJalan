@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
@@ -20,6 +21,7 @@ class MotionTileService : TileService() {
         private const val REQ_OPEN_MAIN = 101
         private const val REQ_OPEN_OVERLAY_SETTINGS = 102
         private const val SYNC_FALLBACK_DELAY_MS = 650L
+        private const val CLICK_DEBOUNCE_MS = 450L
 
         fun requestSync(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
@@ -36,6 +38,7 @@ class MotionTileService : TileService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val fallbackSyncRunnable = Runnable { updateTile() }
+    private var lastClickElapsedMs = 0L
 
     override fun onTileAdded() {
         super.onTileAdded()
@@ -59,6 +62,10 @@ class MotionTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastClickElapsedMs < CLICK_DEBOUNCE_MS) return
+        lastClickElapsedMs = now
+
         mainHandler.removeCallbacks(fallbackSyncRunnable)
 
         when {
