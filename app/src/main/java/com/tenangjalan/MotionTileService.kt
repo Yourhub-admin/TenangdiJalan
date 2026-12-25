@@ -1,184 +1,194 @@
 package com.tenangjalan
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.provider.Settings
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import androidx.core.content.ContextCompat
 
 class MotionTileService : TileService() {
 
     companion object {
-        private const val ALERT_CHANNEL_ID = "tenangjalan_alert"
-        private const val ALERT_NOTIF_ID = 3
+        private const val REQ_OPEN_MAIN = 301
 
         fun requestSync(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+            val appCtx = context.applicationContext
             try {
-                TileService.requestListeningState(
-                    context,
-                    ComponentName(context, MotionTileService::class.java)
+                requestListeningState(
+                    appCtx,
+                    ComponentName(appCtx, MotionTileService::class.java)
                 )
             } catch (_: Throwable) {
+                // Abaikan jika ROM membatasi sinkronisasi tile saat proses tidak aktif
             }
         }
     }
 
+    override fun onTileAdded() {
+        super.onTileAdded()
+        syncTile()
+    }
+
     override fun onStartListening() {
         super.onStartListening()
-        updateTile()
+        syncTile()
     }
 
     override fun onClick() {
         super.onClick()
         if (isLocked) {
-            unlockAndRun { toggleOverlay() }
+            try {
+                unlockAndRun { handleTileClick() }
+            } catch (_: Throwable) {
+                handleTileClick()
+            }
         } else {
-            toggleOverlay()
+            handleTileClick()
         }
     }
 
-    private fun toggleOverlay() {
-            val prefs = getSharedPreferences(MotionOverlayService.PREFS_NAME, Context.MODE_PRIVATE)
+    private fun handleTileClick() {
+        val running = MotionOverlayService.isRunning
+        val paused = MotionOverlayService.isPaused
 
-        if (MotionOverlayService.isRunning) {
-            if (MotionOverlayService.isPaused) {
-                // Jika sedang dijeda dari notifikasi, tap tile langsung melanjutkan
-                val resumeIntent = Intent(this, MotionOverlayService::class.java).apply {
-                    action = MotionOverlayService.ACTION_TOGGLE_PAUSE
-                }
-                try {
-                    startForegroundService(resumeIntent)
-                } catch (_: Throwable) {
-                    openMainApp()
-                }
-            } else {
-                // Matikan bersih agar START_STICKY tidak me-restart layanan
-                prefs.edit()
-                    .putBoolean(MotionOverlayService.KEY_SERVICE_ENABLED, false)
-                    .putBoolean(MotionOverlayService.KEY_PAUSED, false)
-                    .apply()
-                val stopIntent = Intent(this, MotionOverlayService::class.java).apply {
-                    action = MotionOverlayService.ACTION_STOP_SERVICE
-                }
-                try {
-                    startService(stopIntent)
-                } catch (_: Throwable) {
-                    stopService(Intent(this, MotionOverlayService::class.java))
-                }
-                MotionOverlayService.isRunning = false
-                MotionOverlayService.isPaused = false
+        if (!running) {
+            if (!Settings.canDrawOverlays(this)) {
+                openMainForPermission()
+                return
             }
-            updateTile()
+            val prefs = getSharedPreferences(MotionConfig.PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit()
+                .putBoolean(MotionConfig.KEY_SERVICE_ENABLED, true)
+                .putBoolean(MotionConfig.KEY_PAUSED, false)
+                .apply()
+
+            val startIntent = Intent(this, MotionOverlayService::class.java)
+            try {
+                ContextCompat.startForegroundService(this, startIntent)
+                renderTile(running = true, paused = false, overlayGranted = true)
+            } catch (_: Throwable) {
+                prefs.edit().putBoolean(MotionConfig.KEY_SERVICE_ENABLED, false).apply()
+                renderTile(running = false, paused = false, overlayGranted = true)
+                openMainForPermission()
+            }
             return
         }
 
-        if (!Settings.canDrawOverlays(this)) {
-            showPermissionNotification()
-            openMainApp()
-            updateTile()
+        if (paused) {
+            val resumeIntent = Intent(this, MotionOverlayService::class.java).apply {
+                action = MotionConfig.ACTION_TOGGLE_PAUSE
+            }
+            try {
+                startService(resumeIntent)
+                renderTile(running = true, paused = false, overlayGranted = true)
+            } catch (_: Throwable) {
+                try {
+                    ContextCompat.startForegroundService(this, resumeIntent)
+                    renderTile(running = true, paused = false, overlayGranted = true)
+                } catch (_: Throwable) {
+                    syncTile()
+                }
+            }
             return
         }
 
-        prefs.edit()
-            .putBoolean(MotionOverlayService.KEY_SERVICE_ENABLED, true)
-            .putBoolean(MotionOverlayService.KEY_PAUSED, false)
-            .apply()
-
+        // Overlay aktif penuh -> hentikan bersih lewat ACTION_STOP_SERVICE
+        val stopIntent = Intent(this, MotionOverlayService::class.java).apply {
+            action = MotionConfig.ACTION_STOP_SERVICE
+        }
         try {
-            startForegroundService(Intent(this, MotionOverlayService::class.java))
-            MotionOverlayService.isRunning = true
-            MotionOverlayService.isPaused = false
+            startService(stopIntent)
+            renderTile(
+                running = false,
+                paused = false,
+                overlayGranted = Settings.canDrawOverlays(this)
+            )
         } catch (_: Throwable) {
-            openMainApp()
+            // Jangan panggil startForegroundService hanya untuk menghentikan service
+            syncTile()
         }
-        updateTile()
     }
 
-    private fun updateTile() {
-        val tile = qsTile ?: return
-        val hasOverlay = Settings.canDrawOverlays(this)
-        when {
-            MotionOverlayService.isRunning && MotionOverlayService.isPaused -> {
-                tile.state = Tile.STATE_INACTIVE
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "Dijeda"
-                }
-            }
-            MotionOverlayService.isRunning -> {
-                tile.state = Tile.STATE_ACTIVE
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "Aktif"
-                }
-            }
-            else -> {
-                tile.state = Tile.STATE_INACTIVE
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = if (hasOverlay) "Mati" else "Perlu izin"
-                }
-            }
-        }
-        tile.updateTile()
-    }
-
-    private fun openMainApp() {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+    private fun openMainForPermission() {
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val pi = PendingIntent.getActivity(
                     this,
-                    10,
-                    intent,
+                    REQ_OPEN_MAIN,
+                    launchIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
                 startActivityAndCollapse(pi)
             } else {
                 @Suppress("DEPRECATION")
-                startActivityAndCollapse(intent)
+                startActivityAndCollapse(launchIntent)
             }
         } catch (_: Throwable) {
             try {
-                startActivity(intent)
-            } catch (_: Throwable) {
-            }
+                startActivity(launchIntent)
+            } catch (_: Throwable) {}
         }
     }
 
-    private fun showPermissionNotification() {
-        try {
-            val manager = getSystemService(NotificationManager::class.java)
-            val channel = NotificationChannel(
-                ALERT_CHANNEL_ID,
-                "Peringatan Izin TenangdiJalan",
-                NotificationManager.IMPORTANCE_HIGH
-            )
-            manager.createNotificationChannel(channel)
+    private fun syncTile() {
+        renderTile(
+            running = MotionOverlayService.isRunning,
+            paused = MotionOverlayService.isPaused,
+            overlayGranted = Settings.canDrawOverlays(this)
+        )
+    }
 
-            val intent = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            }
-            val pi = PendingIntent.getActivity(
-                this,
-                11,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val notif = Notification.Builder(this, ALERT_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_qs_motion)
-                .setContentTitle("Izin overlay diperlukan")
-                .setContentText("Ketuk untuk membuka TenangdiJalan dan mengaktifkan izin.")
-                .setContentIntent(pi)
-                .setAutoCancel(true)
-                .build()
-            manager.notify(ALERT_NOTIF_ID, notif)
-        } catch (_: Throwable) {
+    private fun renderTile(running: Boolean, paused: Boolean, overlayGranted: Boolean) {
+        val tile = qsTile ?: return
+        val prefs = getSharedPreferences(MotionConfig.PREFS_NAME, Context.MODE_PRIVATE)
+        val presetId = try {
+            prefs.getString(MotionConfig.KEY_PRESET, MotionConfig.PRESET_CAR_MOTO)
+                ?: MotionConfig.PRESET_CAR_MOTO
+        } catch (_: ClassCastException) {
+            MotionConfig.PRESET_CAR_MOTO
         }
+        val presetLabel = MotionConfig.profileById(presetId)?.label ?: "Kustom"
+
+        val subtitleText: String
+        when {
+            running && paused -> {
+                tile.state = Tile.STATE_INACTIVE
+                subtitleText = "Dijeda"
+            }
+            running -> {
+                tile.state = Tile.STATE_ACTIVE
+                subtitleText = "Aktif · $presetLabel"
+            }
+            !overlayGranted -> {
+                tile.state = Tile.STATE_INACTIVE
+                subtitleText = "Perlu izin overlay"
+            }
+            else -> {
+                tile.state = Tile.STATE_INACTIVE
+                subtitleText = "Nonaktif"
+            }
+        }
+
+        tile.label = "TenangdiJalan"
+        tile.icon = Icon.createWithResource(this, android.R.drawable.ic_menu_compass)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = subtitleText
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            tile.stateDescription = subtitleText
+            tile.contentDescription = "TenangdiJalan, $subtitleText"
+        }
+        try {
+            tile.updateTile()
+        } catch (_: Throwable) {}
     }
 }
