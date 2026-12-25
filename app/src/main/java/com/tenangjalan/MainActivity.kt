@@ -788,13 +788,14 @@ class MainActivity : AppCompatActivity() {
         titleCol.addView(spacerV(2))
         titleCol.addView(summaryTv)
 
-        val chevron = TextView(this).apply {
-            text = "▾"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setTextColor(COL_TEXT_SECONDARY)
-            rotation = if (initiallyExpanded) 180f else 0f
-            setPadding(dp(8), 0, dp(2), 0)
-        }
+        val chevron = ImageView(this).apply {
+    setImageResource(R.drawable.ic_chevron_down)
+    scaleType = ImageView.ScaleType.CENTER_INSIDE
+    imageTintList = ColorStateList.valueOf(Color.WHITE)
+    layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+        gravity = Gravity.CENTER_VERTICAL
+    }
+}
 
         header.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(chevron)
@@ -816,7 +817,7 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean(prefKey, nextExpanded).apply()
             body.visibility = if (nextExpanded) View.VISIBLE else View.GONE
             divider.visibility = if (nextExpanded) View.VISIBLE else View.GONE
-            chevron.animate().rotation(if (nextExpanded) 180f else 0f).setDuration(150L).start()
+            chevron.animate() .rotation(if (expanded) 180f else 0f) .setDuration(180L) .start()
         }
 
         card.addView(header)
