@@ -971,20 +971,22 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         const val KEY_SMART_PAUSE = MotionConfig.KEY_SMART_PAUSE
         const val KEY_AUTO_START = MotionConfig.KEY_AUTO_START
 
-        // Key tambahan (disimpan langsung di SharedPreferences agar tidak memutus MotionConfig.kt)
+        // Disinkronkan ke MotionConfig (alias KEY_SOFT_PAUSE_MINUTES dijaga sampai MainActivity di-update)
         const val KEY_EDGE_PILL_SIZE = "edge_pill_size"
         const val KEY_EDGE_PILL_OPACITY = "edge_pill_opacity"
         const val KEY_AUTO_STOP_ENABLED = "auto_stop_enabled"
-        const val KEY_SOFT_PAUSE_MINUTES = "soft_pause_minutes"
+        const val KEY_SMART_PAUSE_MINUTES = MotionConfig.KEY_SMART_PAUSE_MINUTES
+        const val KEY_SOFT_PAUSE_MINUTES = MotionConfig.KEY_SMART_PAUSE_MINUTES
+        private const val KEY_LEGACY_SOFT_PAUSE_MINUTES = "soft_pause_minutes"
         const val KEY_AUTO_STOP_MINUTES = "auto_stop_minutes"
 
-        const val MIN_EDGE_PILL_SIZE = 60
+        const val MIN_EDGE_PILL_SIZE = MotionConfig.MIN_EDGE_PILL_SIZE
         const val MAX_EDGE_PILL_SIZE = 180
         const val DEFAULT_EDGE_PILL_SIZE = 100
 
-        const val MIN_EDGE_PILL_OPACITY = 25
+        const val MIN_EDGE_PILL_OPACITY = MotionConfig.MIN_EDGE_PILL_OPACITY
         const val MAX_EDGE_PILL_OPACITY = 100
-        const val DEFAULT_EDGE_PILL_OPACITY = 100
+        const val DEFAULT_EDGE_PILL_OPACITY = MotionConfig.DEFAULT_EDGE_PILL_OPACITY
 
         const val MIN_SOFT_PAUSE_MINUTES = 1
         const val MAX_SOFT_PAUSE_MINUTES = 30
@@ -1152,22 +1154,25 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         override fun run() {
             if (serviceDestroyed || !isScreenInteractive) return
             val s = settings
-            if (s != null && s.gpsMasterEnabled && canTrackGps() && !manualPaused && !softPaused) {
+            if (s != null && wantsAnyGpsFeature(s) && canTrackGps() && !manualPaused && !softPaused) {
                 val nowElapsed = SystemClock.elapsedRealtime()
                 val accelMoving = (nowElapsed - lastAccelMotionElapsedMs) <= ACCEL_TUNNEL_ACTIVE_WINDOW_MS
                 val sample = gpsFilter.evaluate(nowElapsed, accelMoving)
                 smoothedSpeedKmh = sample.speedKmh
-                if (sample.hasFix && sample.speedKmh >= 4f) {
+                if (gpsFilter.isKeepingVehicleAlive(sample)) {
                     lastMovementElapsedMs = nowElapsed
+                    lastMotionElapsedMs = nowElapsed
                 }
-                val stale = !sample.hasFix || sample.isTunnelHold
-                pillView?.updateSpeed(sample.speedKmh.roundToInt(), stale = stale)
+                if (s.effectiveEdgePill) {
+                    val stale = !sample.hasFix || sample.isTunnelHold
+                    pillView?.updateSpeed(sample.speedKmh.roundToInt(), stale = stale)
+                }
 
                 val record = tripEngine.onGpsSample(
                     sample = sample,
                     gpsAccelTrendMs2 = gpsFilter.gpsAccelTrendMs2,
                     presetId = s.preset,
-                    enabled = true,
+                    enabled = s.effectiveSmoothness,
                     nowWallMs = System.currentTimeMillis(),
                     nowElapsedMs = nowElapsed
                 )
@@ -1402,8 +1407,11 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
     }
 
+    private fun wantsAnyGpsFeature(s: MotionConfig.MotionSettings): Boolean =
+        s.effectiveEdgePill || s.effectiveSmoothness || s.effectiveAutoStart
+
     private fun buildCurrentSnapshot(): AppliedSnapshot {
-        val wantLoc = settings?.gpsMasterEnabled == true && hasLocationPermission()
+        val wantLoc = settings?.let { wantsAnyGpsFeature(it) } == true && hasLocationPermission()
         return AppliedSnapshot(
             settings = settings,
             manualPaused = manualPaused,
@@ -1417,15 +1425,19 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     }
 
     private fun applyUpdatedStyle() {
-        val prevGpsEnabled = settings?.gpsMasterEnabled == true
+        val prevSmoothness = settings?.effectiveSmoothness == true
+        val prevWantsGps = settings?.let { wantsAnyGpsFeature(it) } == true
         reloadSettings()
         val nextSnapshot = buildCurrentSnapshot()
         if (nextSnapshot == lastAppliedSnapshot) return
         lastAppliedSnapshot = nextSnapshot
 
-        val nowGpsEnabled = settings?.gpsMasterEnabled == true
-        if (prevGpsEnabled && !nowGpsEnabled) {
+        val nowSmoothness = settings?.effectiveSmoothness == true
+        val nowWantsGps = settings?.let { wantsAnyGpsFeature(it) } == true
+        if (prevSmoothness && !nowSmoothness) {
             flushActiveTrip(waitForWrite = false)
+        }
+        if (prevWantsGps && !nowWantsGps) {
             gpsFilter.reset()
             smoothedSpeedKmh = 0f
             pillView?.updateSpeed(0, stale = false)
@@ -1492,6 +1504,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         overlayView?.onScreenSizeChanged(screenW, screenH, density, isLandscape)
         overlayView?.requestApplyInsets()
         updatePillPosition()
+        if (!manualPaused && !softPaused && isScreenInteractive) {
+            val s = settings
+            if (s != null && s.pattern == MotionConfig.PATTERN_STANDARD) {
+                overlayView?.refreshStandard(s)
+            } else {
+                overlayView?.invalidate()
+            }
+            syncRenderLoop()
+        }
     }
 
     override fun onDestroy() {
@@ -1505,6 +1526,11 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         stopGpsUpdates()
         flushActiveTrip(waitForWrite = true)
         tripIoExecutor.shutdown()
+        try {
+            tripIoExecutor.awaitTermination(300L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         if (stoppedExplicitly) {
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -1574,10 +1600,16 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         manualPaused = safeGetBoolean(prefs, KEY_PAUSED, false)
         isPaused = manualPaused
         smartPauseEnabled = loaded.smartPauseEnabled
-        autoStartEnabled = loaded.gpsMasterEnabled
+        autoStartEnabled = loaded.effectiveAutoStart
         autoStopEnabled = safeGetBoolean(prefs, KEY_AUTO_STOP_ENABLED, true)
-        softPauseMinutes = safeGetInt(prefs, KEY_SOFT_PAUSE_MINUTES, DEFAULT_SOFT_PAUSE_MINUTES)
-            .coerceIn(MIN_SOFT_PAUSE_MINUTES, MAX_SOFT_PAUSE_MINUTES)
+        val smartPauseRaw = when {
+            prefs.contains(KEY_SMART_PAUSE_MINUTES) ->
+                safeGetInt(prefs, KEY_SMART_PAUSE_MINUTES, DEFAULT_SOFT_PAUSE_MINUTES)
+            prefs.contains(KEY_LEGACY_SOFT_PAUSE_MINUTES) ->
+                safeGetInt(prefs, KEY_LEGACY_SOFT_PAUSE_MINUTES, DEFAULT_SOFT_PAUSE_MINUTES)
+            else -> DEFAULT_SOFT_PAUSE_MINUTES
+        }
+        softPauseMinutes = smartPauseRaw.coerceIn(MIN_SOFT_PAUSE_MINUTES, MAX_SOFT_PAUSE_MINUTES)
         autoStopMinutes = safeGetInt(prefs, KEY_AUTO_STOP_MINUTES, DEFAULT_AUTO_STOP_MINUTES)
             .coerceIn(MIN_AUTO_STOP_MINUTES, MAX_AUTO_STOP_MINUTES)
         edgePillSizePercent = safeGetInt(prefs, KEY_EDGE_PILL_SIZE, DEFAULT_EDGE_PILL_SIZE)
@@ -1803,7 +1835,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private fun updatePillVisibility() {
         val s = settings ?: return
-        val shouldShow = s.gpsMasterEnabled && s.edgePillEnabled && !manualPaused && !softPaused
+        val shouldShow = s.effectiveEdgePill && !manualPaused && !softPaused
         pillView?.visibility = if (shouldShow) View.VISIBLE else View.GONE
     }
 
@@ -1934,7 +1966,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
 
         val s = settings ?: return
-        if (s.gpsMasterEnabled && !manualPaused) {
+        if (s.effectiveSmoothness && !manualPaused) {
             val activeYaw = if ((nowUptime - lastGyroMs) < 300L) latestYaw else 0f
             tripEngine.onSensorSample(
                 linearAx = rotAx,
@@ -2120,7 +2152,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private fun restartGpsTick() {
         mainHandler.removeCallbacks(gpsTickRunnable)
         val s = settings ?: return
-        if (s.gpsMasterEnabled && canTrackGps() && !manualPaused && !softPaused && isScreenInteractive) {
+        if (wantsAnyGpsFeature(s) && canTrackGps() && !manualPaused && !softPaused && isScreenInteractive) {
             mainHandler.postDelayed(gpsTickRunnable, GPS_TICK_MS)
         }
     }
@@ -2141,7 +2173,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             return
         }
 
-        val activeTracking = s.gpsMasterEnabled && !manualPaused && !softPaused
+        val activeTracking = wantsAnyGpsFeature(s) && !manualPaused && !softPaused
         // Hormati jeda manual: auto-start hanya membangunkan dari soft pause otomatis
         val passiveWake = autoStartEnabled && softPaused && !manualPaused
         if (!activeTracking && !passiveWake) {
@@ -2203,8 +2235,11 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val sample = gpsFilter.onLocation(location, nowElapsed) ?: return
         smoothedSpeedKmh = sample.speedKmh
 
-        if (sample.hasFix && sample.speedKmh >= 4f) {
+        if (gpsFilter.isKeepingVehicleAlive(sample)) {
             lastMovementElapsedMs = nowElapsed
+            if (!softPaused) {
+                lastMotionElapsedMs = nowElapsed
+            }
         }
 
         // Hanya bangunkan otomatis dari soft pause; jeda manual user tetap dihormati
@@ -2216,14 +2251,16 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
 
         val s = settings ?: return
-        if (s.gpsMasterEnabled && !manualPaused) {
-            val stale = !sample.hasFix || sample.isTunnelHold
-            pillView?.updateSpeed(sample.speedKmh.roundToInt(), stale = stale)
+        if (!manualPaused && wantsAnyGpsFeature(s)) {
+            if (s.effectiveEdgePill && !softPaused) {
+                val stale = !sample.hasFix || sample.isTunnelHold
+                pillView?.updateSpeed(sample.speedKmh.roundToInt(), stale = stale)
+            }
             val record = tripEngine.onGpsSample(
                 sample = sample,
                 gpsAccelTrendMs2 = gpsFilter.gpsAccelTrendMs2,
                 presetId = s.preset,
-                enabled = true,
+                enabled = s.effectiveSmoothness,
                 nowWallMs = System.currentTimeMillis(),
                 nowElapsedMs = nowElapsed
             )
@@ -2296,7 +2333,18 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     private fun checkSmartPause() {
         if (manualPaused || !isScreenInteractive || serviceDestroyed) return
-        val idleMs = SystemClock.elapsedRealtime() - lastMotionElapsedMs
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val s = settings
+        if (!softPaused && s != null && wantsAnyGpsFeature(s) && canTrackGps() && isGpsProviderEnabled()) {
+            val accelMoving = (nowElapsed - lastAccelMotionElapsedMs) <= ACCEL_TUNNEL_ACTIVE_WINDOW_MS
+            val currentSample = gpsFilter.evaluate(nowElapsed, accelMoving)
+            if (gpsFilter.isKeepingVehicleAlive(currentSample)) {
+                lastMotionElapsedMs = nowElapsed
+                lastMovementElapsedMs = nowElapsed
+                return
+            }
+        }
+        val idleMs = nowElapsed - lastMotionElapsedMs
         val softPauseMs = softPauseMinutes * 60L * 1000L
         val autoStopMs = autoStopMinutes * 60L * 1000L
         val gpsCanWake = autoStartEnabled && canTrackGps() && isGpsProviderEnabled()
@@ -2576,7 +2624,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
     // --- Notification & Foreground Compatibility (Android 14+) ---
     private fun currentNotifKey(): String =
-        "$manualPaused|$softPaused|$autoStartEnabled|${settings?.preset ?: MotionConfig.PRESET_CAR_MOTO}"
+        "$manualPaused|$softPaused|$autoStartEnabled|${canTrackGps()}|${settings?.preset ?: MotionConfig.PRESET_CAR_MOTO}"
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
@@ -2663,7 +2711,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     }
 
     private fun startForegroundCompat(force: Boolean) {
-        val wantLocation = settings?.gpsMasterEnabled == true && hasLocationPermission()
+        val wantLocation = settings?.let { wantsAnyGpsFeature(it) } == true && hasLocationPermission()
         if (!force && wantLocation == activeFgsWithLocation) return
         val notification = buildNotification()
         val key = currentNotifKey()
