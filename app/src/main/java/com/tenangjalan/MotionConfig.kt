@@ -187,7 +187,7 @@ object MotionConfig {
     const val DEFAULT_OPACITY = 68
 
     const val MIN_DOT_SIZE = 40
-    const val MAX_DOT_SIZE = (500 * 1.5f).roundToInt() // 750 (1.5x batas lama)
+    const val MAX_DOT_SIZE = 750 // (500 * 1.5f).roundToInt() — 1.5x batas lama
     const val DEFAULT_DOT_SIZE = 100
 
     const val MIN_SENSITIVITY = 40
