@@ -188,7 +188,8 @@ object MotionConfig {
 
     const val MIN_DOT_SIZE = 40
     const val MAX_DOT_SIZE = 750 // (500 * 1.5f).roundToInt() — 1.5x batas lama
-    const val DEFAULT_DOT_SIZE = 100
+    const val DEFAULT_DOT_SIZE = 460
+
 
     const val MIN_SENSITIVITY = 40
     const val MAX_SENSITIVITY = 300
@@ -334,7 +335,7 @@ object MotionConfig {
             longitudinalGainScale = 0.96f,
             rintikTimeScale = 1.25f,
             opacity = 52,
-            size = 90,
+            size = 420,
             sensitivity = 95,
             spreadPercent = 28,
             areaMode = AREA_SIDES,
@@ -394,7 +395,7 @@ object MotionConfig {
             longitudinalGainScale = 1.28f,
             rintikTimeScale = 0.85f,
             opacity = 62,
-            size = 95,
+            size = 480,
             sensitivity = 115,
             spreadPercent = 45,
             areaMode = AREA_SIDES,
