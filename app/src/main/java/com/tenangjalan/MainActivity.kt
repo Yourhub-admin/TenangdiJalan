@@ -1,6 +1,7 @@
 package com.tenangjalan
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -22,11 +23,13 @@ import android.graphics.Region
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputFilter
@@ -52,7 +55,6 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -83,6 +85,7 @@ class MainActivity : AppCompatActivity() {
         private const val REQ_LOCATION = 201
         private const val REQ_NOTIFICATION = 202
         private const val STATE_SCROLL_Y = "state_scroll_y"
+        private const val STATE_PENDING_NOTIF_START = "state_pending_notif_start"
         private const val GITHUB_RELEASES_API =
             "https://api.github.com/repos/Yourhub-admin/TenangdiJalan/releases/latest"
         private const val LEGACY_KEY_SOFT_PAUSE_MINUTES = "soft_pause_minutes"
@@ -101,7 +104,7 @@ class MainActivity : AppCompatActivity() {
         private const val UI_NOTIF_PERM_REQUESTED = "ui_notif_perm_requested"
         private const val UI_LOC_PERM_REQUESTED = "ui_loc_perm_requested"
 
-        private val CARD_PREF_KEYS = listOf(
+        private val CARD_PREF_KEYS: List<String> = listOf(
             UI_CARD_PROFILE,
             UI_CARD_APPEARANCE,
             UI_CARD_EXTRUDE,
@@ -145,6 +148,7 @@ class MainActivity : AppCompatActivity() {
     private var isCheckingUpdate = false
     private var cachedOverlayGranted = false
     private var lastHexBorderColor = 0
+    private var pendingStartAfterNotifPerm = false
 
     // Service state polling & double-tap guard
     private var isServiceActionPending = false
@@ -221,6 +225,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hexErrorText: TextView
     private lateinit var btnApplyHex: TextView
     private val patternChipMap = LinkedHashMap<String, TextView>()
+    private lateinit var patternDescText: TextView
     private val areaChipMap = LinkedHashMap<String, TextView>()
     private val densityChipMap = LinkedHashMap<String, TextView>()
     private val shapeChipMap = LinkedHashMap<String, TextView>()
@@ -282,6 +287,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var permOverlayStatus: TextView
     private lateinit var permLocationStatus: TextView
     private lateinit var permNotifStatus: TextView
+    private lateinit var permBatteryStatus: TextView
     private lateinit var btnCheckUpdate: TextView
     private lateinit var btnResetDefaults: TextView
 
@@ -289,6 +295,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences(MotionConfig.PREFS_NAME, Context.MODE_PRIVATE)
         cachedOverlayGranted = Settings.canDrawOverlays(this)
+        pendingStartAfterNotifPerm = savedInstanceState?.getBoolean(STATE_PENDING_NOTIF_START, false) ?: false
         loadAllPrefs()
 
         buildRootUi()
@@ -325,6 +332,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        flushPendingStyleBroadcast()
         cancelServiceSync()
         if (prefsListenerRegistered) {
             prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
@@ -335,8 +343,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        flushPendingStyleBroadcast()
         cancelServiceSync()
         mainHandler.removeCallbacksAndMessages(null)
+        styleBroadcastScheduled = false
         livePreview.stopLoop()
         if (prefsListenerRegistered) {
             prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
@@ -357,10 +367,12 @@ class MainActivity : AppCompatActivity() {
         if (::mainScrollView.isInitialized) {
             outState.putInt(STATE_SCROLL_Y, mainScrollView.scrollY)
         }
+        outState.putBoolean(STATE_PENDING_NOTIF_START, pendingStartAfterNotifPerm)
     }
 
     override fun onRestoreInstanceState(savedInstanceState: Bundle) {
         super.onRestoreInstanceState(savedInstanceState)
+        pendingStartAfterNotifPerm = savedInstanceState.getBoolean(STATE_PENDING_NOTIF_START, false)
         val savedY = savedInstanceState.getInt(STATE_SCROLL_Y, 0)
         if (savedY > 0 && ::mainScrollView.isInitialized) {
             mainScrollView.post { mainScrollView.scrollTo(0, savedY) }
@@ -376,9 +388,15 @@ class MainActivity : AppCompatActivity() {
         when (requestCode) {
             REQ_LOCATION -> {
                 refreshServiceStatusAndPermissions()
+                bindGpsEnabledState()
                 if (hasLocationPermission()) {
                     scheduleStyleBroadcast(immediate = true)
-                    Toast.makeText(this, "Izin lokasi aktif", Toast.LENGTH_SHORT).show()
+                    val msg = if (isGpsProviderEnabled()) {
+                        "Izin lokasi aktif"
+                    } else {
+                        "Izin lokasi aktif · nyalain Lokasi (GPS) HP biar terbaca"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(
                         this,
@@ -388,8 +406,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             REQ_NOTIFICATION -> {
+                val shouldStart = pendingStartAfterNotifPerm
+                pendingStartAfterNotifPerm = false
                 refreshServiceStatusAndPermissions()
-                if (Settings.canDrawOverlays(this) && !MotionOverlayService.isRunning) {
+                if (shouldStart && Settings.canDrawOverlays(this) && !MotionOverlayService.isRunning) {
                     startOverlayServiceInternal()
                 }
             }
@@ -434,6 +454,19 @@ class MainActivity : AppCompatActivity() {
         if (styleBroadcastScheduled) return
         styleBroadcastScheduled = true
         mainHandler.postDelayed(styleBroadcastRunnable, 32L)
+    }
+
+    private fun flushPendingStyleBroadcast() {
+        if (!styleBroadcastScheduled) return
+        mainHandler.removeCallbacks(styleBroadcastRunnable)
+        styleBroadcastScheduled = false
+        try {
+            val intent = Intent(MotionConfig.ACTION_UPDATE_STYLE).apply {
+                setPackage(packageName)
+            }
+            sendBroadcast(intent)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun markCustomPresetIfTuned(editor: SharedPreferences.Editor) {
@@ -888,7 +921,7 @@ class MainActivity : AppCompatActivity() {
             summarySetter = { sumProfile = it }
         ) { body ->
             val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val labels = listOf(
+            val labels: List<Pair<String, String>> = listOf(
                 MotionConfig.PRESET_STOP_GO to "Stop & Go",
                 MotionConfig.PRESET_CAR_MOTO to "Car / Moto",
                 MotionConfig.PRESET_RAIL to "Rail",
@@ -1089,9 +1122,16 @@ class MainActivity : AppCompatActivity() {
                 ) { id ->
                     updatePrefsAndReload { putString(MotionConfig.KEY_PATTERN, id) }
                     bindAppearanceChipHighlights()
+                    bindPatternDescription()
                     bindSpreadLabel()
                 }
             )
+            patternDescText = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(COL_TEXT_MUTED)
+                setPadding(0, dp(5), 0, 0)
+            }
+            body.addView(patternDescText)
             body.addView(spacerV(10))
 
             body.addView(miniLabel("Area Titik"))
@@ -1139,7 +1179,7 @@ class MainActivity : AppCompatActivity() {
             body.addView(spacerV(5))
             val shapeScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
             val shapeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val shapes = listOf(
+            val shapes: List<Pair<String, String>> = listOf(
                 MotionConfig.SHAPE_CIRCLE to "Bulat",
                 MotionConfig.SHAPE_SQUARE to "Kotak",
                 MotionConfig.SHAPE_TRIANGLE to "Segitiga",
@@ -1484,7 +1524,7 @@ class MainActivity : AppCompatActivity() {
             pillControlsContainer.addView(spacerV(6))
 
             pillControlsContainer.addView(TextView(this).apply {
-                text = "Saat overlay jalan, pill juga bisa langsung ditarik naik-turun di layar."
+                text = "Saat overlay jalan, pill juga bisa langsung ditarik kiri-kanan & naik-turun di layar."
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(COL_TEXT_MUTED)
             })
@@ -1674,6 +1714,20 @@ class MainActivity : AppCompatActivity() {
             }
             permNotifStatus = ntStatus
             body.addView(ntRow)
+            body.addView(spacerV(6))
+
+            val (batRow, batStatus) = buildInfoActionRow("Optimasi Baterai") {
+                openBatteryOptimizationSettings()
+            }
+            permBatteryStatus = batStatus
+            body.addView(batRow)
+            body.addView(spacerV(8))
+
+            body.addView(TextView(this).apply {
+                text = "Tips: Tambahkan ubin TenangdiJalan di Quick Settings buat nyalain/matiin cepat."
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(COL_TEXT_MUTED)
+            })
             body.addView(spacerV(12))
 
             val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1713,6 +1767,7 @@ class MainActivity : AppCompatActivity() {
             bindProfileControls()
             syncColorUi(updateHexText = !hexInput.hasFocus())
             bindAppearanceChipHighlights()
+            bindPatternDescription()
             bindSpreadLabel()
 
             sbOpacity.progress = (settings.opacity - MotionConfig.MIN_OPACITY).coerceIn(0, sbOpacity.max)
@@ -1795,6 +1850,15 @@ class MainActivity : AppCompatActivity() {
         setTextIfChanged(profileDescText, desc)
     }
 
+    private fun bindPatternDescription() {
+        val desc = when (settings.pattern) {
+            MotionConfig.PATTERN_STANDARD -> "Titik jangkar & satelit halus dengan pegas balik ala iOS."
+            MotionConfig.PATTERN_RAINDROP -> "Klaster 1–3 titik muncul bergantian tiap 3–6 detik."
+            else -> "Mengalir terus mengikuti arah & inersia kendaraan."
+        }
+        setTextIfChanged(patternDescText, desc)
+    }
+
     private fun bindSpreadLabel() {
         val label = if (settings.pattern == MotionConfig.PATTERN_STANDARD) {
             "Sebaran Pinggir"
@@ -1853,11 +1917,17 @@ class MainActivity : AppCompatActivity() {
         // Opsi A (Master Gate): sub-toggle tetap menyimpan preferensi tanpa di-override,
         // namun dibekukan secara visual & hardware saat GPS Master nonaktif.
         val masterOn = settings.gpsMasterEnabled
-        gpsGateHintText.visibility = if (masterOn) View.GONE else View.VISIBLE
+        val gpsHwOff = masterOn && hasLocationPermission() && !isGpsProviderEnabled()
+        gpsGateHintText.visibility = if (!masterOn || gpsHwOff) View.VISIBLE else View.GONE
         if (!masterOn) {
             setTextIfChanged(
                 gpsGateHintText,
                 "GPS Master nonaktif — sub-fitur di bawah standby, setelan lo tetap tersimpan."
+            )
+        } else if (gpsHwOff) {
+            setTextIfChanged(
+                gpsGateHintText,
+                "Lokasi (GPS) perangkat lagi mati — nyalain dulu biar kecepatan & Auto-Start kebaca."
             )
         }
         setContainerEnabled(gpsSubControlsContainer, masterOn, applyAlpha = true)
@@ -1923,6 +1993,11 @@ class MainActivity : AppCompatActivity() {
             } else {
                 gpsParts.add("Pill off")
             }
+            if (!hasLocationPermission()) {
+                gpsParts.add("Butuh izin")
+            } else if (!isGpsProviderEnabled()) {
+                gpsParts.add("GPS HP mati")
+            }
             setTextIfChanged(sumGps, gpsParts.joinToString(" · "))
         }
 
@@ -1966,7 +2041,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun parseHexColor(input: String): Int? {
-        val clean = input.replace("\\s+".toRegex(), "").removePrefix("#")
+        val clean = input.replace(Regex("\\s+"), "").removePrefix("#")
         val rgbHex = when (clean.length) {
             3 -> buildString {
                 clean.forEach { ch ->
@@ -2028,6 +2103,7 @@ class MainActivity : AppCompatActivity() {
             val alreadyAsked = prefs.getBoolean(UI_NOTIF_PERM_REQUESTED, false)
             if (!alreadyAsked) {
                 prefs.edit().putBoolean(UI_NOTIF_PERM_REQUESTED, true).apply()
+                pendingStartAfterNotifPerm = true
                 ActivityCompat.requestPermissions(
                     this,
                     arrayOf(Manifest.permission.POST_NOTIFICATIONS),
@@ -2163,6 +2239,8 @@ class MainActivity : AppCompatActivity() {
 
         val locOk = hasLocationPermission()
         val notifOk = hasNotificationPermission()
+        val batteryOk = isIgnoringBatteryOptimizations()
+        val gpsHwOn = isGpsProviderEnabled()
 
         setTextIfChanged(permOverlayStatus, if (cachedOverlayGranted) "Diizinkan" else "Belum Aktif")
         permOverlayStatus.setTextColor(if (cachedOverlayGranted) COL_SUCCESS else COL_WARNING)
@@ -2172,6 +2250,9 @@ class MainActivity : AppCompatActivity() {
 
         setTextIfChanged(permNotifStatus, if (notifOk) "Diizinkan" else "Belum Aktif")
         permNotifStatus.setTextColor(if (notifOk) COL_SUCCESS else COL_TEXT_SECONDARY)
+
+        setTextIfChanged(permBatteryStatus, if (batteryOk) "Bebas" else "Dibatasi")
+        permBatteryStatus.setTextColor(if (batteryOk) COL_SUCCESS else COL_WARNING)
 
         val activeGpsFeatures = mutableListOf<String>()
         if (settings.gpsMasterEnabled) {
@@ -2197,11 +2278,21 @@ class MainActivity : AppCompatActivity() {
                 setTextIfChanged(permissionBannerBtn, "Izinkan")
                 permissionBannerBtn.setOnClickListener { requestLocationPermission() }
             }
+            activeGpsFeatures.isNotEmpty() && !gpsHwOn -> {
+                permissionBanner.visibility = View.VISIBLE
+                setTextIfChanged(
+                    permissionBannerText,
+                    "Lokasi (GPS) HP lagi mati — nyalain biar kecepatan & Auto-Start kebaca."
+                )
+                setTextIfChanged(permissionBannerBtn, "Buka")
+                permissionBannerBtn.setOnClickListener { openLocationSourceSettings() }
+            }
             else -> {
                 permissionBanner.visibility = View.GONE
             }
         }
 
+        bindGpsEnabledState()
         refreshSummaries()
     }
 
@@ -2214,12 +2305,30 @@ class MainActivity : AppCompatActivity() {
             ) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun isGpsProviderEnabled(): Boolean {
+        return try {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            lm?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun hasNotificationPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
                 this, Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
         } else {
+            true
+        }
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return try {
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Throwable) {
             true
         }
     }
@@ -2233,6 +2342,38 @@ class MainActivity : AppCompatActivity() {
             startActivity(intent)
         } catch (_: Throwable) {
             Toast.makeText(this, "Buka Pengaturan > Aplikasi > Izin overlay", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun openLocationSourceSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Nyalain Lokasi (GPS) dari Pengaturan HP", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun openBatteryOptimizationSettings() {
+        if (isIgnoringBatteryOptimizations()) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Throwable) {
+                openAppDetailsSettings()
+            }
+            return
+        }
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Throwable) {
+                openAppDetailsSettings()
+            }
         }
     }
 
@@ -2266,7 +2407,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestLocationPermission() {
         if (hasLocationPermission()) {
-            Toast.makeText(this, "Izin lokasi sudah aktif", Toast.LENGTH_SHORT).show()
+            if (isGpsProviderEnabled()) {
+                Toast.makeText(this, "Izin lokasi sudah aktif", Toast.LENGTH_SHORT).show()
+            } else {
+                openLocationSourceSettings()
+            }
             return
         }
         val alreadyAsked = prefs.getBoolean(UI_LOC_PERM_REQUESTED, false)
@@ -2293,6 +2438,7 @@ class MainActivity : AppCompatActivity() {
                 ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.POST_NOTIFICATIONS)
             ) {
                 prefs.edit().putBoolean(UI_NOTIF_PERM_REQUESTED, true).apply()
+                pendingStartAfterNotifPerm = false
                 ActivityCompat.requestPermissions(
                     this,
                     arrayOf(Manifest.permission.POST_NOTIFICATIONS),
@@ -2470,6 +2616,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun optNonNullString(json: JSONObject, key: String, fallback: String = ""): String {
+        return if (json.isNull(key)) fallback else json.optString(key, fallback)
+    }
+
     private fun compareSemver(remoteRaw: String, localRaw: String): Int {
         fun parts(s: String): List<Int> {
             return s.trim()
@@ -2516,20 +2666,21 @@ class MainActivity : AppCompatActivity() {
                 }
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 val json = JSONObject(body)
-                val tag = json.optString("tag_name", "").trim()
-                val htmlUrl = json.optString(
+                val tag = optNonNullString(json, "tag_name").trim()
+                val htmlUrl = optNonNullString(
+                    json,
                     "html_url",
                     "https://github.com/Yourhub-admin/TenangdiJalan/releases"
                 )
-                val notes = json.optString("body", "").take(500).trim()
+                val notes = optNonNullString(json, "body").take(500).trim()
                 var apkUrl = htmlUrl
                 val assets = json.optJSONArray("assets")
                 if (assets != null) {
                     for (i in 0 until assets.length()) {
                         val a = assets.optJSONObject(i) ?: continue
-                        val name = a.optString("name", "")
+                        val name = optNonNullString(a, "name")
                         if (name.endsWith(".apk", ignoreCase = true)) {
-                            apkUrl = a.optString("browser_download_url", htmlUrl)
+                            apkUrl = optNonNullString(a, "browser_download_url", htmlUrl)
                             break
                         }
                     }
@@ -2924,7 +3075,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- Interactive Live Phone Mockup (Standar, Rintik & Dinamis) ---
+    // --- Interactive Live Phone Mockup (paritas penuh Standar, Rintik, Dinamis & Edge Pill) ---
     private class LiveDotPreviewView(context: Context) : View(context) {
         private val density = resources.displayMetrics.density.coerceAtLeast(1f)
         private val choreographer = Choreographer.getInstance()
@@ -3017,6 +3168,8 @@ class MainActivity : AppCompatActivity() {
         private var dragImpulseY = 0f
         private var demoRemainingSec = 0f
         private var demoElapsedSec = 0f
+        private var lastSimSpeed = -1
+        private var lastSimSpeedText = "42"
 
         private val frameCallback: Choreographer.FrameCallback =
             object : Choreographer.FrameCallback {
@@ -3340,7 +3493,8 @@ class MainActivity : AppCompatActivity() {
             val r = Color.red(s.dotColor)
             val g = Color.green(s.dotColor)
             val b = Color.blue(s.dotColor)
-            val haloRgb = if (ColorUtils.calculateLuminance(s.dotColor) < 0.35) 255 else 0
+            val isDarkDot = Color.luminance(s.dotColor) < 0.35f
+            val haloRgb = if (isDarkDot) 255 else 0
             val effScale = MotionConfig.effectiveScale((s.size / 100f).coerceIn(0.4f, 5.0f))
 
             if (s.pattern == MotionConfig.PATTERN_STANDARD) {
@@ -3388,9 +3542,16 @@ class MainActivity : AppCompatActivity() {
 
                 val basePx = RaindropLayout.BASE_DOT_DP * simDensity * effScale
                 val shapeReach = if (s.shape == MotionConfig.SHAPE_CIRCLE) 1.0f else 1.24f
+                val wideBlend = ((s.spreadPercent - 65f) / 30f).coerceIn(0f, 1f)
+
+                val innerLeft = sterileRect.left + sterileCornerRadius
+                val innerRight = sterileRect.right - sterileCornerRadius
+                val innerTop = sterileRect.top + sterileCornerRadius
+                val innerBottom = sterileRect.bottom - sterileCornerRadius
+                val hasInnerReject = innerLeft < innerRight && innerTop < innerBottom
 
                 if (s.pattern == MotionConfig.PATTERN_RAINDROP) {
-                    val boost = 0.8f * simDensity * energy
+                    val boost = 1.1f * simDensity * energy * effScale.coerceAtMost(1.6f)
                     val clusters = rintikEngine.clusters
                     for (ci in clusters.indices) {
                         val c = clusters[ci]
@@ -3405,18 +3566,28 @@ class MainActivity : AppCompatActivity() {
                             RintikEngine.computeMemberOffset(m, mainR, memberR, simDensity, offsetOut)
                             val dx = c.xPx + offsetOut[0]
                             val dy = c.yPx + offsetOut[1]
+                            if (hasInnerReject &&
+                                dx > innerLeft && dx < innerRight &&
+                                dy > innerTop && dy < innerBottom
+                            ) {
+                                continue
+                            }
                             val sdf = distanceToSterile(dx, dy)
                             if (sdf <= 0f) continue
                             val radBefore = memberR * lifeS
                             val growDist = maxOf(innerGrowBandPx, radBefore * shapeReach * 1.15f)
                             val t = (sdf / growDist).coerceIn(0f, 1f)
+                            val smoothScale = t * t * (3f - 2f * t)
                             val sc = minOf(
-                                t * t * (3f - 2f * t),
+                                smoothScale,
                                 (sdf / (radBefore * shapeReach)).coerceIn(0f, 1f)
                             )
-                            if (sc <= 0.05f) continue
+                            if (sc <= 0.04f) continue
                             val rad = radBefore * sc
-                            val aInt = (baseAlpha * m.alphaWeight * lifeA * rintikEngine.calmDimFactor * sc)
+                            if (rad < 0.35f * simDensity) continue
+                            val narrowAlpha = if (sc < 0.35f) sc / 0.35f else 1f
+                            val edgeAlpha = narrowAlpha + (smoothScale - narrowAlpha) * wideBlend
+                            val aInt = (baseAlpha * m.alphaWeight * lifeA * rintikEngine.calmDimFactor * edgeAlpha)
                                 .roundToInt()
                                 .coerceIn(0, 255)
                             if (aInt < 4) continue
@@ -3434,37 +3605,51 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 } else {
-                    val baseX = screenRect.left + previewWrapModulo(scrollX, tileW) - tileW
-                    val baseY = screenRect.top + previewWrapModulo(scrollY, tileH) - tileH
+                    val bleedMargin = 20f * simDensity * effScale.coerceAtMost(2.5f)
+                    val baseX = screenRect.left - bleedMargin + previewWrapModulo(scrollX, tileW) - tileW
+                    val baseY = screenRect.top - bleedMargin + previewWrapModulo(scrollY, tileH) - tileH
+                    val boost = 1.4f * simDensity * energy * effScale.coerceAtMost(1.8f)
                     var ty = 0
-                    while (baseY + ty * tileH <= screenRect.bottom + tileH) {
+                    while (baseY + ty * tileH <= screenRect.bottom + bleedMargin + tileH) {
                         val tileY = baseY + ty * tileH
                         var tx = 0
-                        while (baseX + tx * tileW <= screenRect.right + tileW) {
+                        while (baseX + tx * tileW <= screenRect.right + bleedMargin + tileW) {
                             val tileX = baseX + tx * tileW
                             for (i in tilePoints.indices) {
                                 val p = tilePoints[i]
-                                val dx = tileX + p.u * tileW + 2f * simDensity * sin(dynamicPhase * 0.85f + p.seed)
-                                val dy = tileY + p.v * tileH + 2f * simDensity * cos(dynamicPhase * 0.8f + p.seed * 1.3f)
-                                if (dx < screenRect.left - 12f || dx > screenRect.right + 12f ||
-                                    dy < screenRect.top - 12f || dy > screenRect.bottom + 12f
-                                ) continue
+                                val dx = tileX + p.u * tileW + 2.4f * simDensity * sin(dynamicPhase * 0.85f + p.seed * 1.13f)
+                                val dy = tileY + p.v * tileH + 2.4f * simDensity * cos(dynamicPhase * 0.8f + p.seed * 1.47f)
+                                if (dx < screenRect.left - bleedMargin || dx > screenRect.right + bleedMargin ||
+                                    dy < screenRect.top - bleedMargin || dy > screenRect.bottom + bleedMargin
+                                ) {
+                                    continue
+                                }
+                                if (hasInnerReject &&
+                                    dx > innerLeft && dx < innerRight &&
+                                    dy > innerTop && dy < innerBottom
+                                ) {
+                                    continue
+                                }
                                 val sdf = distanceToSterile(dx, dy)
                                 if (sdf <= 0f) continue
                                 val dynScale = 0.90f + 0.20f * sin(dynamicPhase + p.seed * 1.37f)
-                                val fullR = basePx * p.sizeFactor * dynScale + energy * simDensity
+                                val fullR = basePx * p.sizeFactor * dynScale + boost
                                 val growDist = maxOf(innerGrowBandPx, fullR * shapeReach * 1.15f)
                                 val t = (sdf / growDist).coerceIn(0f, 1f)
+                                val smoothScale = t * t * (3f - 2f * t)
                                 val sc = minOf(
-                                    t * t * (3f - 2f * t),
+                                    smoothScale,
                                     (sdf / (fullR * shapeReach)).coerceIn(0f, 1f)
                                 )
-                                if (sc <= 0.05f) continue
+                                if (sc <= 0.04f) continue
                                 val rad = fullR * sc
-                                val aInt = (baseAlpha * p.alphaFactor * sc).roundToInt().coerceIn(0, 255)
+                                if (rad < 0.35f * simDensity) continue
+                                val narrowAlpha = if (sc < 0.35f) sc / 0.35f else 1f
+                                val edgeAlpha = narrowAlpha + (smoothScale - narrowAlpha) * wideBlend
+                                val aInt = (baseAlpha * p.alphaFactor * edgeAlpha).roundToInt().coerceIn(0, 255)
                                 if (aInt < 4) continue
                                 val localRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else {
-                                    rotDeg + p.seed * 4f
+                                    rotDeg + (p.seed % 360) * 0.25f + p.seed * 6f
                                 }
 
                                 SmoothExtrudeRenderer.draw(
@@ -3506,11 +3691,10 @@ class MainActivity : AppCompatActivity() {
                     (screenRect.bottom - ph - 4f * density).coerceAtLeast(screenRect.top + 12f * density)
                 )
                 val alphaFactor = (s.edgePillOpacity / 100f).coerceIn(0.2f, 1f)
-                val pillTextColor =
-                    if (ColorUtils.calculateLuminance(s.dotColor) < 0.35) Color.WHITE else s.dotColor
+                val pillTextColor = if (isDarkDot) Color.WHITE else s.dotColor
 
                 pillRect.set(px, py, px + pw, py + ph)
-                val corner = 12f * simDensity * scale * 1.45f
+                val corner = 14f * simDensity * scale * 1.45f
 
                 pillBgPaint.alpha = (204 * alphaFactor).roundToInt().coerceIn(0, 255)
                 pillBorderPaint.color = Color.argb(
@@ -3541,8 +3725,12 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     42
                 }
-                canvas.drawText("$simSpeed", pillRect.centerX(), pillRect.top + ph * 0.52f, pillTextPaint)
-                canvas.drawText("km/j", pillRect.centerX(), pillRect.top + ph * 0.80f, pillUnitPaint)
+                if (simSpeed != lastSimSpeed) {
+                    lastSimSpeed = simSpeed
+                    lastSimSpeedText = simSpeed.toString()
+                }
+                canvas.drawText(lastSimSpeedText, pillRect.centerX(), pillRect.top + ph * 0.50f, pillTextPaint)
+                canvas.drawText("km/j", pillRect.centerX(), pillRect.top + ph * 0.78f, pillUnitPaint)
             }
 
             canvas.restore()

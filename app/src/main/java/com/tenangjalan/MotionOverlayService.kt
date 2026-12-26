@@ -49,6 +49,7 @@ import android.view.Surface
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.util.Locale
@@ -587,7 +588,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         const val MIN_EDGE_PILL_SIZE = MotionConfig.MIN_EDGE_PILL_SIZE
         const val MAX_EDGE_PILL_SIZE = MotionConfig.MAX_EDGE_PILL_SIZE
-        const val DEFAULT_EDGE_PILL_SIZE = 100
+        const val DEFAULT_EDGE_PILL_SIZE = MotionConfig.DEFAULT_EDGE_PILL_SIZE
 
         const val MIN_EDGE_PILL_OPACITY = MotionConfig.MIN_EDGE_PILL_OPACITY
         const val MAX_EDGE_PILL_OPACITY = MotionConfig.MAX_EDGE_PILL_OPACITY
@@ -599,7 +600,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         const val MIN_AUTO_STOP_MINUTES = MotionConfig.MIN_AUTO_STOP_MINUTES
         const val MAX_AUTO_STOP_MINUTES = MotionConfig.MAX_AUTO_STOP_MINUTES
-        const val DEFAULT_AUTO_STOP_MINUTES = 15
+        const val DEFAULT_AUTO_STOP_MINUTES = MotionConfig.DEFAULT_AUTO_STOP_MINUTES
 
         const val AREA_SIDES = MotionConfig.AREA_SIDES
         const val AREA_FULL = MotionConfig.AREA_FULL
@@ -717,6 +718,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private var lastDrawNanos = 0L
     private var lastMotionElapsedMs = 0L
     private var fadeAnimator: ValueAnimator? = null
+    private var pillSnapAnimator: ValueAnimator? = null
 
     // GPS, Tunnel Hold & Trip Smoothness Engine (single-threaded on Main Looper)
     private val gpsFilter = GpsSpeedFilter()
@@ -1124,6 +1126,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         isRunning = false
         isPaused = false
         fadeAnimator?.cancel()
+        pillSnapAnimator?.cancel()
+        pillView?.clearIdleTimer()
         mainHandler.removeCallbacksAndMessages(null)
         stopFrameLoop()
         unregisterSensors()
@@ -1248,15 +1252,47 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
     }
 
+    private fun pillTargetWidthPx(): Int =
+        (44f * density * (edgePillSizePercent / 100f)).roundToInt().coerceAtLeast(1)
+
     private fun pillTargetHeightPx(): Int =
         (42f * density * (edgePillSizePercent / 100f)).roundToInt().coerceAtLeast(1)
 
+    private fun safeLeftPillMarginPx(): Int {
+        val snapMargin = (MotionConfig.EDGE_PILL_SNAP_MARGIN_DP * density).roundToInt()
+        val cutoutL = (overlayView?.getCutoutLeftPx() ?: 0f).roundToInt()
+        return snapMargin + cutoutL
+    }
+
+    private fun safeRightPillMarginPx(): Int {
+        val snapMargin = (MotionConfig.EDGE_PILL_SNAP_MARGIN_DP * density).roundToInt()
+        val cutoutR = (overlayView?.getCutoutRightPx() ?: 0f).roundToInt()
+        return snapMargin + cutoutR
+    }
+
+    private fun clampedPillX(rawX: Int): Int {
+        val minX = safeLeftPillMarginPx()
+        val maxX = (screenW - pillTargetWidthPx() - safeRightPillMarginPx()).coerceAtLeast(minX)
+        return rawX.coerceIn(minX, maxX)
+    }
+
+    private fun targetPillXForSide(side: String): Int {
+        val minX = safeLeftPillMarginPx()
+        val maxX = (screenW - pillTargetWidthPx() - safeRightPillMarginPx()).coerceAtLeast(minX)
+        return if (side == MotionConfig.EDGE_PILL_LEFT) minX else maxX
+    }
+
     private fun clampedPillY(rawY: Int): Int {
-        val minY = (screenH * MotionConfig.MIN_EDGE_PILL_Y / 100f).roundToInt()
+        val topInset = (overlayView?.getStatusBarTopPx() ?: 0f).roundToInt()
+        val bottomInset = (overlayView?.getNavBarBottomPx() ?: 0f).roundToInt()
+        val minY = maxOf(
+            (screenH * MotionConfig.MIN_EDGE_PILL_Y / 100f).roundToInt(),
+            topInset + (6f * density).roundToInt()
+        )
         val maxY = minOf(
             (screenH * MotionConfig.MAX_EDGE_PILL_Y / 100f).roundToInt(),
-            (screenH - pillTargetHeightPx() - (8f * density).roundToInt()).coerceAtLeast(minY)
-        )
+            (screenH - pillTargetHeightPx() - bottomInset - (8f * density).roundToInt()).coerceAtLeast(minY)
+        ).coerceAtLeast(minY)
         return rawY.coerceIn(minY, maxY)
     }
 
@@ -1290,6 +1326,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         val view = MotionCanvasView(this).apply {
             fitsSystemWindows = false
+            onInsetsUpdated = { updatePillPosition() }
             onScreenSizeChanged(screenW, screenH, density, isLandscape)
             settings?.let { applySettings(it) }
         }
@@ -1312,9 +1349,17 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or if (s.edgePillSide == MotionConfig.EDGE_PILL_LEFT) Gravity.START else Gravity.END
-            x = (10 * density).roundToInt()
+            // Selalu TOP|START agar drag horizontal kiri <-> kanan & snap mulus tanpa lompatan gravity
+            gravity = Gravity.TOP or Gravity.START
+            x = targetPillXForSide(s.edgePillSide)
             y = clampedPillY(((screenH * s.edgePillYPercent) / 100f).roundToInt())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
 
         val pill = EdgeSpeedPillView(this, density).apply {
@@ -1331,6 +1376,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     }
 
     private fun removeOverlayViews() {
+        pillSnapAnimator?.cancel()
+        pillView?.clearIdleTimer()
+        overlayView?.onInsetsUpdated = null
         overlayView?.let {
             try {
                 if (it.isAttachedToWindow) windowManager.removeView(it)
@@ -1345,47 +1393,100 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         pillView = null
     }
 
+    private fun animatePillSnapTo(targetX: Int, targetY: Int) {
+        val params = pillParams ?: return
+        val pill = pillView ?: return
+        pillSnapAnimator?.cancel()
+        val startX = params.x
+        params.y = targetY
+        if (abs(targetX - startX) <= 1) {
+            params.x = targetX
+            try {
+                if (pill.isAttachedToWindow) windowManager.updateViewLayout(pill, params)
+            } catch (_: Exception) {}
+            return
+        }
+        pillSnapAnimator = ValueAnimator.ofInt(startX, targetX).apply {
+            duration = 200L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                val p = pillParams ?: return@addUpdateListener
+                val v = pillView ?: return@addUpdateListener
+                p.x = anim.animatedValue as Int
+                p.y = targetY
+                try {
+                    if (v.isAttachedToWindow) windowManager.updateViewLayout(v, p)
+                } catch (_: Exception) {}
+            }
+            start()
+        }
+    }
+
     private fun createPillTouchListener(): View.OnTouchListener {
+        var initialX = 0
         var initialY = 0
+        var initialTouchX = 0f
         var initialTouchY = 0f
         var moved = false
         return View.OnTouchListener { v, event ->
             val params = pillParams ?: return@OnTouchListener false
-            when (event.action) {
+            val pill = pillView ?: return@OnTouchListener false
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    pillSnapAnimator?.cancel()
+                    pill.wakeFromIdle()
+                    initialX = params.x
                     initialY = params.y
+                    initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - initialTouchX
                     val dy = event.rawY - initialTouchY
-                    if (abs(dy) > 6 * density) moved = true
-                    params.y = clampedPillY(initialY + dy.roundToInt())
-                    pillView?.let {
+                    if (hypot(dx, dy) > 6f * density) moved = true
+                    if (moved) {
+                        params.x = clampedPillX(initialX + dx.roundToInt())
+                        params.y = clampedPillY(initialY + dy.roundToInt())
                         try {
-                            if (it.isAttachedToWindow) windowManager.updateViewLayout(it, params)
+                            if (pill.isAttachedToWindow) windowManager.updateViewLayout(pill, params)
                         } catch (_: Exception) {}
                     }
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
-                    params.y = initialY
                     moved = false
-                    pillView?.let {
+                    val s = settings
+                    if (s != null) {
+                        animatePillSnapTo(targetPillXForSide(s.edgePillSide), clampedPillY(initialY))
+                    } else {
+                        params.x = initialX
+                        params.y = initialY
                         try {
-                            if (it.isAttachedToWindow) windowManager.updateViewLayout(it, params)
+                            if (pill.isAttachedToWindow) windowManager.updateViewLayout(pill, params)
                         } catch (_: Exception) {}
                     }
+                    pill.scheduleIdleDim()
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     if (moved) {
-                        val newPercent = ((params.y.toFloat() / screenH.coerceAtLeast(1)) * 100f)
+                        val targetSide = if (params.x + pillTargetWidthPx() * 0.5f < screenW * 0.5f) {
+                            MotionConfig.EDGE_PILL_LEFT
+                        } else {
+                            MotionConfig.EDGE_PILL_RIGHT
+                        }
+                        val targetX = targetPillXForSide(targetSide)
+                        val targetY = clampedPillY(params.y)
+                        animatePillSnapTo(targetX, targetY)
+
+                        val newPercent = ((targetY.toFloat() / screenH.coerceAtLeast(1)) * 100f)
                             .roundToInt()
                             .coerceIn(MotionConfig.MIN_EDGE_PILL_Y, MotionConfig.MAX_EDGE_PILL_Y)
                         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                             .edit()
+                            .putString(MotionConfig.KEY_EDGE_PILL_SIDE, targetSide)
                             .putInt(MotionConfig.KEY_EDGE_PILL_Y_PERCENT, newPercent)
                             .apply()
                         reloadSettings()
@@ -1399,6 +1500,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                             startActivity(launchIntent)
                         } catch (_: Throwable) {}
                     }
+                    pill.scheduleIdleDim()
                     true
                 }
                 else -> false
@@ -1410,8 +1512,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         val s = settings ?: return
         val params = pillParams ?: return
         val view = pillView ?: return
-        params.gravity = Gravity.TOP or if (s.edgePillSide == MotionConfig.EDGE_PILL_LEFT) Gravity.START else Gravity.END
-        params.x = (10 * density).roundToInt()
+        pillSnapAnimator?.cancel()
+        params.gravity = Gravity.TOP or Gravity.START
+        params.x = targetPillXForSide(s.edgePillSide)
         params.y = clampedPillY(((screenH * s.edgePillYPercent) / 100f).roundToInt())
         try {
             if (view.isAttachedToWindow) windowManager.updateViewLayout(view, params)
@@ -1428,7 +1531,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private fun updatePillVisibility() {
         val s = settings ?: return
         val shouldShow = s.effectiveEdgePill && !manualPaused && !softPaused
-        pillView?.visibility = if (shouldShow) View.VISIBLE else View.GONE
+        val pill = pillView ?: return
+        val wasVisible = pill.visibility == View.VISIBLE
+        pill.visibility = if (shouldShow) View.VISIBLE else View.GONE
+        if (shouldShow && !wasVisible) {
+            pill.wakeFromIdle(scheduleDim = true)
+        } else if (!shouldShow) {
+            pillSnapAnimator?.cancel()
+            pill.clearIdleTimer()
+        }
     }
 
     // --- Sensor handling (100Hz + PROBE_DUAL + Gravity projection + Rotation) ---
@@ -2083,7 +2194,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         lastFrameNanos = frameTimeNanos
 
         val tuning = MotionConfig.physicsForPreset(s.preset)
-        val sensScale = (s.sensitivity / 100f).coerceIn(0.4f, 1.8f)
+        val sensScale = MotionConfig.sensitivityScale(s.sensitivity)
 
         val rawTargetAx = if (nowMs - lastAccelMs < 150L) latestAx.finiteOrZero() else 0f
         val rawTargetAy = if (nowMs - lastAccelMs < 150L) latestAy.finiteOrZero() else 0f
@@ -2126,12 +2237,14 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             .finiteOrZero()
             .coerceIn(0f, 1f)
 
-        // Fisika inersia konsisten: percepatan +X -> titik kiri (-dx), +Y -> titik turun (+dy), yaw -> selaras
-        val maxVelPx = (tuning.maxSpeedDp * density * sensScale.coerceIn(0.6f, 1.8f)).coerceAtLeast(10f)
+        // Fisika inersia konsisten + boost adaptif saat manuver cepat
+        val motionBoost = MotionConfig.adaptiveMotionMultiplier(effMag)
+        val maxSpeedBoost = MotionConfig.adaptiveMaxSpeedBoost(effMag)
+        val maxVelPx = (tuning.maxSpeedDp * density * sensScale * maxSpeedBoost).coerceAtLeast(10f)
         if (effAx != 0f || effYaw != 0f) {
             val axTerm = (-effAx) * tuning.gainXDp * tuning.lateralGainScale
             val yawTerm = effYaw * tuning.yawGainDp
-            velX += (axTerm + yawTerm) * density * dtSec * sensScale
+            velX += (axTerm + yawTerm) * density * dtSec * sensScale * motionBoost
             isSettled = false
         }
         velX = (velX.finiteOrZero() * exp(-tuning.dampingX * dtSec)).coerceIn(-maxVelPx, maxVelPx)
@@ -2139,7 +2252,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         if (effAy != 0f) {
             val ayTerm = effAy * tuning.gainYDp * tuning.longitudinalGainScale
-            velY += ayTerm * density * dtSec * sensScale
+            velY += ayTerm * density * dtSec * sensScale * motionBoost
             isSettled = false
         }
         velY = (velY.finiteOrZero() * exp(-tuning.dampingY * dtSec)).coerceIn(-maxVelPx * 0.85f, maxVelPx * 0.85f)
@@ -2313,7 +2426,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setSmallIcon(R.drawable.ic_notif_motion)
             .setContentTitle(if (manualPaused) "TenangdiJalan dijeda" else "TenangdiJalan")
             .setContentText(statusText)
             .setContentIntent(openIntent)
@@ -2337,7 +2450,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private fun postAutoStopNotification() {
         try {
             val notif = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_menu_compass)
+                .setSmallIcon(R.drawable.ic_notif_motion)
                 .setContentTitle("TenangdiJalan dijeda otomatis")
                 .setContentText("Tidak ada pergerakan terdeteksi selama $autoStopMinutes menit.")
                 .setAutoCancel(true)
@@ -2412,6 +2525,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private var navBarBottomPx = 0f
         private var cutoutLeftPx = 0f
         private var cutoutRightPx = 0f
+        var onInsetsUpdated: (() -> Unit)? = null
 
         private var sideBandW = dp(60f)
         private var horizBandH = dp(74f)
@@ -2455,6 +2569,11 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         init {
             setOnApplyWindowInsetsListener { _, insets ->
+                val prevTop = statusBarTopPx
+                val prevBot = navBarBottomPx
+                val prevL = cutoutLeftPx
+                val prevR = cutoutRightPx
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val statusBars = insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
                     val navBars = insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())
@@ -2478,7 +2597,13 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                     cutoutLeftPx = maxOf(leftBase, cutout?.safeInsetLeft ?: 0).toFloat()
                     cutoutRightPx = maxOf(rightBase, cutout?.safeInsetRight ?: 0).toFloat()
                 }
+
                 rebuildMetrics()
+                if (prevTop != statusBarTopPx || prevBot != navBarBottomPx ||
+                    prevL != cutoutLeftPx || prevR != cutoutRightPx
+                ) {
+                    onInsetsUpdated?.invoke()
+                }
                 insets
             }
         }
@@ -2503,6 +2628,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         fun getTileW(): Float = tileW.coerceAtLeast(1f)
         fun getTileH(): Float = tileH.coerceAtLeast(1f)
         fun getFadeAlpha(): Float = fadeAlpha
+        fun getStatusBarTopPx(): Float = statusBarTopPx
+        fun getNavBarBottomPx(): Float = navBarBottomPx
+        fun getCutoutLeftPx(): Float = cutoutLeftPx
+        fun getCutoutRightPx(): Float = cutoutRightPx
 
         fun getStandardTiltDeg(maxTiltDeg: Float = 18f): Float {
             if (pxPerDp <= 0.01f) return 0f
@@ -2595,7 +2724,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
             if (s.pattern == MotionConfig.PATTERN_STANDARD) {
                 val stdKey =
-                    "${w.roundToInt()}_${h.roundToInt()}_${isLand}_${s.areaMode}_${s.density}_${s.spreadPercent}_${s.size}_${statusBarTopPx.roundToInt()}_${navBarBottomPx.roundToInt()}"
+                    "${w.roundToInt()}_${h.roundToInt()}_${isLand}_${s.areaMode}_${s.density}_${s.spreadPercent}_${s.size}_${statusBarTopPx.roundToInt()}_${navBarBottomPx.roundToInt()}_${cutoutLeftPx.roundToInt()}_${cutoutRightPx.roundToInt()}"
                 if (stdKey != lastStandardKey) {
                     lastStandardKey = stdKey
                     standardAnchors = StandardLayout.buildAnchors(
@@ -2610,7 +2739,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                         sizeScale = sizeScale,
                         pxPerDp = pxPerDp,
                         topExtraInsetPx = statusBarTopPx,
-                        bottomExtraInsetPx = navBarBottomPx
+                        bottomExtraInsetPx = navBarBottomPx,
+                        leftExtraInsetPx = cutoutLeftPx,
+                        rightExtraInsetPx = cutoutRightPx
                     )
                 }
             }
@@ -3160,7 +3291,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         }
     }
 
-    // --- Stealth Edge Speed Pill ---
+    // --- Stealth Edge Speed Pill (AssistiveTouch drag/snap + auto-dim saat idle) ---
     private class EdgeSpeedPillView(context: Context, private val density: Float) : View(context) {
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = 0xCC0F172A.toInt()
@@ -3183,6 +3314,9 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             textAlign = Paint.Align.CENTER
         }
 
+        private val idleHandler = Handler(Looper.getMainLooper())
+        private val idleDimRunnable = Runnable { dimToIdle() }
+
         private var speedText = "0"
         private var isStale = false
         private val rect = RectF()
@@ -3190,10 +3324,53 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         private var pillTextColor = Color.WHITE
         private var sizePercent = DEFAULT_EDGE_PILL_SIZE
         private var opacityPercent = DEFAULT_EDGE_PILL_OPACITY
+        private var baseAlpha = (DEFAULT_EDGE_PILL_OPACITY / 100f).coerceIn(0.2f, 1f)
 
         override fun performClick(): Boolean {
             super.performClick()
             return true
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            if (visibility == VISIBLE) {
+                wakeFromIdle(scheduleDim = true)
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            clearIdleTimer()
+            super.onDetachedFromWindow()
+        }
+
+        fun wakeFromIdle(scheduleDim: Boolean = false) {
+            idleHandler.removeCallbacks(idleDimRunnable)
+            animate().cancel()
+            if (abs(alpha - baseAlpha) > 0.02f) {
+                animate().alpha(baseAlpha).setDuration(120L).start()
+            } else {
+                alpha = baseAlpha
+            }
+            if (scheduleDim) scheduleIdleDim()
+        }
+
+        fun scheduleIdleDim() {
+            idleHandler.removeCallbacks(idleDimRunnable)
+            if (visibility == VISIBLE) {
+                idleHandler.postDelayed(idleDimRunnable, MotionConfig.EDGE_PILL_IDLE_TIMEOUT_MS)
+            }
+        }
+
+        fun clearIdleTimer() {
+            idleHandler.removeCallbacks(idleDimRunnable)
+            animate().cancel()
+        }
+
+        private fun dimToIdle() {
+            if (visibility != VISIBLE) return
+            val targetAlpha = (baseAlpha * MotionConfig.EDGE_PILL_IDLE_DIM_FACTOR).coerceIn(0.15f, 1f)
+            animate().cancel()
+            animate().alpha(targetAlpha).setDuration(260L).start()
         }
 
         fun updateStyle(color: Int, newSizePercent: Int, newOpacityPercent: Int) {
@@ -3228,7 +3405,12 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
             if (opacityChanged) {
                 opacityPercent = clampedOpacity
-                alpha = (opacityPercent / 100f).coerceIn(0.2f, 1f)
+                baseAlpha = (opacityPercent / 100f).coerceIn(0.2f, 1f)
+                if (visibility == VISIBLE) {
+                    wakeFromIdle(scheduleDim = true)
+                } else {
+                    alpha = baseAlpha
+                }
             }
 
             invalidate()
