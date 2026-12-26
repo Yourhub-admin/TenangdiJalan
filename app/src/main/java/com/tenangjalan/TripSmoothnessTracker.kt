@@ -36,10 +36,24 @@ data class TripRecord(
     val harshBrakeCount: Int,
     val harshAccelCount: Int,
     val sharpTurnCount: Int,
-    val presetUsed: String
+    val presetUsed: String,
+    val patternUsed: String = MotionConfig.PATTERN_STANDARD,
+    val hadAutoPause: Boolean = false,
+    val hadTunnelHold: Boolean = false,
+    val gpsOff: Boolean = false
 ) {
     val totalEvents: Int
         get() = harshBrakeCount + harshAccelCount + sharpTurnCount
+
+    /**
+     * Daftar chip konteks ringkas untuk Card Riwayat & Profil.
+     */
+    fun contextChips(): List<String> = buildList {
+        add(MotionConfig.patternLabel(patternUsed))
+        if (hadAutoPause) add("Auto-Pause")
+        if (hadTunnelHold) add("Tunnel Hold")
+        if (gpsOff) add("GPS Off")
+    }
 
     val comfortLabel: String
         get() = when {
@@ -371,6 +385,10 @@ internal class TripSmoothnessEngine {
     private var sharpTurnCount = 0
     private var jerkLoad = 0f
     private var activePreset = MotionConfig.PRESET_CAR_MOTO
+    private var activePattern = MotionConfig.PATTERN_STANDARD
+    private var tripHadAutoPause = false
+    private var tripHadTunnelHold = false
+    private var tripGpsOff = false
 
     // State filter sensor (~4 Hz low-pass agar lubang jalan tidak memicu penalti)
     private var sAx = 0f
@@ -385,13 +403,20 @@ internal class TripSmoothnessEngine {
     private var lastAccelEventMs = 0L
     private var lastTurnEventMs = 0L
 
-    // State GPS decel/accel cepat untuk event backup + anti double-count fix dari evaluate()
+    // State GPS decel/accel cepat untuk event backup
     private var lastGpsBrakeMs = 0L
     private var lastGpsAccelMs = 0L
-    private var lastProcessedGpsFixMs = 0L
 
     private fun cooldownElapsed(lastMs: Long, nowMs: Long, cooldownMs: Long): Boolean =
         lastMs == 0L || (nowMs - lastMs) >= cooldownMs
+
+    fun noteAutoPause() {
+        if (isRecording) tripHadAutoPause = true
+    }
+
+    fun noteGpsOff() {
+        if (isRecording) tripGpsOff = true
+    }
 
     fun onGpsSample(
         sample: GpsSpeedSample,
@@ -399,13 +424,22 @@ internal class TripSmoothnessEngine {
         presetId: String,
         enabled: Boolean,
         nowWallMs: Long,
-        nowElapsedMs: Long
+        nowElapsedMs: Long,
+        patternId: String = activePattern,
+        hadAutoPause: Boolean = false,
+        gpsOff: Boolean = false
     ): TripRecord? {
         val safeSpeed = sample.speedKmh.finiteOrZero().coerceAtLeast(0f)
         val safeAccelTrend = gpsAccelTrendMs2.finiteOrZero()
 
         currentSpeedKmh = if (sample.hasFix) safeSpeed else 0f
         currentTunnelHold = sample.isTunnelHold
+        activePattern = patternId
+        if (isRecording) {
+            if (sample.isTunnelHold) tripHadTunnelHold = true
+            if (hadAutoPause) tripHadAutoPause = true
+            if (gpsOff) tripGpsOff = true
+        }
 
         if (!enabled) {
             return if (isRecording) finalizeIfEligible(nowWallMs, nowElapsedMs) else {
@@ -419,12 +453,7 @@ internal class TripSmoothnessEngine {
                 if (candidateStartElapsedMs == 0L) {
                     candidateStartElapsedMs = nowElapsedMs
                 } else if (nowElapsedMs - candidateStartElapsedMs >= MotionConfig.SMOOTH_START_HOLD_MS) {
-                    val initFixMs = if (!sample.isTunnelHold && sample.lastFixElapsedMs > 0L) {
-                        sample.lastFixElapsedMs
-                    } else {
-                        0L
-                    }
-                    beginTrip(safeSpeed, presetId, nowWallMs, nowElapsedMs, initFixMs)
+                    beginTrip(safeSpeed, presetId, nowWallMs, nowElapsedMs)
                 }
             } else if (!sample.isTunnelHold) {
                 candidateStartElapsedMs = 0L
@@ -437,34 +466,28 @@ internal class TripSmoothnessEngine {
         if (sample.addedDistanceM.isFinite() && sample.addedDistanceM > 0f) {
             distanceM += sample.addedDistanceM
         }
-
-        // Akumulasi sampel kecepatan & backup event rem/akselerasi GPS hanya pada fix baru
-        val isNewGpsFix = sample.hasFix &&
-            !sample.isTunnelHold &&
-            sample.lastFixElapsedMs > 0L &&
-            sample.lastFixElapsedMs > lastProcessedGpsFixMs
-
-        if (isNewGpsFix) {
-            lastProcessedGpsFixMs = sample.lastFixElapsedMs
+        if (sample.hasFix) {
             if (safeSpeed > maxSpeedKmh) maxSpeedKmh = safeSpeed
-            if (safeSpeed >= 1f) {
+            if (!sample.isTunnelHold && safeSpeed >= 1f) {
                 speedSumKmh += safeSpeed.toDouble()
                 speedSampleCount++
             }
-            if (safeAccelTrend <= -3.2f &&
-                cooldownElapsed(lastGpsBrakeMs, nowElapsedMs, EVENT_COOLDOWN_MS) &&
-                cooldownElapsed(lastBrakeEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)
-            ) {
-                harshBrakeCount++
-                lastGpsBrakeMs = nowElapsedMs
-                lastBrakeEventMs = nowElapsedMs
-            } else if (safeAccelTrend >= 2.9f &&
-                cooldownElapsed(lastGpsAccelMs, nowElapsedMs, EVENT_COOLDOWN_MS) &&
-                cooldownElapsed(lastAccelEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)
-            ) {
-                harshAccelCount++
-                lastGpsAccelMs = nowElapsedMs
-                lastAccelEventMs = nowElapsedMs
+            if (!sample.isTunnelHold) {
+                if (safeAccelTrend <= -3.2f &&
+                    cooldownElapsed(lastGpsBrakeMs, nowElapsedMs, EVENT_COOLDOWN_MS) &&
+                    cooldownElapsed(lastBrakeEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)
+                ) {
+                    harshBrakeCount++
+                    lastGpsBrakeMs = nowElapsedMs
+                    lastBrakeEventMs = nowElapsedMs
+                } else if (safeAccelTrend >= 2.9f &&
+                    cooldownElapsed(lastGpsAccelMs, nowElapsedMs, EVENT_COOLDOWN_MS) &&
+                    cooldownElapsed(lastAccelEventMs, nowElapsedMs, EVENT_COOLDOWN_MS)
+                ) {
+                    harshAccelCount++
+                    lastGpsAccelMs = nowElapsedMs
+                    lastAccelEventMs = nowElapsedMs
+                }
             }
         }
 
@@ -651,8 +674,7 @@ internal class TripSmoothnessEngine {
         initialSpeedKmh: Float,
         presetId: String,
         nowWallMs: Long,
-        nowElapsedMs: Long,
-        initialFixElapsedMs: Long = 0L
+        nowElapsedMs: Long
     ) {
         val backdateMs = (nowElapsedMs - candidateStartElapsedMs).coerceIn(0L, MotionConfig.SMOOTH_START_HOLD_MS)
         isRecording = true
@@ -673,6 +695,9 @@ internal class TripSmoothnessEngine {
         sharpTurnCount = 0
         jerkLoad = 0f
         activePreset = presetId
+        tripHadAutoPause = false
+        tripHadTunnelHold = false
+        tripGpsOff = false
 
         sensorInitialized = false
         lastSensorElapsedMs = 0L
@@ -682,7 +707,6 @@ internal class TripSmoothnessEngine {
         lastTurnEventMs = 0L
         lastGpsBrakeMs = 0L
         lastGpsAccelMs = 0L
-        lastProcessedGpsFixMs = initialFixElapsedMs
     }
 
     private fun finalizeIfEligible(nowWallMs: Long, nowElapsedMs: Long): TripRecord? {
@@ -722,7 +746,11 @@ internal class TripSmoothnessEngine {
                 harshBrakeCount = harshBrakeCount,
                 harshAccelCount = harshAccelCount,
                 sharpTurnCount = sharpTurnCount,
-                presetUsed = activePreset
+                presetUsed = activePreset,
+                patternUsed = activePattern,
+                hadAutoPause = tripHadAutoPause,
+                hadTunnelHold = tripHadTunnelHold,
+                gpsOff = tripGpsOff
             )
         } else {
             null
@@ -766,7 +794,6 @@ internal class TripSmoothnessEngine {
         lastTurnEventMs = 0L
         lastGpsBrakeMs = 0L
         lastGpsAccelMs = 0L
-        lastProcessedGpsFixMs = 0L
     }
 
     companion object {
@@ -899,6 +926,10 @@ internal object TripHistoryStore {
         put("harshAccelCount", r.harshAccelCount.coerceAtLeast(0))
         put("sharpTurnCount", r.sharpTurnCount.coerceAtLeast(0))
         put("presetUsed", r.presetUsed)
+        put("patternUsed", r.patternUsed)
+        put("hadAutoPause", r.hadAutoPause)
+        put("hadTunnelHold", r.hadTunnelHold)
+        put("gpsOff", r.gpsOff)
     }
 
     private fun parseRecord(obj: JSONObject): TripRecord? = try {
@@ -915,7 +946,11 @@ internal object TripHistoryStore {
             harshBrakeCount = obj.optInt("harshBrakeCount", 0).coerceAtLeast(0),
             harshAccelCount = obj.optInt("harshAccelCount", 0).coerceAtLeast(0),
             sharpTurnCount = obj.optInt("sharpTurnCount", 0).coerceAtLeast(0),
-            presetUsed = obj.optString("presetUsed", MotionConfig.PRESET_CAR_MOTO)
+            presetUsed = obj.optString("presetUsed", MotionConfig.PRESET_CAR_MOTO),
+            patternUsed = obj.optString("patternUsed", MotionConfig.PATTERN_STANDARD),
+            hadAutoPause = obj.optBoolean("hadAutoPause", false),
+            hadTunnelHold = obj.optBoolean("hadTunnelHold", false),
+            gpsOff = obj.optBoolean("gpsOff", false)
         )
     } catch (_: Throwable) {
         null

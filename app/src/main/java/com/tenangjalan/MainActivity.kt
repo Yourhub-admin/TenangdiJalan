@@ -211,6 +211,7 @@ class MainActivity : AppCompatActivity() {
     // Card 1: Profile
     private val presetChipMap = LinkedHashMap<String, TextView>()
     private lateinit var profileDescText: TextView
+    private lateinit var profileContextChipRow: LinearLayout
     private lateinit var sbSensitivity: SeekBar
     private lateinit var valSensitivity: TextView
 
@@ -949,7 +950,14 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(COL_TEXT_SECONDARY)
             }
             body.addView(profileDescText)
-            body.addView(spacerV(12))
+            body.addView(spacerV(6))
+
+            profileContextChipRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            body.addView(profileContextChipRow)
+            body.addView(spacerV(10))
 
             val sens = buildSliderRow(
                 label = "Sensitivitas Gerak",
@@ -1616,6 +1624,32 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(COL_TEXT_MUTED)
             }
             body.addView(powerHintText)
+            body.addView(spacerV(10))
+
+            body.addView(
+                View(this).apply { setBackgroundColor(COL_BORDER) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+            )
+            body.addView(spacerV(8))
+
+            body.addView(TextView(this).apply {
+                text = "Estimasi Pemakaian Baterai"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(COL_TEXT_PRIMARY)
+            })
+            body.addView(spacerV(4))
+            body.addView(TextView(this).apply {
+                text = listOf(
+                    "• ${MotionConfig.BATTERY_DRAIN_STANDARD_GPS}",
+                    "• ${MotionConfig.BATTERY_DRAIN_STANDARD_NO_GPS}",
+                    "• ${MotionConfig.BATTERY_DRAIN_RINTIK_EXTRUDE}",
+                    "• ${MotionConfig.BATTERY_DRAIN_PAUSED_STANDBY}"
+                ).joinToString("\n")
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(COL_TEXT_SECONDARY)
+                setLineSpacing(dp(2).toFloat(), 1f)
+            })
         }
     }
 
@@ -1848,6 +1882,35 @@ class MainActivity : AppCompatActivity() {
         val desc = MotionConfig.profileById(settings.preset)?.description
             ?: "Pengaturan kustom · disesuaikan manual"
         setTextIfChanged(profileDescText, desc)
+        if (::profileContextChipRow.isInitialized) {
+            profileContextChipRow.removeAllViews()
+            val chips = mutableListOf(MotionConfig.patternLabel(settings.pattern))
+            val gpsOn = settings.gpsMasterEnabled && hasLocationPermission() && isGpsProviderEnabled()
+            if (!gpsOn) chips.add("GPS Off")
+            if (MotionOverlayService.isRunning && MotionOverlayService.currentRuntimeStatus == MotionConfig.RuntimeStatus.PAUSED) {
+                chips.add(if (settings.smartPauseEnabled && !MotionOverlayService.isPaused) "Auto-Pause" else "Paused")
+            }
+            chips.forEachIndexed { idx, label ->
+                if (idx > 0) profileContextChipRow.addView(spacerH(5))
+                val pillColor = when (label) {
+                    "Auto-Pause", "Paused" -> 0xFF2B210E.toInt()
+                    "GPS Off" -> 0xFF1E293B.toInt()
+                    else -> COL_ACCENT_BG
+                }
+                val txtColor = when (label) {
+                    "Auto-Pause", "Paused" -> 0xFFFDE68A.toInt()
+                    "GPS Off" -> COL_TEXT_SECONDARY
+                    else -> COL_ACCENT
+                }
+                profileContextChipRow.addView(TextView(this).apply {
+                    text = label
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                    setTextColor(txtColor)
+                    setPadding(dp(7), dp(2), dp(7), dp(2))
+                    background = roundRect(pillColor, 6f)
+                })
+            }
+        }
     }
 
     private fun bindPatternDescription() {
@@ -2203,20 +2266,41 @@ class MainActivity : AppCompatActivity() {
         if (!isServiceActionPending) {
             btnPrimaryToggle.isEnabled = true
             btnPrimaryToggle.alpha = 1f
+            val runtimeStatus = MotionOverlayService.currentRuntimeStatus
             when {
-                running && paused -> {
+                !cachedOverlayGranted -> {
+                    statusDotView.background = roundRect(COL_DANGER, 8f)
+                    setTextIfChanged(statusTextView, MotionConfig.runtimeStatusLabel(MotionConfig.RuntimeStatus.BLOCKED))
+                    statusTextView.setTextColor(COL_DANGER)
+                    setTextIfChanged(btnPrimaryToggle, "Mulai Overlay")
+                    btnPrimaryToggle.background = roundRect(COL_ACCENT, 12f)
+                    setTextIfChanged(btnPauseToggle, "Jeda")
+                    btnPauseToggle.isEnabled = false
+                    btnPauseToggle.alpha = 0.45f
+                }
+                running && (paused || runtimeStatus == MotionConfig.RuntimeStatus.PAUSED) -> {
                     statusDotView.background = roundRect(COL_WARNING, 8f)
-                    setTextIfChanged(statusTextView, "Dijeda")
+                    setTextIfChanged(statusTextView, MotionConfig.runtimeStatusLabel(MotionConfig.RuntimeStatus.PAUSED))
                     statusTextView.setTextColor(COL_WARNING)
                     setTextIfChanged(btnPrimaryToggle, "Berhenti")
                     btnPrimaryToggle.background = roundRect(COL_DANGER, 12f)
-                    setTextIfChanged(btnPauseToggle, "Lanjutkan")
+                    setTextIfChanged(btnPauseToggle, if (paused) "Lanjutkan" else "Jeda")
+                    btnPauseToggle.isEnabled = true
+                    btnPauseToggle.alpha = 1f
+                }
+                running && runtimeStatus == MotionConfig.RuntimeStatus.STANDBY -> {
+                    statusDotView.background = roundRect(COL_ACCENT, 8f)
+                    setTextIfChanged(statusTextView, MotionConfig.runtimeStatusLabel(MotionConfig.RuntimeStatus.STANDBY))
+                    statusTextView.setTextColor(COL_ACCENT)
+                    setTextIfChanged(btnPrimaryToggle, "Berhenti")
+                    btnPrimaryToggle.background = roundRect(COL_DANGER, 12f)
+                    setTextIfChanged(btnPauseToggle, "Jeda")
                     btnPauseToggle.isEnabled = true
                     btnPauseToggle.alpha = 1f
                 }
                 running -> {
                     statusDotView.background = roundRect(COL_SUCCESS, 8f)
-                    setTextIfChanged(statusTextView, "Aktif")
+                    setTextIfChanged(statusTextView, MotionConfig.runtimeStatusLabel(MotionConfig.RuntimeStatus.ACTIVE))
                     statusTextView.setTextColor(COL_SUCCESS)
                     setTextIfChanged(btnPrimaryToggle, "Berhenti")
                     btnPrimaryToggle.background = roundRect(COL_DANGER, 12f)
@@ -2265,7 +2349,7 @@ class MainActivity : AppCompatActivity() {
         when {
             !cachedOverlayGranted -> {
                 permissionBanner.visibility = View.VISIBLE
-                setTextIfChanged(permissionBannerText, "Izin 'Tampil di atas aplikasi' wajib aktif buat mulai.")
+                setTextIfChanged(permissionBannerText, MotionConfig.ONBOARDING_OVERLAY_TEXT)
                 setTextIfChanged(permissionBannerBtn, "Aktifkan")
                 permissionBannerBtn.setOnClickListener { openOverlayPermissionSettings() }
             }
@@ -2273,7 +2357,7 @@ class MainActivity : AppCompatActivity() {
                 permissionBanner.visibility = View.VISIBLE
                 setTextIfChanged(
                     permissionBannerText,
-                    "${activeGpsFeatures.joinToString(", ")} aktif — kasih izin lokasi biar pembacaan akurat."
+                    MotionConfig.ONBOARDING_GPS_TEXT
                 )
                 setTextIfChanged(permissionBannerBtn, "Izinkan")
                 permissionBannerBtn.setOnClickListener { requestLocationPermission() }
@@ -2499,6 +2583,42 @@ class MainActivity : AppCompatActivity() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(COL_TEXT_SECONDARY)
             })
+            val chipLabels = trip.contextChips()
+            if (chipLabels.isNotEmpty()) {
+                val chipScroll = HorizontalScrollView(this).apply {
+                    isHorizontalScrollBarEnabled = false
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(4) }
+                }
+                val chipRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                chipLabels.forEachIndexed { idx, label ->
+                    if (idx > 0) chipRow.addView(spacerH(4))
+                    val pillColor = when (label) {
+                        "Tunnel Hold", "Auto-Pause" -> 0xFF2B210E.toInt()
+                        "GPS Off" -> 0xFF1E293B.toInt()
+                        else -> COL_ACCENT_BG
+                    }
+                    val txtColor = when (label) {
+                        "Tunnel Hold", "Auto-Pause" -> 0xFFFDE68A.toInt()
+                        "GPS Off" -> COL_TEXT_SECONDARY
+                        else -> COL_ACCENT
+                    }
+                    chipRow.addView(TextView(this).apply {
+                        text = label
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                        setTextColor(txtColor)
+                        setPadding(dp(7), dp(2), dp(7), dp(2))
+                        background = roundRect(pillColor, 6f)
+                    })
+                }
+                chipScroll.addView(chipRow)
+                leftCol.addView(chipScroll)
+            }
             row.addView(leftCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
             val scoreColor = when {
@@ -2530,10 +2650,11 @@ class MainActivity : AppCompatActivity() {
         val presetName = MotionConfig.profileById(trip.presetUsed)?.label ?: "Kustom"
         val detail = String.format(
             Locale.getDefault(),
-            "Skor: %d (%s)\nProfil: %s\nJarak: %s\nDurasi: %s\nKecepatan rata-rata: %.0f km/j (maks %.0f km/j)\n\nKejadian tercatat (%d):\n• Rem keras: %d\n• Akselerasi keras: %d\n• Belok tajam: %d",
+            "Skor: %d (%s)\nProfil: %s\nMode/Konteks: %s\nJarak: %s\nDurasi: %s\nKecepatan rata-rata: %.0f km/j (maks %.0f km/j)\n\nKejadian tercatat (%d):\n• Rem keras: %d\n• Akselerasi keras: %d\n• Belok tajam: %d",
             trip.score,
             trip.comfortLabel,
             presetName,
+            trip.contextChips().joinToString(" · "),
             TripHistoryStore.formatDistance(trip.distanceM),
             TripHistoryStore.formatDuration(trip.durationMs),
             trip.avgSpeedKmh,
@@ -3276,7 +3397,7 @@ class MainActivity : AppCompatActivity() {
             tileW = RaindropLayout.TILE_W_DP * simDensity
             tileH = RaindropLayout.TILE_H_DP * simDensity
 
-            val sizeScale = (s.size / 100f).coerceIn(0.4f, 5.0f)
+            val sizeScale = (s.size / 100f).coerceIn(0.4f, MotionConfig.maxSizeScale())
 
             if (s.pattern == MotionConfig.PATTERN_STANDARD) {
                 standardAnchors = StandardLayout.buildAnchors(
@@ -3495,17 +3616,50 @@ class MainActivity : AppCompatActivity() {
             val b = Color.blue(s.dotColor)
             val isDarkDot = Color.luminance(s.dotColor) < 0.35f
             val haloRgb = if (isDarkDot) 255 else 0
-            val effScale = MotionConfig.effectiveScale((s.size / 100f).coerceIn(0.4f, 5.0f))
+            val sizeScale = (s.size / 100f).coerceIn(0.4f, MotionConfig.maxSizeScale())
+            val effScale = MotionConfig.effectiveScale(sizeScale)
 
             if (s.pattern == MotionConfig.PATTERN_STANDARD) {
                 val basePx = StandardLayout.BASE_DOT_DP * simDensity * effScale
+                val anchorBaseRadius = basePx + 0.55f * simDensity * standardState.energy
+                val dampedThickPct = MotionConfig.dampedExtrudeThickness(
+                    s.extrudeThickness.toFloat(),
+                    sizeScale
+                ).roundToInt().coerceIn(MotionConfig.MIN_EXTRUDE_THICKNESS, MotionConfig.MAX_EXTRUDE_THICKNESS)
+
                 for (i in standardAnchors.indices) {
                     val a = standardAnchors[i]
-                    val dx = a.homeX + standardState.dispX * a.depthScale
-                    val dy = a.homeY + standardState.dispY * a.depthScale
-                    val rad = basePx * a.sizeFactor +
-                        (if (a.isPrimary) 0.55f else 0.25f) * simDensity * standardState.energy
-                    val aInt = (baseAlpha * a.alphaFactor * standardState.calmDimFactor)
+                    val anchorDx = a.homeX + standardState.anchorOffsetX * a.depthScale
+                    val anchorDy = a.homeY + standardState.anchorOffsetY * a.depthScale
+
+                    val dx: Float
+                    val dy: Float
+                    val rad: Float
+                    val alphaMult: Float
+                    val extrudeRatio: Float
+
+                    if (a.isPrimary) {
+                        dx = anchorDx
+                        dy = anchorDy
+                        rad = (basePx * a.sizeFactor + 0.55f * simDensity * standardState.energy) *
+                            standardState.pulseScale()
+                        alphaMult = standardState.wrapFadeAlpha
+                        extrudeRatio = StandardLayout.ANCHOR_EXTRUDE_THICKNESS_RATIO
+                    } else {
+                        val satFrame = StandardLayout.computeLocalSatelliteFrame(
+                            anchorRadiusPx = anchorBaseRadius,
+                            timeSec = standardState.timeSec,
+                            seed = a.seed
+                        )
+                        dx = anchorDx + satFrame.offsetX
+                        dy = anchorDy + satFrame.offsetY
+                        rad = (basePx * a.sizeFactor * satFrame.radiusScale)
+                            .coerceAtMost(anchorBaseRadius * StandardLayout.SATELLITE_MAX_RADIUS_RATIO)
+                        alphaMult = standardState.wrapFadeAlpha * satFrame.alpha
+                        extrudeRatio = StandardLayout.SATELLITE_MICRO_EXTRUDE_RATIO
+                    }
+
+                    val aInt = (baseAlpha * a.alphaFactor * standardState.calmDimFactor * alphaMult)
                         .roundToInt()
                         .coerceIn(0, 255)
                     if (aInt < 4) continue
@@ -3515,13 +3669,16 @@ class MainActivity : AppCompatActivity() {
 
                     if (s.extrudeEnabled && standardState.extrudeState.hasRenderablePath) {
                         val dScale = a.depthScale.coerceAtLeast(0.2f)
+                        val modeThickPct = (dampedThickPct * extrudeRatio)
+                            .roundToInt()
+                            .coerceIn(10, MotionConfig.MAX_EXTRUDE_THICKNESS)
                         canvas.save()
                         canvas.translate(dx, dy)
                         if (dScale != 1f) canvas.scale(dScale, dScale)
                         SmoothExtrudeRenderer.draw(
                             canvas, trailPaint, standardState.extrudeState, s.shape, shapePath, shapeRect,
-                            0f, 0f, rad / dScale, s.dotColor, aInt, 1f, localRot, simDensity,
-                            true, s.extrudeStyle, s.extrudeIntensity, s.extrudeThickness,
+                            0f, 0f, rad / dScale, s.dotColor, aInt, alphaMult, localRot, simDensity,
+                            true, s.extrudeStyle, s.extrudeIntensity, modeThickPct,
                             compactLayers = true
                         )
                         canvas.restore()
