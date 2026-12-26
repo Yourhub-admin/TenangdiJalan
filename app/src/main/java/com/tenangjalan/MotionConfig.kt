@@ -172,7 +172,7 @@ object MotionConfig {
     const val DEFAULT_OPACITY = 68
 
     const val MIN_DOT_SIZE = 40
-    const val MAX_DOT_SIZE = 500
+    const val MAX_DOT_SIZE = (500 * 1.5f).roundToInt()
     const val DEFAULT_DOT_SIZE = 100
 
     const val MIN_SENSITIVITY = 40
@@ -765,11 +765,12 @@ object MotionConfig {
         return 1.0f + t * 1.2f
     }
 
-    fun effectiveScale(sizeScale: Float): Float {
-        val safe = if (sizeScale.isFinite()) sizeScale else 1f
-        val clamped = safe.coerceIn(0.4f, 5.0f)
-        return if (clamped <= 1.5f) clamped else 1.5f + (clamped - 1.5f) * 0.42f
-    }
+fun effectiveScale(sizeScale: Float): Float {
+    val safe = if (sizeScale.isFinite()) sizeScale else 1f
+    val maxScale = MAX_DOT_SIZE / 100f
+    val clamped = safe.coerceIn(0.4f, maxScale)
+    return if (clamped <= 1.5f) clamped else 1.5f + (clamped - 1.5f) * 0.42f
+}
 
     internal fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
