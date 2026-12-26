@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- Baris 1 (palang atas T) -->
+    <path android:fillColor="#FFFFFF" android:pathData="M3.20,6.6a1.30,1.30 0 1,0 2.60,0a1.30,1.30 0 1,0 -2.60,0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M6.50,6.6a1.50,1.50 0 1,0 3.00,0a1.50,1.50 0 1,0 -3.00,0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M10.25,6.6a1.75,1.75 0 1,0 3.50,0a1.75,1.75 0 1,0 -3.50,0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M14.50,6.6a1.50,1.50 0 1,0 3.00,0a1.50,1.50 0 1,0 -3.00,0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M18.20,6.6a1.30,1.30 0 1,0 2.60,0a1.30,1.30 0 1,0 -2.60,0" />
+
+    <!-- Baris 2 -->
+    <path android:fillColor="#FFFFFF" android:pathData="M6.75,10.6a1.25,1.25 0 1,0 2.50,0a1.25,1.25 0 1,0 -2.50,0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M10.45,10.6a1.55,1.55 0 1,0 3.10,0a1.55,1.55 0 1,0 -3.10,0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M14.75,10.6a1.25,1.25 0 1,0 2.50,0a1.25,1.25 0 1,0 -2.50,0" />
+
+    <!-- Baris 3 & 4 (ekor T meruncing) -->
+    <path android:fillColor="#FFFFFF" android:pathData="M10.55,14.5a1.45,1.45 0 1,0 2.90,0a1.45,1.45 0 1,0 -2.90,0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M10.75,18.1a1.25,1.25 0 1,0 2.50,0a1.25,1.25 0 1,0 -2.50,0" />
+</vector>
