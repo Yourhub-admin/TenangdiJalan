@@ -2411,7 +2411,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "TenangdiJalan Overlay",
+            "Tenang di Jalan Overlay",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "Menampilkan indikator gerak anti-mual di layar"
@@ -2479,7 +2479,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notif_motion)
-            .setContentTitle(if (manualPaused) "TenangdiJalan dijeda" else "TenangdiJalan")
+            .setContentTitle(if (manualPaused) "Tenang di Jalan dijeda" else "Tenang di Jalan")
             .setContentText(statusText)
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -2503,7 +2503,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         try {
             val notif = NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notif_motion)
-                .setContentTitle("TenangdiJalan dijeda otomatis")
+                .setContentTitle("Tenang di Jalan dijeda otomatis")
                 .setContentText("Tidak ada pergerakan terdeteksi selama $autoStopMinutes menit.")
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
