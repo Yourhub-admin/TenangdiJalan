@@ -774,10 +774,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                     lastMovementElapsedMs = nowElapsed
                     lastMotionElapsedMs = nowElapsed
                 }
+                currentHasGpsFix = sample.hasFix
+                currentIsTunnelHold = sample.isTunnelHold
                 if (s.effectiveEdgePill) {
                     val stale = !sample.hasFix || sample.isTunnelHold
                     pillView?.updateSpeed(sample.speedKmh.roundToInt(), stale = stale)
                 }
+                val gpsOffNow = !s.gpsMasterEnabled || !canTrackGps() || !isGpsProviderEnabled()
+                if (gpsOffNow) tripEngine.noteGpsOff()
+                updateNotification()
 
                 val record = tripEngine.onGpsSample(
                     sample = sample,
@@ -785,7 +790,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                     presetId = s.preset,
                     enabled = s.effectiveSmoothness,
                     nowWallMs = System.currentTimeMillis(),
-                    nowElapsedMs = nowElapsed
+                    nowElapsedMs = nowElapsed,
+                    patternId = s.pattern,
+                    hadAutoPause = softPaused,
+                    gpsOff = gpsOffNow
                 )
                 if (record != null) saveTripRecordAsync(record)
 
@@ -1984,6 +1992,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 val stale = !sample.hasFix || sample.isTunnelHold
                 pillView?.updateSpeed(sample.speedKmh.roundToInt(), stale = stale)
             }
+            val gpsOffNow = !s.gpsMasterEnabled || !canTrackGps() || !isGpsProviderEnabled()
+            if (gpsOffNow) tripEngine.noteGpsOff()
             updateNotification()
             val record = tripEngine.onGpsSample(
                 sample = sample,
@@ -1991,7 +2001,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 presetId = s.preset,
                 enabled = s.effectiveSmoothness,
                 nowWallMs = System.currentTimeMillis(),
-                nowElapsedMs = nowElapsed
+                nowElapsedMs = nowElapsed,
+                patternId = s.pattern,
+                hadAutoPause = softPaused,
+                gpsOff = gpsOffNow
             )
             if (record != null) saveTripRecordAsync(record)
         }
@@ -2125,6 +2138,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private fun enterSoftPause() {
         if (manualPaused || softPaused) return
         softPaused = true
+        tripEngine.noteAutoPause()
         resetVelocity()
         mainHandler.removeCallbacks(gpsTickRunnable)
         if (isScreenInteractive) registerSensors(fast = false)
