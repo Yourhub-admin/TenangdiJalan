@@ -17,6 +17,7 @@ import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.math.tanh
 import kotlin.random.Random
 
@@ -121,8 +122,22 @@ object MotionConfig {
     const val DEFAULT_EDGE_PILL_OPACITY = 85
 
     const val EDGE_PILL_SNAP_MARGIN_DP = 6f
-    const val EDGE_PILL_IDLE_DIM_FACTOR = 0.55f
+    const val EDGE_PILL_HIT_PADDING_DP = 8f
+    const val EDGE_PILL_MIN_TOUCH_SLOP_DP = 10f
+    const val EDGE_PILL_IDLE_DIM_FACTOR = 0.50f // Halus (~45–55% alpha, bukan hilang total)
     const val EDGE_PILL_IDLE_TIMEOUT_MS = 3_200L
+
+    // Teks Onboarding Izin (1 kalimat)
+    const val ONBOARDING_OVERLAY_TEXT =
+        "Dipakai untuk menampilkan titik acuan gerak di atas layar lain saat lu di kendaraan."
+    const val ONBOARDING_GPS_TEXT =
+        "Dipakai untuk baca kecepatan & auto-pause saat berhenti—kalau dimatikan, mode tetap jalan pakai sensor gerak."
+
+    // Ekspektasi Battery Drain (Card Daya / Sistem)
+    const val BATTERY_DRAIN_STANDARD_GPS = "Standar + GPS: ~6–12%/jam"
+    const val BATTERY_DRAIN_STANDARD_NO_GPS = "Standar (GPS mati): ~3–7%/jam"
+    const val BATTERY_DRAIN_RINTIK_EXTRUDE = "Rintik + Extrude: ~8–15%/jam"
+    const val BATTERY_DRAIN_PAUSED_STANDBY = "Smart Pause / Standby: < 1–2%/jam" 
 
     // Smart Pause & Auto-Stop
     const val MIN_SMART_PAUSE_MINUTES = 1
@@ -172,7 +187,7 @@ object MotionConfig {
     const val DEFAULT_OPACITY = 68
 
     const val MIN_DOT_SIZE = 40
-    const val MAX_DOT_SIZE = (500 * 1.5f).roundToInt()
+    const val MAX_DOT_SIZE = (500 * 1.5f).roundToInt() // 750 (1.5x batas lama)
     const val DEFAULT_DOT_SIZE = 100
 
     const val MIN_SENSITIVITY = 40
@@ -765,12 +780,78 @@ object MotionConfig {
         return 1.0f + t * 1.2f
     }
 
-fun effectiveScale(sizeScale: Float): Float {
-    val safe = if (sizeScale.isFinite()) sizeScale else 1f
-    val maxScale = MAX_DOT_SIZE / 100f
-    val clamped = safe.coerceIn(0.4f, maxScale)
-    return if (clamped <= 1.5f) clamped else 1.5f + (clamped - 1.5f) * 0.42f
-}
+    enum class RuntimeStatus {
+        ACTIVE,
+        STANDBY,
+        PAUSED,
+        BLOCKED
+    }
+
+    fun resolveRuntimeStatus(
+        hasOverlayPerm: Boolean,
+        fgsAllowed: Boolean,
+        manualPaused: Boolean,
+        softPaused: Boolean,
+        isTunnelHold: Boolean,
+        gpsMasterOn: Boolean,
+        hasGpsFix: Boolean
+    ): RuntimeStatus = when {
+        !hasOverlayPerm || !fgsAllowed -> RuntimeStatus.BLOCKED
+        manualPaused || softPaused || isTunnelHold -> RuntimeStatus.PAUSED
+        !gpsMasterOn || !hasGpsFix -> RuntimeStatus.STANDBY
+        else -> RuntimeStatus.ACTIVE
+    }
+
+    fun runtimeStatusLabel(status: RuntimeStatus): String = when (status) {
+        RuntimeStatus.ACTIVE -> "Aktif"
+        RuntimeStatus.STANDBY -> "Standby"
+        RuntimeStatus.PAUSED -> "Paused"
+        RuntimeStatus.BLOCKED -> "Blocked"
+    }
+
+    fun maxSizeScale(): Float = MAX_DOT_SIZE / 100f
+
+    fun effectiveScale(sizeScale: Float): Float {
+        val safe = if (sizeScale.isFinite()) sizeScale else 1f
+        val clamped = safe.coerceIn(0.4f, maxSizeScale())
+        return if (clamped <= 1.5f) clamped else 1.5f + (clamped - 1.5f) * 0.42f
+    }
+
+    /**
+     * Damped curve (sqrt + cap proporsional) untuk halo agar titik raksasa 1.5x tetap tajam,
+     * bukan jadi blok buram.
+     */
+    fun dampedHaloRadius(dotRadiusPx: Float, sizeScale: Float): Float {
+        val safeR = if (dotRadiusPx.isFinite()) dotRadiusPx.coerceAtLeast(0f) else 0f
+        val safeScale = (if (sizeScale.isFinite()) sizeScale else 1f).coerceIn(0.4f, maxSizeScale())
+        val damped = sqrt(safeScale)
+        val multiplier = (1.28f + 0.14f / damped).coerceIn(1.18f, 1.55f)
+        return safeR * multiplier
+    }
+
+    /**
+     * Damped curve untuk ketebalan extrude agar di ukuran maksimal 1.5x tetap proporsional & tajam.
+     */
+    fun dampedExtrudeThickness(baseThicknessPx: Float, sizeScale: Float): Float {
+        val safeT = if (baseThicknessPx.isFinite()) baseThicknessPx.coerceAtLeast(0.5f) else 1f
+        val safeScale = (if (sizeScale.isFinite()) sizeScale else 1f).coerceIn(0.4f, maxSizeScale())
+        val dampedRatio = (sqrt(safeScale) / 1.35f).coerceIn(0.55f, 2.2f)
+        return safeT * dampedRatio
+    }
+
+    /**
+     * Margin bleed tambahan saat ukuran titik > 200% supaya titik besar & extrude tidak terpotong clip.
+     */
+    fun extraBleedMarginPx(sizePercent: Int, effScale: Float, pxPerDp: Float): Float {
+        val safePxPerDp = if (pxPerDp.isFinite()) pxPerDp.coerceAtLeast(0.1f) else 1f
+        val safeEff = if (effScale.isFinite()) effScale.coerceAtLeast(0.4f) else 1f
+        return if (sizePercent > 200) {
+            val ratio = (sizePercent / 100f).coerceAtLeast(1f)
+            24f * safePxPerDp * sqrt(ratio) * (safeEff.coerceAtMost(3.5f) / 1.8f).coerceAtLeast(1f)
+        } else {
+            20f * safePxPerDp * safeEff.coerceAtMost(2.5f)
+        }
+    }
 
     internal fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
@@ -882,23 +963,46 @@ internal object ShapeRenderer {
  * - Fisika pegas teredam adaptif (gerak pelan tetap halus, gerak kenceng makin snappy)
  */
 internal class StandardSpringState {
-    var dispX: Float = 0f
-    var dispY: Float = 0f
+    // Koordinat jangkar dasar disimpan immutable di AnchorDot.homeX/homeY.
+    // Offset animasi dipisah agar tidak pernah drift saat stop/reset.
+    var anchorOffsetX: Float = 0f
+    var anchorOffsetY: Float = 0f
+
+    // Alias kompatibilitas ke kode lama selama migrasi file lain
+    var dispX: Float
+        get() = anchorOffsetX
+        set(value) { anchorOffsetX = value }
+    var dispY: Float
+        get() = anchorOffsetY
+        set(value) { anchorOffsetY = value }
+
     var velX: Float = 0f
     var velY: Float = 0f
     var prevDispX: Float = 0f
     var prevDispY: Float = 0f
+
+    // State pulse halus anchor & wrap-around loop saat gerak cepat
+    var pulsePhase: Float = 0f
+    var wrapFadeAlpha: Float = 1f
+    var isWrapping: Boolean = false
+    var timeSec: Float = 0f
+
     var energy: Float = 0f
     var calmDimFactor: Float = 1f
     val extrudeState = SmoothExtrudeState()
 
+    fun pulseScale(): Float = 1f + 0.045f * sin(pulsePhase)
+
     fun reset() {
-        dispX = 0f
-        dispY = 0f
+        anchorOffsetX = 0f
+        anchorOffsetY = 0f
         velX = 0f
         velY = 0f
         prevDispX = 0f
         prevDispY = 0f
+        pulsePhase = 0f
+        wrapFadeAlpha = 1f
+        isWrapping = false
         energy = 0f
         calmDimFactor = 1f
         extrudeState.reset()
@@ -915,6 +1019,15 @@ internal object StandardLayout {
     private const val SPRING_OMEGA_MAX = 20.5f
     private const val SPRING_DAMPING_RATIO = 0.80f
     private const val VEL_REF_DP_PER_SEC = 105f
+
+    // Mode Standar Baru: satelit lokal & wrap-around loop
+    const val SATELLITE_MAX_RADIUS_RATIO = 0.45f
+    const val ANCHOR_EXTRUDE_THICKNESS_RATIO = 0.45f
+    const val SATELLITE_MICRO_EXTRUDE_RATIO = 0.28f
+    private const val WRAP_SPEED_THRESHOLD_DP_PER_SEC = 145f
+    private const val WRAP_IDLE_SPEED_DP_PER_SEC = 28f
+    private const val WRAP_FADE_SPEED = 8.5f
+    private const val PULSE_RAD_PER_SEC = 2.15f
 
     data class AnchorDot(
         val homeX: Float,
@@ -1272,24 +1385,64 @@ internal object StandardLayout {
             state.dispY += state.velY * sdt
         }
 
-        val dist = hypot(state.dispX, state.dispY)
-        if (dist > maxDisp * 1.18f && dist > 0.001f) {
-            val clampScale = (maxDisp * 1.18f) / dist
-            state.dispX *= clampScale
-            state.dispY *= clampScale
+        state.timeSec += dt
+        if (!state.timeSec.isFinite() || state.timeSec > 86_400f) state.timeSec %= 86_400f
+        state.pulsePhase += dt * PULSE_RAD_PER_SEC
+        if (state.pulsePhase > 628.3185f) state.pulsePhase %= 6.283185f
+
+        val fastMotion = speedDpPerSec >= WRAP_SPEED_THRESHOLD_DP_PER_SEC
+        val stoppedMotion = speedDpPerSec <= WRAP_IDLE_SPEED_DP_PER_SEC
+        val wrapLimit = maxDisp * 1.12f
+
+        if (fastMotion) {
+            // Wrap-around loop saat melewati ambang kecepatan/impuls:
+            // fade out di tepi -> muncul di sisi berlawanan -> fade in
+            val overX = abs(state.anchorOffsetX) > wrapLimit
+            val overY = abs(state.anchorOffsetY) > wrapLimit
+            if (overX || overY) {
+                state.isWrapping = true
+                state.wrapFadeAlpha = (state.wrapFadeAlpha - dt * WRAP_FADE_SPEED).coerceAtLeast(0f)
+                if (state.wrapFadeAlpha <= 0.06f) {
+                    if (overX) {
+                        state.anchorOffsetX = if (state.anchorOffsetX > 0f) -wrapLimit * 0.92f else wrapLimit * 0.92f
+                    }
+                    if (overY) {
+                        state.anchorOffsetY = if (state.anchorOffsetY > 0f) -wrapLimit * 0.92f else wrapLimit * 0.92f
+                    }
+                    state.prevDispX = state.anchorOffsetX
+                    state.prevDispY = state.anchorOffsetY
+                    state.extrudeState.reset()
+                    state.isWrapping = false
+                }
+            } else {
+                state.isWrapping = false
+                state.wrapFadeAlpha = (state.wrapFadeAlpha + dt * WRAP_FADE_SPEED).coerceAtMost(1f)
+            }
+        } else {
+            state.isWrapping = false
+            state.wrapFadeAlpha = (state.wrapFadeAlpha + dt * WRAP_FADE_SPEED).coerceAtMost(1f)
+            val dist = hypot(state.anchorOffsetX, state.anchorOffsetY)
+            if (dist > maxDisp * 1.18f && dist > 0.001f) {
+                val clampScale = (maxDisp * 1.18f) / dist
+                state.anchorOffsetX *= clampScale
+                state.anchorOffsetY *= clampScale
+            }
         }
 
         val speedMag = hypot(state.velX, state.velY)
         if (
+            stoppedMotion &&
             abs(targetX) < 0.04f * safePxPerDp &&
             abs(targetY) < 0.04f * safePxPerDp &&
-            hypot(state.dispX, state.dispY) < 0.08f * safePxPerDp &&
+            hypot(state.anchorOffsetX, state.anchorOffsetY) < 0.08f * safePxPerDp &&
             speedMag < 0.5f * safePxPerDp
         ) {
-            state.dispX = 0f
-            state.dispY = 0f
+            state.anchorOffsetX = 0f
+            state.anchorOffsetY = 0f
             state.velX = 0f
             state.velY = 0f
+            state.wrapFadeAlpha = 1f
+            state.isWrapping = false
         }
 
         val dispNorm = (hypot(state.dispX, state.dispY) / maxDisp).coerceIn(0f, 1f)
@@ -1301,8 +1454,8 @@ internal object StandardLayout {
         val clampedDim = targetCalmDim.coerceIn(0.35f, 1f)
         state.calmDimFactor += (clampedDim - state.calmDimFactor) * (1f - exp(-dt * 4.5f))
 
-        val frameDx = state.dispX - state.prevDispX
-        val frameDy = state.dispY - state.prevDispY
+        val frameDx = state.anchorOffsetX - state.prevDispX
+        val frameDy = state.anchorOffsetY - state.prevDispY
         SmoothExtrudeRenderer.update(
             state = state.extrudeState,
             dxPx = frameDx,
@@ -1317,6 +1470,54 @@ internal object StandardLayout {
             intensityPercent = settings.extrudeIntensity,
             lengthPercent = settings.extrudeLength,
             thicknessPercent = settings.extrudeThickness
+        )
+    }
+
+    /**
+     * Menghitung posisi & alpha siklus fade-out/respawn asinkron untuk satelit lokal
+     * di sekitar titik jangkar (bukan orbit), dengan radius maksimal <= 0.45 * anchorRadius.
+     */
+    data class LocalSatelliteFrame(
+        val offsetX: Float,
+        val offsetY: Float,
+        val alpha: Float,
+        val radiusScale: Float
+    )
+
+    fun computeLocalSatelliteFrame(
+        anchorRadiusPx: Float,
+        timeSec: Float,
+        seed: Int
+    ): LocalSatelliteFrame {
+        val maxSatDist = (if (anchorRadiusPx.isFinite()) anchorRadiusPx.coerceAtLeast(0f) else 0f) *
+            SATELLITE_MAX_RADIUS_RATIO
+        val seedAbs = abs(seed.toLong())
+        val periodSec = 2.6f + ((seedAbs % 17L).toFloat() / 16f) * 2.2f
+        val phaseOffset = ((seedAbs * 31L) % 100L).toFloat() / 100f * periodSec
+        val total = timeSec + phaseOffset
+        val cycleIdx = (total / periodSec).toInt()
+        val u = ((total % periodSec) / periodSec).coerceIn(0f, 1f)
+
+        // Hash deterministik per-siklus supaya respawn pindah titik di sekitar jangkar
+        val h1 = sin((seedAbs + cycleIdx * 131L).toFloat() * 12.9898f) * 43758.5453f
+        val h2 = sin((seedAbs + cycleIdx * 257L).toFloat() * 78.233f) * 24634.6345f
+        val frac1 = h1 - kotlin.math.floor(h1)
+        val frac2 = h2 - kotlin.math.floor(h2)
+        val angle = frac1 * 6.283185f
+        val dist = maxSatDist * (0.28f + 0.72f * sqrt(frac2.coerceIn(0f, 1f)))
+
+        // Fade-in -> tahan -> fade-out asinkron
+        val alpha = when {
+            u < 0.22f -> u / 0.22f
+            u > 0.72f -> ((1f - u) / 0.28f).coerceIn(0f, 1f)
+            else -> 1f
+        }
+        val radiusScale = 0.72f + 0.28f * alpha
+        return LocalSatelliteFrame(
+            offsetX = cos(angle) * dist,
+            offsetY = sin(angle) * dist,
+            alpha = alpha,
+            radiusScale = radiusScale
         )
     }
 }
