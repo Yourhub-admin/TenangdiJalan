@@ -10,6 +10,7 @@ import android.graphics.RectF
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
@@ -104,7 +105,7 @@ object MotionConfig {
     const val EXTRUDE_STYLE_SOLID = "solid"
     const val EXTRUDE_STYLE_DASHED = "dashed"
 
-    // Edge Pill ("Stealth Speed")
+    // Edge Pill ("Stealth Speed" + AssistiveTouch drag & snap)
     const val EDGE_PILL_LEFT = "kiri"
     const val EDGE_PILL_RIGHT = "kanan"
     const val MIN_EDGE_PILL_Y = 10
@@ -118,6 +119,10 @@ object MotionConfig {
     const val MIN_EDGE_PILL_OPACITY = 30
     const val MAX_EDGE_PILL_OPACITY = 100
     const val DEFAULT_EDGE_PILL_OPACITY = 85
+
+    const val EDGE_PILL_SNAP_MARGIN_DP = 6f
+    const val EDGE_PILL_IDLE_DIM_FACTOR = 0.55f
+    const val EDGE_PILL_IDLE_TIMEOUT_MS = 3_200L
 
     // Smart Pause & Auto-Stop
     const val MIN_SMART_PAUSE_MINUTES = 1
@@ -171,7 +176,7 @@ object MotionConfig {
     const val DEFAULT_DOT_SIZE = 100
 
     const val MIN_SENSITIVITY = 40
-    const val MAX_SENSITIVITY = 180
+    const val MAX_SENSITIVITY = 300
     const val DEFAULT_SENSITIVITY = 100
 
     const val MIN_SPREAD = 0
@@ -226,6 +231,41 @@ object MotionConfig {
         else -> "Dinamis"
     }
 
+    /**
+     * Skala sensitivitas progresif:
+     * 40%..100% -> 0.40x..1.00x (linear halus)
+     * 100%..300% -> 1.00x..3.60x (headroom ekstra tanpa memotong cepat di 180%)
+     */
+    fun sensitivityScale(sensitivityPercent: Int): Float {
+        val clamped = sensitivityPercent.coerceIn(MIN_SENSITIVITY, MAX_SENSITIVITY)
+        return if (clamped <= 100) {
+            clamped / 100f
+        } else {
+            val over = (clamped - 100) / (MAX_SENSITIVITY - 100).toFloat()
+            1f + over * 2.6f
+        }
+    }
+
+    /**
+     * Pengali akselerasi adaptif terhadap besar impuls (effMag):
+     * - Gerakan mikro (aspal kasar / getaran halus) tetap kalem (~1.0x)
+     * - Manuver/goyang cepat langsung diperkuat secara progresif hingga ~2.7x
+     */
+    fun adaptiveMotionMultiplier(effMag: Float): Float {
+        val m = if (effMag.isFinite()) effMag.coerceAtLeast(0f) else 0f
+        val norm = (m / 3.2f).coerceIn(0f, 1.6f)
+        return 1f + 0.95f * norm.pow(1.25f)
+    }
+
+    /**
+     * Membuka plafon kecepatan saat impuls tinggi supaya gerak cepat ikut terasa kencang.
+     */
+    fun adaptiveMaxSpeedBoost(effMag: Float): Float {
+        val m = if (effMag.isFinite()) effMag.coerceAtLeast(0f) else 0f
+        val norm = (m / 3.2f).coerceIn(0f, 1.5f)
+        return 1f + 0.50f * norm
+    }
+
     data class VehicleProfileTuning(
         val id: String,
         val label: String,
@@ -264,23 +304,23 @@ object MotionConfig {
         VehicleProfileTuning(
             id = PRESET_STOP_GO,
             label = "Stop & Go",
-            description = "Macet kota · fade cepat, kalem di kecepatan rendah",
-            deadzoneX = 0.22f,
-            deadzoneY = 0.34f,
-            deadzoneYaw = 0.08f,
-            gainXDp = 200f,
-            gainYDp = 140f,
-            yawGainDp = 640f,
-            dampingX = 4.2f,
-            dampingY = 4.2f,
-            maxSpeedDp = 420f,
-            accelSmoothingRate = 18f,
-            lateralGainScale = 0.78f,
-            longitudinalGainScale = 0.90f,
+            description = "Macet kota · fade cepat, responsif di gas-rem tipis",
+            deadzoneX = 0.14f,
+            deadzoneY = 0.18f,
+            deadzoneYaw = 0.05f,
+            gainXDp = 280f,
+            gainYDp = 220f,
+            yawGainDp = 820f,
+            dampingX = 3.8f,
+            dampingY = 3.8f,
+            maxSpeedDp = 680f,
+            accelSmoothingRate = 24f,
+            lateralGainScale = 0.85f,
+            longitudinalGainScale = 0.96f,
             rintikTimeScale = 1.25f,
             opacity = 52,
             size = 90,
-            sensitivity = 80,
+            sensitivity = 95,
             spreadPercent = 28,
             areaMode = AREA_SIDES,
             densityMode = DENSITY_LOW,
@@ -294,17 +334,17 @@ object MotionConfig {
         VehicleProfileTuning(
             id = PRESET_CAR_MOTO,
             label = "Car / Moto",
-            description = "Mobil & motor · seimbang buat belok & getaran aspal",
-            deadzoneX = 0.16f,
-            deadzoneY = 0.34f,
-            deadzoneYaw = 0.06f,
-            gainXDp = 260f,
-            gainYDp = 160f,
-            yawGainDp = 880f,
-            dampingX = 3.2f,
-            dampingY = 3.2f,
-            maxSpeedDp = 580f,
-            accelSmoothingRate = 26f,
+            description = "Mobil & motor · seimbang buat belok & akselerasi spontan",
+            deadzoneX = 0.10f,
+            deadzoneY = 0.16f,
+            deadzoneYaw = 0.04f,
+            gainXDp = 360f,
+            gainYDp = 260f,
+            yawGainDp = 1120f,
+            dampingX = 2.8f,
+            dampingY = 2.8f,
+            maxSpeedDp = 960f,
+            accelSmoothingRate = 30f,
             lateralGainScale = 1.0f,
             longitudinalGainScale = 1.0f,
             rintikTimeScale = 1.0f,
@@ -324,23 +364,23 @@ object MotionConfig {
         VehicleProfileTuning(
             id = PRESET_RAIL,
             label = "Rail",
-            description = "KRL / MRT · filter getaran rel ketat, fokus maju-mundur",
-            deadzoneX = 0.24f,
-            deadzoneY = 0.20f,
-            deadzoneYaw = 0.10f,
-            gainXDp = 150f,
-            gainYDp = 230f,
-            yawGainDp = 420f,
-            dampingX = 3.6f,
-            dampingY = 2.8f,
-            maxSpeedDp = 520f,
-            accelSmoothingRate = 9.0f,
-            lateralGainScale = 0.35f,
-            longitudinalGainScale = 1.25f,
+            description = "KRL / MRT · filter getaran rel, fokus maju-mundur",
+            deadzoneX = 0.16f,
+            deadzoneY = 0.11f,
+            deadzoneYaw = 0.06f,
+            gainXDp = 210f,
+            gainYDp = 320f,
+            yawGainDp = 560f,
+            dampingX = 3.2f,
+            dampingY = 2.4f,
+            maxSpeedDp = 840f,
+            accelSmoothingRate = 14f,
+            lateralGainScale = 0.38f,
+            longitudinalGainScale = 1.28f,
             rintikTimeScale = 0.85f,
             opacity = 62,
             size = 95,
-            sensitivity = 105,
+            sensitivity = 115,
             spreadPercent = 45,
             areaMode = AREA_SIDES,
             densityMode = DENSITY_NORMAL,
@@ -835,10 +875,10 @@ internal object ShapeRenderer {
 
 /**
  * Single source of truth untuk Mode Standar ala iOS Vehicle Motion Cues:
- * - Titik jangkar (anchor) simetris di tepi layar dengan ruang aman sudut/notch
+ * - Titik jangkar (anchor) simetris di tepi layar dengan ruang aman sudut/notch/landscape cutout
  * - Titik satelit bertingkat yang lebih kecil & lembut (mengikuti Kepadatan)
  * - Sebaran Pinggir menggeser margin rail & jarak satelit tanpa masuk area tengah
- * - Fisika pegas teredam (spring-return) dengan parallax depth & zero allocation per frame
+ * - Fisika pegas teredam adaptif (gerak pelan tetap halus, gerak kenceng makin snappy)
  */
 internal class StandardSpringState {
     var dispX: Float = 0f
@@ -870,11 +910,10 @@ internal class StandardSpringState {
 
 internal object StandardLayout {
     const val BASE_DOT_DP = 2.85f
-    private const val SPRING_OMEGA = 9.5f
-    private const val SPRING_DAMPING_RATIO = 0.86f
-    private const val SPRING_STIFFNESS = SPRING_OMEGA * SPRING_OMEGA
-    private const val SPRING_DAMPING = 2f * SPRING_DAMPING_RATIO * SPRING_OMEGA
-    private const val VEL_REF_DP_PER_SEC = 155f
+    private const val SPRING_OMEGA_MIN = 11.5f
+    private const val SPRING_OMEGA_MAX = 20.5f
+    private const val SPRING_DAMPING_RATIO = 0.80f
+    private const val VEL_REF_DP_PER_SEC = 105f
 
     data class AnchorDot(
         val homeX: Float,
@@ -896,8 +935,8 @@ internal object StandardLayout {
         val safeH = if (usableH.isFinite()) usableH.coerceAtLeast(1f) else 1f
         val safePxPerDp = if (pxPerDp.isFinite()) pxPerDp.coerceAtLeast(0.08f) else 1f
         val t = MotionConfig.spreadFraction(spreadPercent)
-        val raw = MotionConfig.lerp(12f, 30f, t) * safePxPerDp
-        return raw.coerceAtMost(minOf(safeW * 0.09f, safeH * 0.075f)).coerceAtLeast(1f)
+        val raw = MotionConfig.lerp(18f, 44f, t) * safePxPerDp
+        return raw.coerceAtMost(minOf(safeW * 0.135f, safeH * 0.105f)).coerceAtLeast(1f)
     }
 
     fun buildAnchors(
@@ -912,7 +951,9 @@ internal object StandardLayout {
         sizeScale: Float,
         pxPerDp: Float,
         topExtraInsetPx: Float = 0f,
-        bottomExtraInsetPx: Float = 0f
+        bottomExtraInsetPx: Float = 0f,
+        leftExtraInsetPx: Float = 0f,
+        rightExtraInsetPx: Float = 0f
     ): List<AnchorDot> {
         val usableW = frameRight - frameLeft
         val usableH = frameBottom - frameTop
@@ -923,6 +964,8 @@ internal object StandardLayout {
         val safePxPerDp = if (pxPerDp.isFinite()) pxPerDp.coerceAtLeast(0.08f) else 1f
         val safeTopExtra = if (topExtraInsetPx.isFinite()) topExtraInsetPx.coerceAtLeast(0f) else 0f
         val safeBottomExtra = if (bottomExtraInsetPx.isFinite()) bottomExtraInsetPx.coerceAtLeast(0f) else 0f
+        val safeLeftExtra = if (leftExtraInsetPx.isFinite()) leftExtraInsetPx.coerceAtLeast(0f) else 0f
+        val safeRightExtra = if (rightExtraInsetPx.isFinite()) rightExtraInsetPx.coerceAtLeast(0f) else 0f
 
         val t = MotionConfig.spreadFraction(spreadPercent)
         val eff = MotionConfig.effectiveScale(sizeScale)
@@ -933,8 +976,11 @@ internal object StandardLayout {
         } else {
             MotionConfig.lerp(0.042f, 0.115f, t) * usableW
         }
-        val sideMargin = maxOf(baseR * 1.45f, 8f * safePxPerDp, sideMarginRaw)
-            .coerceAtMost(usableW * 0.18f)
+        val baseSideMargin = maxOf(baseR * 1.45f, 8f * safePxPerDp, sideMarginRaw)
+        val leftMargin = maxOf(baseSideMargin, safeLeftExtra + baseR * 2.1f)
+            .coerceAtMost(usableW * 0.24f)
+        val rightMargin = maxOf(baseSideMargin, safeRightExtra + baseR * 2.1f)
+            .coerceAtMost(usableW * 0.24f)
 
         // Padding vertikal rail kiri/kanan supaya sudut atas & bawah tetap lapang
         val basePadY = if (isLandscape) {
@@ -957,11 +1003,14 @@ internal object StandardLayout {
                 if (isLandscape) Triple(3, 5, 1) else Triple(5, 2, 1)
         }
 
-        val leftX = frameLeft + sideMargin
-        val rightX = frameRight - sideMargin
+        val leftX = frameLeft + leftMargin
+        val rightX = frameRight - rightMargin
 
         val tierStep = maxOf(baseR * 2.6f, MotionConfig.lerp(12f, 22f, t) * safePxPerDp)
-        val maxInnerSideOffset = (usableW * 0.24f - sideMargin).coerceAtLeast(0f)
+        val maxInnerSideOffset = minOf(
+            (usableW * 0.28f - leftMargin).coerceAtLeast(0f),
+            (usableW * 0.28f - rightMargin).coerceAtLeast(0f)
+        )
         val sat1Offset = tierStep.coerceAtMost(maxInnerSideOffset)
         val canSat1 = satelliteTiers >= 1 && sideCount >= 2 && sat1Offset >= baseR * 1.5f
         val sat2Offset = (tierStep * 1.92f).coerceAtMost(maxInnerSideOffset)
@@ -1068,7 +1117,7 @@ internal object StandardLayout {
             }
         }
 
-        // Rail horizontal atas & bawah (khusus AREA_FULL, jarak aman dari sudut & notch)
+        // Rail horizontal atas & bawah (khusus AREA_FULL, jarak aman dari sudut, notch & cutout)
         if (areaMode == MotionConfig.AREA_FULL && horizCount >= 1) {
             val horizInsetRaw = MotionConfig.lerp(0.032f, 0.072f, t) * usableH
             val horizInsetBase = maxOf(baseR * 1.45f, 9f * safePxPerDp, horizInsetRaw)
@@ -1078,10 +1127,12 @@ internal object StandardLayout {
             val bottomY = (frameBottom - maxOf(horizInsetBase, safeBottomExtra + baseR * 1.6f))
                 .coerceAtLeast(frameBottom - usableH * 0.22f)
 
-            val horizPadX = maxOf(sideMargin + baseR * 3.2f, usableW * 0.18f)
-                .coerceAtMost(usableW * 0.30f)
-            val xLeft = frameLeft + horizPadX
-            val xRight = frameRight - horizPadX
+            val horizPadLeft = maxOf(leftMargin + baseR * 3.2f, usableW * 0.18f)
+                .coerceAtMost(usableW * 0.32f)
+            val horizPadRight = maxOf(rightMargin + baseR * 3.2f, usableW * 0.18f)
+                .coerceAtMost(usableW * 0.32f)
+            val xLeft = frameLeft + horizPadLeft
+            val xRight = frameRight - horizPadRight
             val spanX = (xRight - xLeft).coerceAtLeast(0f)
 
             if (spanX > baseR * 1.5f) {
@@ -1169,7 +1220,8 @@ internal object StandardLayout {
         spreadPercent: Int,
         pxPerDp: Float,
         targetCalmDim: Float,
-        settings: MotionConfig.MotionSettings
+        settings: MotionConfig.MotionSettings,
+        sensitivityPercent: Int = settings.sensitivity
     ) {
         if (
             !dtSec.isFinite() ||
@@ -1182,19 +1234,37 @@ internal object StandardLayout {
         val dt = dtSec.coerceIn(0.001f, 0.05f)
         val safePxPerDp = pxPerDp.coerceAtLeast(0.08f)
         val maxDisp = maxDisplacementPx(usableW, usableH, spreadPercent, safePxPerDp)
-        val velRef = (VEL_REF_DP_PER_SEC * safePxPerDp).coerceAtLeast(1f)
 
-        val targetX = maxDisp * tanh(inputVxPx / velRef)
-        val targetY = maxDisp * tanh(inputVyPx / velRef)
+        val sensRatio = MotionConfig.sensitivityScale(sensitivityPercent).coerceIn(0.4f, 3.6f)
+        val speedDpPerSec = hypot(inputVxPx, inputVyPx) / safePxPerDp
+        val speedNorm = (speedDpPerSec / 260f).coerceIn(0f, 1.5f)
+
+        // Kekakuan pegas adaptif: gerak pelan tenang, gerak kenceng langsung snappy
+        val rawOmega = MotionConfig.lerp(
+            SPRING_OMEGA_MIN,
+            SPRING_OMEGA_MAX,
+            (speedNorm / 1.5f).coerceIn(0f, 1f)
+        ) * (0.88f + 0.18f * sensRatio.coerceIn(0.5f, 2.2f))
+        val clampedOmega = rawOmega.coerceIn(10f, 26f)
+        val stiffness = clampedOmega * clampedOmega
+        val damping = 2f * SPRING_DAMPING_RATIO * clampedOmega
+
+        val adaptiveGain = 1f + 0.45f * speedNorm.coerceIn(0f, 1.2f)
+        val velRef = (VEL_REF_DP_PER_SEC * safePxPerDp / sensRatio.coerceIn(0.75f, 1.85f))
+            .coerceAtLeast(1f)
+
+        val targetX = maxDisp * tanh((inputVxPx * adaptiveGain) / velRef)
+        val targetY = maxDisp * tanh((inputVyPx * adaptiveGain) / velRef)
 
         state.prevDispX = state.dispX
         state.prevDispY = state.dispY
 
-        val steps = if (dt > 0.025f) 2 else 1
+        // Sub-stepping dinamis menjaga stabilitas numerik di omega tinggi & frame drop
+        val steps = maxOf(1, ceil(dt * clampedOmega / 0.25f).toInt()).coerceAtMost(8)
         val sdt = dt / steps.toFloat()
         repeat(steps) {
-            val ax = (targetX - state.dispX) * SPRING_STIFFNESS - state.velX * SPRING_DAMPING
-            val ay = (targetY - state.dispY) * SPRING_STIFFNESS - state.velY * SPRING_DAMPING
+            val ax = (targetX - state.dispX) * stiffness - state.velX * damping
+            val ay = (targetY - state.dispY) * stiffness - state.velY * damping
             state.velX += ax * sdt
             state.velY += ay * sdt
             state.dispX += state.velX * sdt
@@ -1224,7 +1294,7 @@ internal object StandardLayout {
         val dispNorm = (hypot(state.dispX, state.dispY) / maxDisp).coerceIn(0f, 1f)
         val velNorm = (hypot(state.velX, state.velY) / (maxDisp * 6f)).coerceIn(0f, 1f)
         val targetEnergy = maxOf(dispNorm, velNorm).coerceIn(0f, 1f)
-        state.energy += (targetEnergy - state.energy) * (1f - exp(-dt * 9f))
+        state.energy += (targetEnergy - state.energy) * (1f - exp(-dt * 10.5f))
         if (!state.energy.isFinite() || state.energy < 0.005f) state.energy = 0f
 
         val clampedDim = targetCalmDim.coerceIn(0.35f, 1f)
