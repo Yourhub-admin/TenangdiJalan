@@ -211,6 +211,7 @@ class MainActivity : AppCompatActivity() {
     // Card 1: Profile
     private val presetChipMap = LinkedHashMap<String, TextView>()
     private lateinit var profileDescText: TextView
+    private lateinit var profileContextChipRow: LinearLayout
     private lateinit var sbSensitivity: SeekBar
     private lateinit var valSensitivity: TextView
 
@@ -949,7 +950,14 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(COL_TEXT_SECONDARY)
             }
             body.addView(profileDescText)
-            body.addView(spacerV(12))
+            body.addView(spacerV(6))
+
+            profileContextChipRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            body.addView(profileContextChipRow)
+            body.addView(spacerV(10))
 
             val sens = buildSliderRow(
                 label = "Sensitivitas Gerak",
@@ -1874,6 +1882,35 @@ class MainActivity : AppCompatActivity() {
         val desc = MotionConfig.profileById(settings.preset)?.description
             ?: "Pengaturan kustom · disesuaikan manual"
         setTextIfChanged(profileDescText, desc)
+        if (::profileContextChipRow.isInitialized) {
+            profileContextChipRow.removeAllViews()
+            val chips = mutableListOf(MotionConfig.patternLabel(settings.pattern))
+            val gpsOn = settings.gpsMasterEnabled && hasLocationPermission() && isGpsProviderEnabled()
+            if (!gpsOn) chips.add("GPS Off")
+            if (MotionOverlayService.isRunning && MotionOverlayService.currentRuntimeStatus == MotionConfig.RuntimeStatus.PAUSED) {
+                chips.add(if (settings.smartPauseEnabled && !MotionOverlayService.isPaused) "Auto-Pause" else "Paused")
+            }
+            chips.forEachIndexed { idx, label ->
+                if (idx > 0) profileContextChipRow.addView(spacerH(5))
+                val pillColor = when (label) {
+                    "Auto-Pause", "Paused" -> 0xFF2B210E.toInt()
+                    "GPS Off" -> 0xFF1E293B.toInt()
+                    else -> COL_ACCENT_BG
+                }
+                val txtColor = when (label) {
+                    "Auto-Pause", "Paused" -> 0xFFFDE68A.toInt()
+                    "GPS Off" -> COL_TEXT_SECONDARY
+                    else -> COL_ACCENT
+                }
+                profileContextChipRow.addView(TextView(this).apply {
+                    text = label
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                    setTextColor(txtColor)
+                    setPadding(dp(7), dp(2), dp(7), dp(2))
+                    background = roundRect(pillColor, 6f)
+                })
+            }
+        }
     }
 
     private fun bindPatternDescription() {
@@ -2229,20 +2266,41 @@ class MainActivity : AppCompatActivity() {
         if (!isServiceActionPending) {
             btnPrimaryToggle.isEnabled = true
             btnPrimaryToggle.alpha = 1f
+            val runtimeStatus = MotionOverlayService.currentRuntimeStatus
             when {
-                running && paused -> {
+                !cachedOverlayGranted -> {
+                    statusDotView.background = roundRect(COL_DANGER, 8f)
+                    setTextIfChanged(statusTextView, MotionConfig.runtimeStatusLabel(MotionConfig.RuntimeStatus.BLOCKED))
+                    statusTextView.setTextColor(COL_DANGER)
+                    setTextIfChanged(btnPrimaryToggle, "Mulai Overlay")
+                    btnPrimaryToggle.background = roundRect(COL_ACCENT, 12f)
+                    setTextIfChanged(btnPauseToggle, "Jeda")
+                    btnPauseToggle.isEnabled = false
+                    btnPauseToggle.alpha = 0.45f
+                }
+                running && (paused || runtimeStatus == MotionConfig.RuntimeStatus.PAUSED) -> {
                     statusDotView.background = roundRect(COL_WARNING, 8f)
-                    setTextIfChanged(statusTextView, "Dijeda")
+                    setTextIfChanged(statusTextView, MotionConfig.runtimeStatusLabel(MotionConfig.RuntimeStatus.PAUSED))
                     statusTextView.setTextColor(COL_WARNING)
                     setTextIfChanged(btnPrimaryToggle, "Berhenti")
                     btnPrimaryToggle.background = roundRect(COL_DANGER, 12f)
-                    setTextIfChanged(btnPauseToggle, "Lanjutkan")
+                    setTextIfChanged(btnPauseToggle, if (paused) "Lanjutkan" else "Jeda")
+                    btnPauseToggle.isEnabled = true
+                    btnPauseToggle.alpha = 1f
+                }
+                running && runtimeStatus == MotionConfig.RuntimeStatus.STANDBY -> {
+                    statusDotView.background = roundRect(COL_ACCENT, 8f)
+                    setTextIfChanged(statusTextView, MotionConfig.runtimeStatusLabel(MotionConfig.RuntimeStatus.STANDBY))
+                    statusTextView.setTextColor(COL_ACCENT)
+                    setTextIfChanged(btnPrimaryToggle, "Berhenti")
+                    btnPrimaryToggle.background = roundRect(COL_DANGER, 12f)
+                    setTextIfChanged(btnPauseToggle, "Jeda")
                     btnPauseToggle.isEnabled = true
                     btnPauseToggle.alpha = 1f
                 }
                 running -> {
                     statusDotView.background = roundRect(COL_SUCCESS, 8f)
-                    setTextIfChanged(statusTextView, "Aktif")
+                    setTextIfChanged(statusTextView, MotionConfig.runtimeStatusLabel(MotionConfig.RuntimeStatus.ACTIVE))
                     statusTextView.setTextColor(COL_SUCCESS)
                     setTextIfChanged(btnPrimaryToggle, "Berhenti")
                     btnPrimaryToggle.background = roundRect(COL_DANGER, 12f)
