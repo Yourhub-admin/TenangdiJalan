@@ -629,7 +629,7 @@ class MainActivity : AppCompatActivity() {
         }
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val title = TextView(this).apply {
-            text = "TenangdiJalan"
+            text = "Tenang di Jalan"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 19.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
@@ -1758,7 +1758,7 @@ class MainActivity : AppCompatActivity() {
             body.addView(spacerV(8))
 
             body.addView(TextView(this).apply {
-                text = "Tips: Tambahkan ubin TenangdiJalan di Quick Settings buat nyalain/matiin cepat."
+                text = "Tips: Tambahkan ubin Tenang di Jalan di Quick Settings buat nyalain/matiin cepat."
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(COL_TEXT_MUTED)
             })
@@ -2469,7 +2469,7 @@ class MainActivity : AppCompatActivity() {
             )
             startActivity(intent)
         } catch (_: Throwable) {
-            Toast.makeText(this, "Buka Pengaturan > Aplikasi > TenangdiJalan > Izin", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Buka Pengaturan > Aplikasi > Tenang di Jalan > Izin", Toast.LENGTH_LONG).show()
         }
     }
 
