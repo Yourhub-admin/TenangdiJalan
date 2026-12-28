@@ -2290,30 +2290,55 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         velY = (velY.finiteOrZero() * exp(-tuning.dampingY * dtSec)).coerceIn(-maxVelPx * 0.85f, maxVelPx * 0.85f)
         if (effAy == 0f && abs(velY) < 0.6f * density) velY = 0f
 
-        // Pola Standar: satu sumber kebenaran dengan LiveDotPreviewView (StandardLayout + StandardSpringState)
+        // Pola Standar: full-screen continuous flow & wrap-around (tanpa terkurung di kotak lokal)
         if (s.pattern == MotionConfig.PATTERN_STANDARD) {
+            val dxPx = velX * dtSec
+            val dyPx = velY * dtSec
+            scrollX += dxPx
+            scrollY += dyPx
+            if (!scrollX.isFinite() || abs(scrollX) > 1_000_000f) scrollX = 0f
+            if (!scrollY.isFinite() || abs(scrollY) > 1_000_000f) scrollY = 0f
+
             val targetCalm = if (motionEnergy > 0.05f || abs(velX) > 2f * density || abs(velY) > 2f * density) {
                 1.0f
             } else {
                 0.90f
             }
-            view.stepStandard(
+            view.stepStandardFlow(
+                offsetX = scrollX,
+                offsetY = scrollY,
+                dxPx = dxPx,
+                dyPx = dyPx,
+                vxPx = velX,
+                vyPx = velY,
                 dtSec = dtSec,
-                inputVxPx = velX,
-                inputVyPx = velY,
+                motionEnergy = motionEnergy,
                 targetCalmDim = targetCalm,
                 s = s
             )
             shapeAngle = view.getStandardTiltDeg()
             if (effAx == 0f && effAy == 0f && effYaw == 0f &&
-                velX == 0f && velY == 0f &&
-                motionEnergy < 0.004f && !view.isStandardActive()
+                abs(velX) < 1.0f * density && abs(velY) < 1.0f * density &&
+                motionEnergy < 0.004f && !view.hasActiveExtrude()
             ) {
+                velX = 0f
+                velY = 0f
                 motionEnergy = 0f
                 shapeAngle = 0f
                 if (!isSettled) {
                     isSettled = true
-                    view.snapStandardRest(s, targetCalm)
+                    view.stepStandardFlow(
+                        offsetX = scrollX,
+                        offsetY = scrollY,
+                        dxPx = 0f,
+                        dyPx = 0f,
+                        vxPx = 0f,
+                        vyPx = 0f,
+                        dtSec = dtSec,
+                        motionEnergy = 0f,
+                        targetCalmDim = targetCalm,
+                        s = s
+                    )
                 }
                 stopFrameLoop()
                 return
@@ -2411,7 +2436,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "TenangdiJalan Overlay",
+            "Tenang di Jalan Overlay",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "Menampilkan indikator gerak anti-mual di layar"
@@ -2479,7 +2504,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notif_motion)
-            .setContentTitle(if (manualPaused) "TenangdiJalan dijeda" else "TenangdiJalan")
+            .setContentTitle(if (manualPaused) "Tenang di Jalan dijeda" else "Tenang di Jalan")
             .setContentText(statusText)
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -2503,7 +2528,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         try {
             val notif = NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notif_motion)
-                .setContentTitle("TenangdiJalan dijeda otomatis")
+                .setContentTitle("Tenang di Jalan dijeda otomatis")
                 .setContentText("Tidak ada pergerakan terdeteksi selama $autoStopMinutes menit.")
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -2902,6 +2927,57 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             invalidate()
         }
 
+        fun stepStandardFlow(
+            offsetX: Float,
+            offsetY: Float,
+            dxPx: Float,
+            dyPx: Float,
+            vxPx: Float,
+            vyPx: Float,
+            dtSec: Float,
+            motionEnergy: Float,
+            targetCalmDim: Float,
+            s: MotionConfig.MotionSettings
+        ) {
+            if (activeSettings !== s) activeSettings = s
+            targetStandardCalm = targetCalmDim
+            val safeDt = dtSec.coerceIn(0.001f, 0.05f)
+            worldOffsetX = offsetX
+            worldOffsetY = offsetY
+            standardState.velX = vxPx
+            standardState.velY = vyPx
+            standardState.energy = motionEnergy.coerceIn(0f, 1f)
+            standardState.timeSec += safeDt
+            if (!standardState.timeSec.isFinite() || standardState.timeSec > 86_400f) {
+                standardState.timeSec %= 86_400f
+            }
+            standardState.pulsePhase += safeDt * 2.15f
+            if (standardState.pulsePhase > 628.3185f) {
+                standardState.pulsePhase %= 6.283185f
+            }
+            val calmBlend = (1f - kotlin.math.exp(-safeDt * 4.5f)).coerceIn(0f, 1f)
+            standardState.calmDimFactor += (targetCalmDim - standardState.calmDimFactor) * calmBlend
+            standardState.wrapFadeAlpha = 1f
+            standardState.isWrapping = false
+
+            SmoothExtrudeRenderer.update(
+                state = standardState.extrudeState,
+                dxPx = dxPx,
+                dyPx = dyPx,
+                vxPx = vxPx,
+                vyPx = vyPx,
+                dtSec = safeDt,
+                density = pxPerDp,
+                enabled = s.extrudeEnabled,
+                style = s.extrudeStyle,
+                intensityPercent = s.extrudeIntensity,
+                thicknessPercent = s.extrudeThickness
+            )
+            this.energy = standardState.energy
+            this.rotDeg = getStandardTiltDeg()
+            invalidate()
+        }
+
         fun updateMotion(
             offsetX: Float,
             offsetY: Float,
@@ -3069,9 +3145,27 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             canvas.save()
             canvas.clipRect(0f, 0f, viewW, viewH)
 
-            // Standar Baru: Anchor diam/pulse + wrap-around loop & satelit lokal (<= 0.45 * anchorRadius)
+            // Standar Baru: continuous full-screen wrap-around (seperti Rintik) + shrink/fade di tepi layar & batas tengah
             if (s.pattern == MotionConfig.PATTERN_STANDARD) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    canvas.clipOutPath(sterilePath)
+                } else {
+                    @Suppress("DEPRECATION")
+                    canvas.clipPath(sterilePath, Region.Op.DIFFERENCE)
+                }
+
                 val stdBasePx = StandardLayout.BASE_DOT_DP * pxPerDp * effScale
+                val shapeReach = if (s.shape == MotionConfig.SHAPE_CIRCLE) 1.0f else 1.24f
+                val wideBlend = ((s.spreadPercent - 65f) / 30f).coerceIn(0f, 1f)
+                val innerLeft = sterileRect.left + sterileCornerRadius
+                val innerRight = sterileRect.right - sterileCornerRadius
+                val innerTop = sterileRect.top + sterileCornerRadius
+                val innerBottom = sterileRect.bottom - sterileCornerRadius
+                val hasInnerReject = innerLeft < innerRight && innerTop < innerBottom
+
+                val wrapPad = maxOf(stdBasePx * 2.2f, dp(16f))
+                val spanW = (viewW + wrapPad * 2f).coerceAtLeast(1f)
+                val spanH = (viewH + wrapPad * 2f).coerceAtLeast(1f)
                 val anchorBaseRadius = stdBasePx + 0.55f * pxPerDp * standardState.energy
                 val dampedThickPct = MotionConfig.dampedExtrudeThickness(
                     s.extrudeThickness.toFloat(),
@@ -3080,21 +3174,21 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
                 for (i in standardAnchors.indices) {
                     val a = standardAnchors[i]
-                    val anchorDrawX = a.homeX + standardState.anchorOffsetX * a.depthScale
-                    val anchorDrawY = a.homeY + standardState.anchorOffsetY * a.depthScale
+                    val anchorDrawX = -wrapPad + wrapModulo(a.homeX + worldOffsetX * a.depthScale + wrapPad, spanW)
+                    val anchorDrawY = -wrapPad + wrapModulo(a.homeY + worldOffsetY * a.depthScale + wrapPad, spanH)
 
                     val drawX: Float
                     val drawY: Float
-                    val radius: Float
+                    val baseRadius: Float
                     val alphaMult: Float
                     val extrudeRatio: Float
 
                     if (a.isPrimary) {
                         drawX = anchorDrawX
                         drawY = anchorDrawY
-                        radius = (stdBasePx * a.sizeFactor + 0.55f * pxPerDp * standardState.energy) *
+                        baseRadius = (stdBasePx * a.sizeFactor + 0.55f * pxPerDp * standardState.energy) *
                             standardState.pulseScale()
-                        alphaMult = standardState.wrapFadeAlpha
+                        alphaMult = 1f
                         extrudeRatio = StandardLayout.ANCHOR_EXTRUDE_THICKNESS_RATIO
                     } else {
                         val satFrame = StandardLayout.computeLocalSatelliteFrame(
@@ -3104,22 +3198,47 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                         )
                         drawX = anchorDrawX + satFrame.offsetX
                         drawY = anchorDrawY + satFrame.offsetY
-                        radius = (stdBasePx * a.sizeFactor * satFrame.radiusScale)
+                        baseRadius = (stdBasePx * a.sizeFactor * satFrame.radiusScale)
                             .coerceAtMost(anchorBaseRadius * StandardLayout.SATELLITE_MAX_RADIUS_RATIO)
-                        alphaMult = standardState.wrapFadeAlpha * satFrame.alpha
+                        alphaMult = satFrame.alpha
                         extrudeRatio = StandardLayout.SATELLITE_MICRO_EXTRUDE_RATIO
                     }
 
-                    if (radius < dp(0.4f)) continue
-                    val haloOuter = MotionConfig.dampedHaloRadius(radius, sizeScale)
-                    if (drawX < -haloOuter * 3f || drawX > viewW + haloOuter * 3f ||
-                        drawY < -haloOuter * 3f || drawY > viewH + haloOuter * 3f
+                    if (baseRadius < dp(0.4f)) continue
+                    if (hasInnerReject &&
+                        drawX > innerLeft && drawX < innerRight &&
+                        drawY > innerTop && drawY < innerBottom
                     ) {
                         continue
                     }
 
+                    val sdf = distanceToSterile(drawX, drawY)
+                    if (sdf <= 0f) continue
+
+                    val growDist = maxOf(innerGrowBandPx, baseRadius * shapeReach * 1.15f)
+                    val tInner = (sdf / growDist).coerceIn(0f, 1f)
+                    val innerSmooth = tInner * tInner * (3f - 2f * tInner)
+                    val innerFit = (sdf / (baseRadius * shapeReach)).coerceIn(0f, 1f)
+
+                    // Shrink & fade halus di tepi luar layar (kiri/kanan/atas/bawah)
+                    val outerDist = minOf(drawX, viewW - drawX, drawY, viewH - drawY)
+                    if (outerDist <= 0f) continue
+                    val outerGrow = maxOf(dp(12f), baseRadius * shapeReach * 1.45f)
+                    val tOuter = (outerDist / outerGrow).coerceIn(0f, 1f)
+                    val outerSmooth = tOuter * tOuter * (3f - 2f * tOuter)
+
+                    val sterileScale = minOf(innerSmooth, innerFit, outerSmooth)
+                    if (sterileScale <= 0.04f) continue
+
+                    val radius = baseRadius * sterileScale
+                    if (radius < dp(0.4f)) continue
+                    val haloOuter = MotionConfig.dampedHaloRadius(radius, sizeScale)
+
+                    val narrowAlpha = if (sterileScale < 0.35f) sterileScale / 0.35f else 1f
+                    val edgeSmooth = minOf(innerSmooth, outerSmooth)
+                    val edgeAlpha = narrowAlpha + (edgeSmooth - narrowAlpha) * wideBlend
                     val barDim = statusBarDimFactor(drawX, drawY, viewW, viewH)
-                    val dotAlpha = (userAlpha * a.alphaFactor * standardState.calmDimFactor * barDim * alphaMult)
+                    val dotAlpha = (userAlpha * a.alphaFactor * standardState.calmDimFactor * barDim * alphaMult * edgeAlpha)
                         .roundToInt()
                         .coerceIn(0, 255)
                     if (dotAlpha < 4) continue
@@ -3326,14 +3445,23 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                         val tNorm = (sdf / growDist).coerceIn(0f, 1f)
                         val smoothScale = tNorm * tNorm * (3f - 2f * tNorm)
                         val roundFitScale = (sdf / (fullRadius * shapeReach)).coerceIn(0f, 1f)
-                        val sterileScale = minOf(smoothScale, roundFitScale)
+
+                        // Shrink & fade halus di tepi luar layar (Dinamis)
+                        val outerDist = minOf(drawX, viewW - drawX, drawY, viewH - drawY)
+                        if (outerDist <= 0f) continue
+                        val outerGrow = maxOf(dp(12f), fullRadius * shapeReach * 1.45f)
+                        val tOuter = (outerDist / outerGrow).coerceIn(0f, 1f)
+                        val outerSmooth = tOuter * tOuter * (3f - 2f * tOuter)
+
+                        val sterileScale = minOf(smoothScale, roundFitScale, outerSmooth)
                         if (sterileScale <= 0.04f) continue
 
                         val radius = fullRadius * sterileScale
                         if (radius < dp(0.4f)) continue
 
                         val narrowAlpha = if (sterileScale < 0.35f) sterileScale / 0.35f else 1f
-                        val edgeAlpha = narrowAlpha + (smoothScale - narrowAlpha) * wideBlend
+                        val edgeSmooth = minOf(smoothScale, outerSmooth)
+                        val edgeAlpha = narrowAlpha + (edgeSmooth - narrowAlpha) * wideBlend
                         val barDim = statusBarDimFactor(drawX, drawY, viewW, viewH)
                         val dotAlpha = (userAlpha * p.alphaFactor * edgeAlpha * barDim)
                             .roundToInt()
