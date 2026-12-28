@@ -629,7 +629,7 @@ class MainActivity : AppCompatActivity() {
         }
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val title = TextView(this).apply {
-            text = "TenangdiJalan"
+            text = "Tenang di Jalan"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 19.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
@@ -1758,7 +1758,7 @@ class MainActivity : AppCompatActivity() {
             body.addView(spacerV(8))
 
             body.addView(TextView(this).apply {
-                text = "Tips: Tambahkan ubin TenangdiJalan di Quick Settings buat nyalain/matiin cepat."
+                text = "Tips: Tambahkan ubin Tenang di Jalan di Quick Settings buat nyalain/matiin cepat."
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(COL_TEXT_MUTED)
             })
@@ -2469,7 +2469,7 @@ class MainActivity : AppCompatActivity() {
             )
             startActivity(intent)
         } catch (_: Throwable) {
-            Toast.makeText(this, "Buka Pengaturan > Aplikasi > TenangdiJalan > Izin", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Buka Pengaturan > Aplikasi > Tenang di Jalan > Izin", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -3512,24 +3512,40 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         0.90f
                     }
-                    StandardLayout.stepSpring(
-                        state = standardState,
-                        dtSec = dtSec,
-                        inputVxPx = velX,
-                        inputVyPx = velY,
-                        usableW = screenRect.width(),
-                        usableH = screenRect.height(),
-                        spreadPercent = s.spreadPercent,
-                        pxPerDp = simDensity,
-                        targetCalmDim = targetCalm,
-                        settings = s
+                    val safeDt = dtSec.coerceIn(0.001f, 0.05f)
+                    standardState.velX = velX
+                    standardState.velY = velY
+                    standardState.energy = energy.coerceIn(0f, 1f)
+                    standardState.timeSec += safeDt
+                    if (!standardState.timeSec.isFinite() || standardState.timeSec > 86_400f) {
+                        standardState.timeSec %= 86_400f
+                    }
+                    standardState.pulsePhase += safeDt * 2.15f
+                    if (standardState.pulsePhase > 628.3185f) {
+                        standardState.pulsePhase %= 6.283185f
+                    }
+                    val calmBlend = (1f - kotlin.math.exp(-safeDt * 4.5f)).coerceIn(0f, 1f)
+                    standardState.calmDimFactor += (targetCalm - standardState.calmDimFactor) * calmBlend
+                    standardState.wrapFadeAlpha = 1f
+                    standardState.isWrapping = false
+
+                    SmoothExtrudeRenderer.update(
+                        state = standardState.extrudeState,
+                        dxPx = dxPx,
+                        dyPx = dyPx,
+                        vxPx = velX,
+                        vyPx = velY,
+                        dtSec = safeDt,
+                        density = simDensity,
+                        enabled = s.extrudeEnabled,
+                        style = s.extrudeStyle,
+                        intensityPercent = s.extrudeIntensity,
+                        thicknessPercent = s.extrudeThickness
                     )
                     val settled = !isDragging &&
                         demoRemainingSec <= 0f &&
-                        velX == 0f && velY == 0f &&
-                        standardState.dispX == 0f && standardState.dispY == 0f &&
-                        standardState.velX == 0f && standardState.velY == 0f &&
-                        standardState.energy == 0f &&
+                        abs(velX) < 1f && abs(velY) < 1f &&
+                        energy < 0.01f &&
                         !standardState.extrudeState.hasRenderablePath &&
                         abs(standardState.calmDimFactor - targetCalm) < 0.01f
                     if (settled) {
@@ -3620,7 +3636,29 @@ class MainActivity : AppCompatActivity() {
             val effScale = MotionConfig.effectiveScale(sizeScale)
 
             if (s.pattern == MotionConfig.PATTERN_STANDARD) {
+                sterileGuidePaint.color = if (s.previewDark) 0x26FFFFFF else 0x220F172A
+                canvas.drawPath(sterilePath, sterileGuidePaint)
+
+                canvas.save()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    canvas.clipOutPath(sterilePath)
+                } else {
+                    @Suppress("DEPRECATION")
+                    canvas.clipPath(sterilePath, Region.Op.DIFFERENCE)
+                }
+
                 val basePx = StandardLayout.BASE_DOT_DP * simDensity * effScale
+                val shapeReach = if (s.shape == MotionConfig.SHAPE_CIRCLE) 1.0f else 1.24f
+                val wideBlend = ((s.spreadPercent - 65f) / 30f).coerceIn(0f, 1f)
+                val innerLeft = sterileRect.left + sterileCornerRadius
+                val innerRight = sterileRect.right - sterileCornerRadius
+                val innerTop = sterileRect.top + sterileCornerRadius
+                val innerBottom = sterileRect.bottom - sterileCornerRadius
+                val hasInnerReject = innerLeft < innerRight && innerTop < innerBottom
+
+                val wrapPad = maxOf(basePx * 2.2f, 10f * simDensity)
+                val spanW = (screenRect.width() + wrapPad * 2f).coerceAtLeast(1f)
+                val spanH = (screenRect.height() + wrapPad * 2f).coerceAtLeast(1f)
                 val anchorBaseRadius = basePx + 0.55f * simDensity * standardState.energy
                 val dampedThickPct = MotionConfig.dampedExtrudeThickness(
                     s.extrudeThickness.toFloat(),
@@ -3629,21 +3667,23 @@ class MainActivity : AppCompatActivity() {
 
                 for (i in standardAnchors.indices) {
                     val a = standardAnchors[i]
-                    val anchorDx = a.homeX + standardState.anchorOffsetX * a.depthScale
-                    val anchorDy = a.homeY + standardState.anchorOffsetY * a.depthScale
+                    val relX = (a.homeX - screenRect.left) + scrollX * a.depthScale + wrapPad
+                    val relY = (a.homeY - screenRect.top) + scrollY * a.depthScale + wrapPad
+                    val anchorDx = screenRect.left - wrapPad + previewWrapModulo(relX, spanW)
+                    val anchorDy = screenRect.top - wrapPad + previewWrapModulo(relY, spanH)
 
                     val dx: Float
                     val dy: Float
-                    val rad: Float
+                    val baseRad: Float
                     val alphaMult: Float
                     val extrudeRatio: Float
 
                     if (a.isPrimary) {
                         dx = anchorDx
                         dy = anchorDy
-                        rad = (basePx * a.sizeFactor + 0.55f * simDensity * standardState.energy) *
+                        baseRad = (basePx * a.sizeFactor + 0.55f * simDensity * standardState.energy) *
                             standardState.pulseScale()
-                        alphaMult = standardState.wrapFadeAlpha
+                        alphaMult = 1f
                         extrudeRatio = StandardLayout.ANCHOR_EXTRUDE_THICKNESS_RATIO
                     } else {
                         val satFrame = StandardLayout.computeLocalSatelliteFrame(
@@ -3653,13 +3693,41 @@ class MainActivity : AppCompatActivity() {
                         )
                         dx = anchorDx + satFrame.offsetX
                         dy = anchorDy + satFrame.offsetY
-                        rad = (basePx * a.sizeFactor * satFrame.radiusScale)
+                        baseRad = (basePx * a.sizeFactor * satFrame.radiusScale)
                             .coerceAtMost(anchorBaseRadius * StandardLayout.SATELLITE_MAX_RADIUS_RATIO)
-                        alphaMult = standardState.wrapFadeAlpha * satFrame.alpha
+                        alphaMult = satFrame.alpha
                         extrudeRatio = StandardLayout.SATELLITE_MICRO_EXTRUDE_RATIO
                     }
 
-                    val aInt = (baseAlpha * a.alphaFactor * standardState.calmDimFactor * alphaMult)
+                    if (hasInnerReject &&
+                        dx > innerLeft && dx < innerRight &&
+                        dy > innerTop && dy < innerBottom
+                    ) {
+                        continue
+                    }
+
+                    val sdf = distanceToSterile(dx, dy)
+                    if (sdf <= 0f) continue
+                    val growDist = maxOf(innerGrowBandPx, baseRad * shapeReach * 1.15f)
+                    val tInner = (sdf / growDist).coerceIn(0f, 1f)
+                    val innerSmooth = tInner * tInner * (3f - 2f * tInner)
+                    val innerFit = (sdf / (baseRad * shapeReach)).coerceIn(0f, 1f)
+
+                    val outerDist = minOf(dx - screenRect.left, screenRect.right - dx, dy - screenRect.top, screenRect.bottom - dy)
+                    if (outerDist <= 0f) continue
+                    val outerGrow = maxOf(8f * simDensity, baseRad * shapeReach * 1.45f)
+                    val tOuter = (outerDist / outerGrow).coerceIn(0f, 1f)
+                    val outerSmooth = tOuter * tOuter * (3f - 2f * tOuter)
+
+                    val sc = minOf(innerSmooth, innerFit, outerSmooth)
+                    if (sc <= 0.04f) continue
+                    val rad = baseRad * sc
+                    if (rad < 0.35f * simDensity) continue
+
+                    val narrowAlpha = if (sc < 0.35f) sc / 0.35f else 1f
+                    val edgeSmooth = minOf(innerSmooth, outerSmooth)
+                    val edgeAlpha = narrowAlpha + (edgeSmooth - narrowAlpha) * wideBlend
+                    val aInt = (baseAlpha * a.alphaFactor * standardState.calmDimFactor * alphaMult * edgeAlpha)
                         .roundToInt()
                         .coerceIn(0, 255)
                     if (aInt < 4) continue
@@ -3685,6 +3753,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot)
                 }
+                canvas.restore()
             } else {
                 sterileGuidePaint.color = if (s.previewDark) 0x26FFFFFF else 0x220F172A
                 canvas.drawPath(sterilePath, sterileGuidePaint)
@@ -3794,15 +3863,24 @@ class MainActivity : AppCompatActivity() {
                                 val growDist = maxOf(innerGrowBandPx, fullR * shapeReach * 1.15f)
                                 val t = (sdf / growDist).coerceIn(0f, 1f)
                                 val smoothScale = t * t * (3f - 2f * t)
+
+                                val outerDist = minOf(dx - screenRect.left, screenRect.right - dx, dy - screenRect.top, screenRect.bottom - dy)
+                                if (outerDist <= 0f) continue
+                                val outerGrow = maxOf(8f * simDensity, fullR * shapeReach * 1.45f)
+                                val tOuter = (outerDist / outerGrow).coerceIn(0f, 1f)
+                                val outerSmooth = tOuter * tOuter * (3f - 2f * tOuter)
+
                                 val sc = minOf(
                                     smoothScale,
-                                    (sdf / (fullR * shapeReach)).coerceIn(0f, 1f)
+                                    (sdf / (fullR * shapeReach)).coerceIn(0f, 1f),
+                                    outerSmooth
                                 )
                                 if (sc <= 0.04f) continue
                                 val rad = fullR * sc
                                 if (rad < 0.35f * simDensity) continue
                                 val narrowAlpha = if (sc < 0.35f) sc / 0.35f else 1f
-                                val edgeAlpha = narrowAlpha + (smoothScale - narrowAlpha) * wideBlend
+                                val edgeSmooth = minOf(smoothScale, outerSmooth)
+                                val edgeAlpha = narrowAlpha + (edgeSmooth - narrowAlpha) * wideBlend
                                 val aInt = (baseAlpha * p.alphaFactor * edgeAlpha).roundToInt().coerceIn(0, 255)
                                 if (aInt < 4) continue
                                 val localRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else {
