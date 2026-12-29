@@ -114,16 +114,16 @@ class MainActivity : AppCompatActivity() {
             UI_CARD_SYSTEM
         )
 
-        // Palette bersih & minimalis (dark neutral + aksen biru tegas)
-        private const val COL_BG = 0xFF0B1020.toInt()
-        private const val COL_CARD = 0xFF121A2D.toInt()
-        private const val COL_CARD_SUBTLE = 0xFF0E1526.toInt()
-        private const val COL_BORDER = 0xFF22304D.toInt()
+        // Palette matte obsidian navy (modern minimalist, serasi dengan ikon baru)
+        private const val COL_BG = 0xFF070B12.toInt()
+        private const val COL_CARD = 0xFF101621.toInt()
+        private const val COL_CARD_SUBTLE = 0xFF0B1019.toInt()
+        private const val COL_BORDER = 0xFF1E293B.toInt()
         private const val COL_TEXT_PRIMARY = 0xFFF8FAFC.toInt()
-        private const val COL_TEXT_SECONDARY = 0xFF94A3B8.toInt()
-        private const val COL_TEXT_MUTED = 0xFF64748B.toInt()
-        private const val COL_ACCENT = 0xFF2F80ED.toInt()
-        private const val COL_ACCENT_BG = 0xFF15294A.toInt()
+        private const val COL_TEXT_SECONDARY = 0xFFA1B0C5.toInt()
+        private const val COL_TEXT_MUTED = 0xFF6B7B93.toInt()
+        private const val COL_ACCENT = 0xFF3B82F6.toInt()
+        private const val COL_ACCENT_BG = 0xFF132544.toInt()
         private const val COL_SUCCESS = 0xFF22C55E.toInt()
         private const val COL_WARNING = 0xFFF59E0B.toInt()
         private const val COL_DANGER = 0xFFEF4444.toInt()
@@ -632,7 +632,7 @@ class MainActivity : AppCompatActivity() {
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val title = TextView(this).apply {
             text = "Tenang di Jalan"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
         }
@@ -643,27 +643,28 @@ class MainActivity : AppCompatActivity() {
             } else {
                 "Kontrol Overlay Anti-Mual"
             }
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(COL_TEXT_SECONDARY)
         }
         titleCol.addView(title)
+        titleCol.addView(spacerV(2))
         titleCol.addView(versionText)
         row.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         val statusPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = roundRect(COL_CARD, 20f, COL_BORDER, 1)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            background = roundRect(COL_CARD, 22f, COL_BORDER, 1)
         }
         statusDotView = View(this).apply {
             background = roundRect(COL_TEXT_MUTED, 8f)
         }
-        statusPill.addView(statusDotView, LinearLayout.LayoutParams(dp(7), dp(7)))
-        statusPill.addView(spacerH(6))
+        statusPill.addView(statusDotView, LinearLayout.LayoutParams(dp(8), dp(8)))
+        statusPill.addView(spacerH(7))
         statusTextView = TextView(this).apply {
             text = "Nonaktif"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_SECONDARY)
         }
@@ -676,8 +677,8 @@ class MainActivity : AppCompatActivity() {
         val heroCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundRect(COL_CARD, 16f, COL_BORDER, 1)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = roundRect(COL_CARD, 20f, COL_BORDER, 1)
         }
 
         livePreview = LiveDotPreviewView(this)
@@ -691,7 +692,7 @@ class MainActivity : AppCompatActivity() {
 
         val previewTitle = TextView(this).apply {
             text = "Preview Langsung"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
         }
@@ -832,6 +833,99 @@ class MainActivity : AppCompatActivity() {
     }
 
     // --- Accordion Builder (ImageView ic_chevron_down, tanpa scroll jump) ---
+    private fun makeSectionIconBadge(prefKey: String): View {
+        val strokeColor = COL_TEXT_PRIMARY
+        return object : View(this) {
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = strokeColor
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                strokeWidth = dp(2).toFloat()
+            }
+            private val fillP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = strokeColor
+                style = Paint.Style.FILL
+            }
+            private val rect = RectF()
+            private val path = Path()
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val cx = width * 0.5f
+                val cy = height * 0.5f
+                val s = minOf(width, height) * 0.28f
+                when (prefKey) {
+                    UI_CARD_PROFILE -> {
+                        // Simple minimalist car front outline
+                        rect.set(cx - s * 1.1f, cy - s * 0.1f, cx + s * 1.1f, cy + s * 0.72f)
+                        canvas.drawRoundRect(rect, s * 0.35f, s * 0.35f, p)
+                        path.reset()
+                        path.moveTo(cx - s * 0.75f, cy - s * 0.1f)
+                        path.lineTo(cx - s * 0.48f, cy - s * 0.72f)
+                        path.lineTo(cx + s * 0.48f, cy - s * 0.72f)
+                        path.lineTo(cx + s * 0.75f, cy - s * 0.1f)
+                        canvas.drawPath(path, p)
+                        canvas.drawCircle(cx - s * 0.55f, cy + s * 0.32f, s * 0.14f, fillP)
+                        canvas.drawCircle(cx + s * 0.55f, cy + s * 0.32f, s * 0.14f, fillP)
+                    }
+                    UI_CARD_APPEARANCE -> {
+                        // Cluster of motion cue dots
+                        canvas.drawCircle(cx, cy, s * 0.30f, fillP)
+                        canvas.drawCircle(cx - s * 0.85f, cy - s * 0.55f, s * 0.18f, fillP)
+                        canvas.drawCircle(cx + s * 0.85f, cy - s * 0.55f, s * 0.18f, fillP)
+                        canvas.drawCircle(cx - s * 0.85f, cy + s * 0.55f, s * 0.18f, fillP)
+                        canvas.drawCircle(cx + s * 0.85f, cy + s * 0.55f, s * 0.18f, fillP)
+                    }
+                    UI_CARD_EXTRUDE -> {
+                        // Motion trail streak + leading dot
+                        canvas.drawCircle(cx + s * 0.55f, cy, s * 0.32f, fillP)
+                        canvas.drawLine(cx - s * 1.0f, cy - s * 0.42f, cx + s * 0.05f, cy - s * 0.42f, p)
+                        canvas.drawLine(cx - s * 1.1f, cy, cx + s * 0.10f, cy, p)
+                        canvas.drawLine(cx - s * 0.8f, cy + s * 0.42f, cx + s * 0.05f, cy + s * 0.42f, p)
+                    }
+                    UI_CARD_GPS -> {
+                        // Location pin outline
+                        rect.set(cx - s * 0.68f, cy - s * 0.92f, cx + s * 0.68f, cy + s * 0.44f)
+                        canvas.drawCircle(cx, cy - s * 0.25f, s * 0.62f, p)
+                        canvas.drawCircle(cx, cy - s * 0.25f, s * 0.20f, fillP)
+                        path.reset()
+                        path.moveTo(cx - s * 0.42f, cy + s * 0.22f)
+                        path.lineTo(cx, cy + s * 0.92f)
+                        path.lineTo(cx + s * 0.42f, cy + s * 0.22f)
+                        canvas.drawPath(path, p)
+                    }
+                    UI_CARD_POWER -> {
+                        // Minimal battery + terminal
+                        rect.set(cx - s * 0.95f, cy - s * 0.55f, cx + s * 0.72f, cy + s * 0.55f)
+                        canvas.drawRoundRect(rect, s * 0.25f, s * 0.25f, p)
+                        canvas.drawLine(cx + s * 1.0f, cy - s * 0.24f, cx + s * 1.0f, cy + s * 0.24f, p)
+                        rect.set(cx - s * 0.62f, cy - s * 0.22f, cx + s * 0.22f, cy + s * 0.22f)
+                        canvas.drawRoundRect(rect, s * 0.12f, s * 0.12f, fillP)
+                    }
+                    UI_CARD_HISTORY -> {
+                        // Clock outline
+                        canvas.drawCircle(cx, cy, s * 0.88f, p)
+                        canvas.drawLine(cx, cy, cx, cy - s * 0.46f, p)
+                        canvas.drawLine(cx, cy, cx + s * 0.36f, cy + s * 0.20f, p)
+                    }
+                    else -> {
+                        // Minimal sliders/settings lines
+                        canvas.drawLine(cx - s * 0.9f, cy - s * 0.5f, cx + s * 0.9f, cy - s * 0.5f, p)
+                        canvas.drawLine(cx - s * 0.9f, cy, cx + s * 0.9f, cy, p)
+                        canvas.drawLine(cx - s * 0.9f, cy + s * 0.5f, cx + s * 0.9f, cy + s * 0.5f, p)
+                        canvas.drawCircle(cx - s * 0.35f, cy - s * 0.5f, s * 0.20f, fillP)
+                        canvas.drawCircle(cx + s * 0.35f, cy, s * 0.20f, fillP)
+                        canvas.drawCircle(cx - s * 0.15f, cy + s * 0.5f, s * 0.20f, fillP)
+                    }
+                }
+            }
+        }.apply {
+            background = roundRect(COL_CARD_SUBTLE, 12f, COL_BORDER, 1)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+    }
+
     private fun buildAccordionCard(
         prefKey: String,
         defaultExpanded: Boolean,
@@ -841,7 +935,7 @@ class MainActivity : AppCompatActivity() {
     ): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundRect(COL_CARD, 14f, COL_BORDER, 1)
+            background = roundRect(COL_CARD, 18f, COL_BORDER, 1)
         }
 
         val initiallyExpanded = prefs.getBoolean(prefKey, defaultExpanded)
@@ -849,26 +943,31 @@ class MainActivity : AppCompatActivity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(13), dp(14), dp(13))
+            setPadding(dp(16), dp(16), dp(16), dp(16))
             isClickable = true
             isFocusable = false
         }
 
+        val iconBadge = makeSectionIconBadge(prefKey)
+        header.addView(iconBadge, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+            marginEnd = dp(14)
+        })
+
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val titleTv = TextView(this).apply {
             text = title
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
         }
         val summaryTv = TextView(this).apply {
             text = ""
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(COL_TEXT_SECONDARY)
         }
         summarySetter(summaryTv)
         titleCol.addView(titleTv)
-        titleCol.addView(spacerV(2))
+        titleCol.addView(spacerV(3))
         titleCol.addView(summaryTv)
 
         val chevron = ImageView(this).apply {
@@ -877,9 +976,9 @@ class MainActivity : AppCompatActivity() {
             imageTintList = ColorStateList.valueOf(COL_TEXT_SECONDARY)
             rotation = if (initiallyExpanded) 180f else 0f
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                marginStart = dp(8)
+                marginStart = dp(10)
             }
         }
 
@@ -893,7 +992,7 @@ class MainActivity : AppCompatActivity() {
 
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(14))
+            setPadding(dp(16), dp(14), dp(16), dp(16))
             visibility = if (initiallyExpanded) View.VISIBLE else View.GONE
         }
         contentBuilder(body)
@@ -2914,11 +3013,11 @@ class MainActivity : AppCompatActivity() {
         return TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(horizontalPadDp), dp(8), dp(horizontalPadDp), dp(8))
+            setPadding(dp(horizontalPadDp), dp(10), dp(horizontalPadDp), dp(10))
             setTextColor(COL_TEXT_SECONDARY)
-            background = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
+            background = roundRect(COL_CARD_SUBTLE, 11f, COL_BORDER, 1)
             tag = false
             setOnClickListener { onClick() }
         }
@@ -2961,12 +3060,12 @@ class MainActivity : AppCompatActivity() {
         }
         val titleTv = TextView(this).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(COL_TEXT_PRIMARY)
         }
         val valueTv = TextView(this).apply {
             text = "$min$unit"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.MONOSPACE
             setTextColor(COL_ACCENT)
         }
@@ -3013,13 +3112,14 @@ class MainActivity : AppCompatActivity() {
         val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         textCol.addView(TextView(this).apply {
             text = title
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
         })
+        textCol.addView(spacerV(2))
         textCol.addView(TextView(this).apply {
             text = subtitle
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(COL_TEXT_SECONDARY)
         })
         val sw = Switch(this).apply {
@@ -3043,18 +3143,18 @@ class MainActivity : AppCompatActivity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            background = roundRect(COL_CARD_SUBTLE, 12f, COL_BORDER, 1)
             setOnClickListener { onClick() }
         }
         val left = TextView(this).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             setTextColor(COL_TEXT_PRIMARY)
         }
         val right = TextView(this).apply {
             text = ""
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
         row.addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -3085,7 +3185,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun miniLabel(text: String): TextView = TextView(this).apply {
         this.text = text
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         setTextColor(COL_TEXT_SECONDARY)
     }
