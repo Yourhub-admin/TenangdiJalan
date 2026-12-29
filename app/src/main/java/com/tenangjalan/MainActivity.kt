@@ -3666,8 +3666,10 @@ class MainActivity : AppCompatActivity() {
                         dtSec = safeDt,
                         density = simDensity,
                         enabled = s.extrudeEnabled,
+                        mode = s.extrudeMode,
                         style = s.extrudeStyle,
                         intensityPercent = s.extrudeIntensity,
+                        lengthPercent = s.extrudeLength,
                         thicknessPercent = s.extrudeThickness
                     )
                     val settled = !isDragging &&
