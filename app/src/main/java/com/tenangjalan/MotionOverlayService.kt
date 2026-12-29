@@ -714,6 +714,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
     private var velX = 0f
     private var velY = 0f
     private var scrollX = 0f
+    private var standardIdleSec = 0f
     private var scrollY = 0f
     private var shapeAngle = 0f
     private var dynamicPhase = 0f
@@ -1122,6 +1123,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
         overlayView?.onScreenSizeChanged(screenW, screenH, density, isLandscape)
         overlayView?.requestApplyInsets()
         updatePillPosition()
+        settings?.let { s ->
+            val effColor = MotionConfig.resolveEffectiveDotColor(this, s)
+            pillView?.updateStyle(effColor, edgePillSizePercent, edgePillOpacityPercent)
+        }
         if (!manualPaused && !softPaused && isScreenInteractive) {
             val s = settings
             if (s != null && s.pattern == MotionConfig.PATTERN_STANDARD) {
@@ -2292,12 +2297,47 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
 
         // Pola Standar: full-screen continuous flow & wrap-around (tanpa terkurung di kotak lokal)
         if (s.pattern == MotionConfig.PATTERN_STANDARD) {
-            val dxPx = velX * dtSec
-            val dyPx = velY * dtSec
-            scrollX += dxPx
-            scrollY += dyPx
-            if (!scrollX.isFinite() || abs(scrollX) > 1_000_000f) scrollX = 0f
-            if (!scrollY.isFinite() || abs(scrollY) > 1_000_000f) scrollY = 0f
+            var dxPx = velX * dtSec
+            var dyPx = velY * dtSec
+            val isStdIdle = effAx == 0f && effAy == 0f && effYaw == 0f &&
+                abs(velX) < 1.0f * density && abs(velY) < 1.0f * density &&
+                motionEnergy < 0.01f
+
+            if (isStdIdle) {
+                standardIdleSec += dtSec
+            } else {
+                standardIdleSec = 0f
+            }
+
+            // Setelah berhenti >= 2.2 detik, drift pelan ke posisi awal simetris (jarak terpendek)
+            var returningHome = false
+            if (isStdIdle && standardIdleSec >= 2.2f) {
+                val stdBasePx = StandardLayout.BASE_DOT_DP * density *
+                    MotionConfig.effectiveScale((s.size / 100f).coerceIn(0.4f, MotionConfig.maxSizeScale()))
+                val wrapPad = maxOf(stdBasePx * 2.2f, 16f * density)
+                val spanW = (screenW.toFloat() + wrapPad * 2f).coerceAtLeast(1f)
+                val spanH = (screenH.toFloat() + wrapPad * 2f).coerceAtLeast(1f)
+                scrollX = wrapModulo(scrollX + spanW * 0.5f, spanW) - spanW * 0.5f
+                scrollY = wrapModulo(scrollY + spanH * 0.5f, spanH) - spanH * 0.5f
+                if (abs(scrollX) > 0.6f * density || abs(scrollY) > 0.6f * density) {
+                    val decay = exp(-dtSec * 2.4f)
+                    val nextX = scrollX * decay
+                    val nextY = scrollY * decay
+                    dxPx = nextX - scrollX
+                    dyPx = nextY - scrollY
+                    scrollX = nextX
+                    scrollY = nextY
+                    returningHome = true
+                } else {
+                    scrollX = 0f
+                    scrollY = 0f
+                }
+            } else {
+                scrollX += dxPx
+                scrollY += dyPx
+                if (!scrollX.isFinite() || abs(scrollX) > 1_000_000f) scrollX = 0f
+                if (!scrollY.isFinite() || abs(scrollY) > 1_000_000f) scrollY = 0f
+            }
 
             val targetCalm = if (motionEnergy > 0.05f || abs(velX) > 2f * density || abs(velY) > 2f * density) {
                 1.0f
@@ -2309,18 +2349,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 offsetY = scrollY,
                 dxPx = dxPx,
                 dyPx = dyPx,
-                vxPx = velX,
-                vyPx = velY,
+                vxPx = if (returningHome) 0f else velX,
+                vyPx = if (returningHome) 0f else velY,
                 dtSec = dtSec,
                 motionEnergy = motionEnergy,
                 targetCalmDim = targetCalm,
                 s = s
             )
             shapeAngle = view.getStandardTiltDeg()
-            if (effAx == 0f && effAy == 0f && effYaw == 0f &&
-                abs(velX) < 1.0f * density && abs(velY) < 1.0f * density &&
-                motionEnergy < 0.004f && !view.hasActiveExtrude()
-            ) {
+            if (isStdIdle && standardIdleSec >= 2.2f && !returningHome && !view.hasActiveExtrude()) {
                 velX = 0f
                 velY = 0f
                 motionEnergy = 0f
@@ -2328,8 +2365,8 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 if (!isSettled) {
                     isSettled = true
                     view.stepStandardFlow(
-                        offsetX = scrollX,
-                        offsetY = scrollY,
+                        offsetX = 0f,
+                        offsetY = 0f,
                         dxPx = 0f,
                         dyPx = 0f,
                         vxPx = 0f,
@@ -3083,10 +3120,15 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             shiftY: Float,
             pInner: Float,
             pOuter: Float,
-            localRot: Float
+            localRot: Float,
+            dualContrast: Boolean = false
         ) {
-            val outerHaloA = (alphaInt * 0.16f).roundToInt().coerceIn(0, 96)
-            val innerHaloA = (alphaInt * 0.28f).roundToInt().coerceIn(0, 140)
+            val outerFactor = if (dualContrast) 0.26f else 0.16f
+            val innerFactor = if (dualContrast) 0.46f else 0.28f
+            val outerCap = if (dualContrast) 138 else 96
+            val innerCap = if (dualContrast) 192 else 140
+            val outerHaloA = (alphaInt * outerFactor).roundToInt().coerceIn(0, outerCap)
+            val innerHaloA = (alphaInt * innerFactor).roundToInt().coerceIn(0, innerCap)
             dotPaint.color = Color.argb(alphaInt, r, g, b)
             haloPaint.color = Color.argb(outerHaloA, haloRgb, haloRgb, haloRgb)
 
@@ -3128,18 +3170,22 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
             val userAlpha = (baseAlpha * fadeAlpha).roundToInt().coerceIn(0, 255)
             if (userAlpha < 2) return
 
-            val r = Color.red(s.dotColor)
-            val g = Color.green(s.dotColor)
-            val b = Color.blue(s.dotColor)
-            val haloRgb = if (Color.luminance(s.dotColor) < 0.35f) 255 else 0
+            val effectiveDotColor = MotionConfig.resolveEffectiveDotColor(context, s)
+            val r = Color.red(effectiveDotColor)
+            val g = Color.green(effectiveDotColor)
+            val b = Color.blue(effectiveDotColor)
+            val haloRgb = if (Color.luminance(effectiveDotColor) < 0.35f) 255 else 0
+            val dualContrast = s.dualContrastHalo
 
             val sizeScale = (s.size / 100f).coerceIn(0.4f, MotionConfig.maxSizeScale())
             val effScale = MotionConfig.effectiveScale(sizeScale)
             val padScale = sqrt(sizeScale).coerceIn(0.65f, 1.85f)
+            val dualPadMult = if (dualContrast) 1.28f else 1.0f
             val shadowShiftY = dp(0.5f) * padScale
-            val innerPad = dp(0.7f) * padScale
-            val outerPad = dp(1.5f) * padScale
+            val innerPad = dp(0.7f) * padScale * dualPadMult
+            val outerPad = dp(1.5f) * padScale * dualPadMult
             val useCompactLayers = s.density == MotionConfig.DENSITY_HIGH ||
+                s.size >= 420 ||
                 (s.pattern == MotionConfig.PATTERN_RAINDROP && s.density == MotionConfig.DENSITY_NORMAL)
 
             canvas.save()
@@ -3267,7 +3313,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                             dotX = 0f,
                             dotY = 0f,
                             dotRadiusPx = radius / dScale,
-                            dotColorRgb = s.dotColor,
+                            dotColorRgb = effectiveDotColor,
                             dotAlphaInt = dotAlpha,
                             dotLifeAlpha = alphaMult,
                             dotRotDeg = localRot,
@@ -3285,7 +3331,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                     val clampedInnerPad = (clampedOuterPad * 0.48f).coerceAtLeast(innerPad)
                     drawDotWithHalo(
                         canvas, s.shape, drawX, drawY, radius, dotAlpha,
-                        r, g, b, haloRgb, shadowShiftY, clampedInnerPad, clampedOuterPad, localRot
+                        r, g, b, haloRgb, shadowShiftY, clampedInnerPad, clampedOuterPad, localRot, dualContrast
                     )
                 }
                 canvas.restore()
@@ -3372,7 +3418,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                             dotX = drawX,
                             dotY = drawY,
                             dotRadiusPx = radius,
-                            dotColorRgb = s.dotColor,
+                            dotColorRgb = effectiveDotColor,
                             dotAlphaInt = dotAlpha,
                             dotLifeAlpha = lifeAlpha,
                             dotRotDeg = localRot,
@@ -3388,7 +3434,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                         drawDotWithHalo(
                             canvas, s.shape, drawX, drawY, radius, dotAlpha,
                             r, g, b, haloRgb, shadowShiftY * shScale,
-                            innerPad * shScale, outerPad * shScale, localRot
+                            innerPad * shScale, outerPad * shScale, localRot, dualContrast
                         )
                     }
                 }
@@ -3484,7 +3530,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                             dotX = drawX,
                             dotY = drawY,
                             dotRadiusPx = radius,
-                            dotColorRgb = s.dotColor,
+                            dotColorRgb = effectiveDotColor,
                             dotAlphaInt = dotAlpha,
                             dotLifeAlpha = 1f,
                             dotRotDeg = localRot,
@@ -3500,7 +3546,7 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                         drawDotWithHalo(
                             canvas, s.shape, drawX, drawY, radius, dotAlpha,
                             r, g, b, haloRgb, shadowShiftY * shScale,
-                            innerPad * shScale, outerPad * shScale, localRot
+                            innerPad * shScale, outerPad * shScale, localRot, dualContrast
                         )
                     }
                 }
