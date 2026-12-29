@@ -114,16 +114,16 @@ class MainActivity : AppCompatActivity() {
             UI_CARD_SYSTEM
         )
 
-        // Palette bersih & minimalis (dark neutral + aksen biru tegas)
-        private const val COL_BG = 0xFF0B1020.toInt()
-        private const val COL_CARD = 0xFF121A2D.toInt()
-        private const val COL_CARD_SUBTLE = 0xFF0E1526.toInt()
-        private const val COL_BORDER = 0xFF22304D.toInt()
+        // Palette matte obsidian navy (modern minimalist, serasi dengan ikon baru)
+        private const val COL_BG = 0xFF070B12.toInt()
+        private const val COL_CARD = 0xFF101621.toInt()
+        private const val COL_CARD_SUBTLE = 0xFF0B1019.toInt()
+        private const val COL_BORDER = 0xFF1E293B.toInt()
         private const val COL_TEXT_PRIMARY = 0xFFF8FAFC.toInt()
-        private const val COL_TEXT_SECONDARY = 0xFF94A3B8.toInt()
-        private const val COL_TEXT_MUTED = 0xFF64748B.toInt()
-        private const val COL_ACCENT = 0xFF2F80ED.toInt()
-        private const val COL_ACCENT_BG = 0xFF15294A.toInt()
+        private const val COL_TEXT_SECONDARY = 0xFFA1B0C5.toInt()
+        private const val COL_TEXT_MUTED = 0xFF6B7B93.toInt()
+        private const val COL_ACCENT = 0xFF3B82F6.toInt()
+        private const val COL_ACCENT_BG = 0xFF132544.toInt()
         private const val COL_SUCCESS = 0xFF22C55E.toInt()
         private const val COL_WARNING = 0xFFF59E0B.toInt()
         private const val COL_DANGER = 0xFFEF4444.toInt()
@@ -267,6 +267,8 @@ class MainActivity : AppCompatActivity() {
 
     // Card 5: Power Automation
     private lateinit var swSmartPause: Switch
+    private lateinit var swAutoThemeColor: Switch
+    private lateinit var swDualContrastHalo: Switch
     private lateinit var sbSmartPauseMin: SeekBar
     private lateinit var valSmartPauseMin: TextView
     private lateinit var smartPauseRowContainer: LinearLayout
@@ -630,7 +632,8 @@ class MainActivity : AppCompatActivity() {
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val title = TextView(this).apply {
             text = "Tenang di Jalan"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f)
+
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
         }
@@ -641,27 +644,28 @@ class MainActivity : AppCompatActivity() {
             } else {
                 "Kontrol Overlay Anti-Mual"
             }
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(COL_TEXT_SECONDARY)
         }
         titleCol.addView(title)
+        titleCol.addView(spacerV(2))
         titleCol.addView(versionText)
         row.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         val statusPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = roundRect(COL_CARD, 20f, COL_BORDER, 1)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            background = roundRect(COL_CARD, 22f, COL_BORDER, 1)
         }
         statusDotView = View(this).apply {
             background = roundRect(COL_TEXT_MUTED, 8f)
         }
-        statusPill.addView(statusDotView, LinearLayout.LayoutParams(dp(7), dp(7)))
-        statusPill.addView(spacerH(6))
+        statusPill.addView(statusDotView, LinearLayout.LayoutParams(dp(8), dp(8)))
+        statusPill.addView(spacerH(7))
         statusTextView = TextView(this).apply {
             text = "Nonaktif"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_SECONDARY)
         }
@@ -674,8 +678,8 @@ class MainActivity : AppCompatActivity() {
         val heroCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundRect(COL_CARD, 16f, COL_BORDER, 1)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = roundRect(COL_CARD, 20f, COL_BORDER, 1)
         }
 
         livePreview = LiveDotPreviewView(this)
@@ -689,7 +693,7 @@ class MainActivity : AppCompatActivity() {
 
         val previewTitle = TextView(this).apply {
             text = "Preview Langsung"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
         }
@@ -830,6 +834,99 @@ class MainActivity : AppCompatActivity() {
     }
 
     // --- Accordion Builder (ImageView ic_chevron_down, tanpa scroll jump) ---
+    private fun makeSectionIconBadge(prefKey: String): View {
+        val strokeColor = COL_TEXT_PRIMARY
+        return object : View(this) {
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = strokeColor
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                strokeWidth = dp(2).toFloat()
+            }
+            private val fillP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = strokeColor
+                style = Paint.Style.FILL
+            }
+            private val rect = RectF()
+            private val path = Path()
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val cx = width * 0.5f
+                val cy = height * 0.5f
+                val s = minOf(width, height) * 0.28f
+                when (prefKey) {
+                    UI_CARD_PROFILE -> {
+                        // Simple minimalist car front outline
+                        rect.set(cx - s * 1.1f, cy - s * 0.1f, cx + s * 1.1f, cy + s * 0.72f)
+                        canvas.drawRoundRect(rect, s * 0.35f, s * 0.35f, p)
+                        path.reset()
+                        path.moveTo(cx - s * 0.75f, cy - s * 0.1f)
+                        path.lineTo(cx - s * 0.48f, cy - s * 0.72f)
+                        path.lineTo(cx + s * 0.48f, cy - s * 0.72f)
+                        path.lineTo(cx + s * 0.75f, cy - s * 0.1f)
+                        canvas.drawPath(path, p)
+                        canvas.drawCircle(cx - s * 0.55f, cy + s * 0.32f, s * 0.14f, fillP)
+                        canvas.drawCircle(cx + s * 0.55f, cy + s * 0.32f, s * 0.14f, fillP)
+                    }
+                    UI_CARD_APPEARANCE -> {
+                        // Cluster of motion cue dots
+                        canvas.drawCircle(cx, cy, s * 0.30f, fillP)
+                        canvas.drawCircle(cx - s * 0.85f, cy - s * 0.55f, s * 0.18f, fillP)
+                        canvas.drawCircle(cx + s * 0.85f, cy - s * 0.55f, s * 0.18f, fillP)
+                        canvas.drawCircle(cx - s * 0.85f, cy + s * 0.55f, s * 0.18f, fillP)
+                        canvas.drawCircle(cx + s * 0.85f, cy + s * 0.55f, s * 0.18f, fillP)
+                    }
+                    UI_CARD_EXTRUDE -> {
+                        // Motion trail streak + leading dot
+                        canvas.drawCircle(cx + s * 0.55f, cy, s * 0.32f, fillP)
+                        canvas.drawLine(cx - s * 1.0f, cy - s * 0.42f, cx + s * 0.05f, cy - s * 0.42f, p)
+                        canvas.drawLine(cx - s * 1.1f, cy, cx + s * 0.10f, cy, p)
+                        canvas.drawLine(cx - s * 0.8f, cy + s * 0.42f, cx + s * 0.05f, cy + s * 0.42f, p)
+                    }
+                    UI_CARD_GPS -> {
+                        // Location pin outline
+                        rect.set(cx - s * 0.68f, cy - s * 0.92f, cx + s * 0.68f, cy + s * 0.44f)
+                        canvas.drawCircle(cx, cy - s * 0.25f, s * 0.62f, p)
+                        canvas.drawCircle(cx, cy - s * 0.25f, s * 0.20f, fillP)
+                        path.reset()
+                        path.moveTo(cx - s * 0.42f, cy + s * 0.22f)
+                        path.lineTo(cx, cy + s * 0.92f)
+                        path.lineTo(cx + s * 0.42f, cy + s * 0.22f)
+                        canvas.drawPath(path, p)
+                    }
+                    UI_CARD_POWER -> {
+                        // Minimal battery + terminal
+                        rect.set(cx - s * 0.95f, cy - s * 0.55f, cx + s * 0.72f, cy + s * 0.55f)
+                        canvas.drawRoundRect(rect, s * 0.25f, s * 0.25f, p)
+                        canvas.drawLine(cx + s * 1.0f, cy - s * 0.24f, cx + s * 1.0f, cy + s * 0.24f, p)
+                        rect.set(cx - s * 0.62f, cy - s * 0.22f, cx + s * 0.22f, cy + s * 0.22f)
+                        canvas.drawRoundRect(rect, s * 0.12f, s * 0.12f, fillP)
+                    }
+                    UI_CARD_HISTORY -> {
+                        // Clock outline
+                        canvas.drawCircle(cx, cy, s * 0.88f, p)
+                        canvas.drawLine(cx, cy, cx, cy - s * 0.46f, p)
+                        canvas.drawLine(cx, cy, cx + s * 0.36f, cy + s * 0.20f, p)
+                    }
+                    else -> {
+                        // Minimal sliders/settings lines
+                        canvas.drawLine(cx - s * 0.9f, cy - s * 0.5f, cx + s * 0.9f, cy - s * 0.5f, p)
+                        canvas.drawLine(cx - s * 0.9f, cy, cx + s * 0.9f, cy, p)
+                        canvas.drawLine(cx - s * 0.9f, cy + s * 0.5f, cx + s * 0.9f, cy + s * 0.5f, p)
+                        canvas.drawCircle(cx - s * 0.35f, cy - s * 0.5f, s * 0.20f, fillP)
+                        canvas.drawCircle(cx + s * 0.35f, cy, s * 0.20f, fillP)
+                        canvas.drawCircle(cx - s * 0.15f, cy + s * 0.5f, s * 0.20f, fillP)
+                    }
+                }
+            }
+        }.apply {
+            background = roundRect(COL_CARD_SUBTLE, 12f, COL_BORDER, 1)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+    }
+
     private fun buildAccordionCard(
         prefKey: String,
         defaultExpanded: Boolean,
@@ -839,7 +936,7 @@ class MainActivity : AppCompatActivity() {
     ): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundRect(COL_CARD, 14f, COL_BORDER, 1)
+            background = roundRect(COL_CARD, 18f, COL_BORDER, 1)
         }
 
         val initiallyExpanded = prefs.getBoolean(prefKey, defaultExpanded)
@@ -847,26 +944,31 @@ class MainActivity : AppCompatActivity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(13), dp(14), dp(13))
+            setPadding(dp(16), dp(16), dp(16), dp(16))
             isClickable = true
             isFocusable = false
         }
 
+        val iconBadge = makeSectionIconBadge(prefKey)
+        header.addView(iconBadge, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+            marginEnd = dp(14)
+        })
+
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val titleTv = TextView(this).apply {
             text = title
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
         }
         val summaryTv = TextView(this).apply {
             text = ""
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(COL_TEXT_SECONDARY)
         }
         summarySetter(summaryTv)
         titleCol.addView(titleTv)
-        titleCol.addView(spacerV(2))
+        titleCol.addView(spacerV(3))
         titleCol.addView(summaryTv)
 
         val chevron = ImageView(this).apply {
@@ -875,9 +977,9 @@ class MainActivity : AppCompatActivity() {
             imageTintList = ColorStateList.valueOf(COL_TEXT_SECONDARY)
             rotation = if (initiallyExpanded) 180f else 0f
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                marginStart = dp(8)
+                marginStart = dp(10)
             }
         }
 
@@ -891,7 +993,7 @@ class MainActivity : AppCompatActivity() {
 
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(14))
+            setPadding(dp(16), dp(14), dp(16), dp(16))
             visibility = if (initiallyExpanded) View.VISIBLE else View.GONE
         }
         contentBuilder(body)
@@ -1115,6 +1217,30 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(4), 0, 0)
             }
             body.addView(hexErrorText)
+            body.addView(spacerV(12))
+
+            val (autoThemeRow, autoThemeSw) = buildSwitchRow(
+                title = "Auto Ikut Tema Sistem",
+                subtitle = "Dark mode → dot putih, Light mode → dot gelap (hemat baterai)"
+            ) { checked ->
+                if (!isBindingUi) {
+                    updatePrefsAndReload { putBoolean(MotionConfig.KEY_AUTO_THEME_COLOR, checked) }
+                }
+            }
+            swAutoThemeColor = autoThemeSw
+            body.addView(autoThemeRow)
+            body.addView(spacerV(8))
+
+            val (dualHaloRow, dualHaloSw) = buildSwitchRow(
+                title = "Dual-Contrast Halo",
+                subtitle = "Cincin kontras tipis agar dot tetap kebaca di background terang & gelap"
+            ) { checked ->
+                if (!isBindingUi) {
+                    updatePrefsAndReload { putBoolean(MotionConfig.KEY_DUAL_CONTRAST_HALO, checked) }
+                }
+            }
+            swDualContrastHalo = dualHaloSw
+            body.addView(dualHaloRow)
             body.addView(spacerV(14))
 
             body.addView(miniLabel("Pola Gerak"))
@@ -1839,6 +1965,8 @@ class MainActivity : AppCompatActivity() {
             setTextIfChanged(valPillOpacity, "${settings.edgePillOpacity}%")
 
             swSmartPause.isChecked = settings.smartPauseEnabled
+            swAutoThemeColor.isChecked = settings.autoThemeColor
+            swDualContrastHalo.isChecked = settings.dualContrastHalo
             sbSmartPauseMin.progress =
                 (settings.smartPauseMinutes - MotionConfig.MIN_SMART_PAUSE_MINUTES).coerceIn(0, sbSmartPauseMin.max)
             setTextIfChanged(valSmartPauseMin, "${settings.smartPauseMinutes} mnt")
@@ -1915,7 +2043,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindPatternDescription() {
         val desc = when (settings.pattern) {
-            MotionConfig.PATTERN_STANDARD -> "Titik jangkar & satelit halus dengan pegas balik ala iOS."
+            MotionConfig.PATTERN_STANDARD -> "Titik jangkar & satelit lokal mengalir bebas satu layar penuh."
             MotionConfig.PATTERN_RAINDROP -> "Klaster 1–3 titik muncul bergantian tiap 3–6 detik."
             else -> "Mengalir terus mengikuti arah & inersia kendaraan."
         }
@@ -2886,11 +3014,11 @@ class MainActivity : AppCompatActivity() {
         return TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(horizontalPadDp), dp(8), dp(horizontalPadDp), dp(8))
+            setPadding(dp(horizontalPadDp), dp(10), dp(horizontalPadDp), dp(10))
             setTextColor(COL_TEXT_SECONDARY)
-            background = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
+            background = roundRect(COL_CARD_SUBTLE, 11f, COL_BORDER, 1)
             tag = false
             setOnClickListener { onClick() }
         }
@@ -2933,12 +3061,12 @@ class MainActivity : AppCompatActivity() {
         }
         val titleTv = TextView(this).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(COL_TEXT_PRIMARY)
         }
         val valueTv = TextView(this).apply {
             text = "$min$unit"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.MONOSPACE
             setTextColor(COL_ACCENT)
         }
@@ -2985,13 +3113,14 @@ class MainActivity : AppCompatActivity() {
         val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         textCol.addView(TextView(this).apply {
             text = title
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
         })
+        textCol.addView(spacerV(2))
         textCol.addView(TextView(this).apply {
             text = subtitle
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTextColor(COL_TEXT_SECONDARY)
         })
         val sw = Switch(this).apply {
@@ -3015,18 +3144,18 @@ class MainActivity : AppCompatActivity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundRect(COL_CARD_SUBTLE, 9f, COL_BORDER, 1)
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            background = roundRect(COL_CARD_SUBTLE, 12f, COL_BORDER, 1)
             setOnClickListener { onClick() }
         }
         val left = TextView(this).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             setTextColor(COL_TEXT_PRIMARY)
         }
         val right = TextView(this).apply {
             text = ""
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
         row.addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -3057,7 +3186,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun miniLabel(text: String): TextView = TextView(this).apply {
         this.text = text
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         setTextColor(COL_TEXT_SECONDARY)
     }
@@ -3512,24 +3641,42 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         0.90f
                     }
-                    StandardLayout.stepSpring(
-                        state = standardState,
-                        dtSec = dtSec,
-                        inputVxPx = velX,
-                        inputVyPx = velY,
-                        usableW = screenRect.width(),
-                        usableH = screenRect.height(),
-                        spreadPercent = s.spreadPercent,
-                        pxPerDp = simDensity,
-                        targetCalmDim = targetCalm,
-                        settings = s
+                    val safeDt = dtSec.coerceIn(0.001f, 0.05f)
+                    standardState.velX = velX
+                    standardState.velY = velY
+                    standardState.energy = energy.coerceIn(0f, 1f)
+                    standardState.timeSec += safeDt
+                    if (!standardState.timeSec.isFinite() || standardState.timeSec > 86_400f) {
+                        standardState.timeSec %= 86_400f
+                    }
+                    standardState.pulsePhase += safeDt * 2.15f
+                    if (standardState.pulsePhase > 628.3185f) {
+                        standardState.pulsePhase %= 6.283185f
+                    }
+                    val calmBlend = (1f - kotlin.math.exp(-safeDt * 4.5f)).coerceIn(0f, 1f)
+                    standardState.calmDimFactor += (targetCalm - standardState.calmDimFactor) * calmBlend
+                    standardState.wrapFadeAlpha = 1f
+                    standardState.isWrapping = false
+
+                    SmoothExtrudeRenderer.update(
+                        state = standardState.extrudeState,
+                        dxPx = dxPx,
+                        dyPx = dyPx,
+                        vxPx = velX,
+                        vyPx = velY,
+                        dtSec = safeDt,
+                        density = simDensity,
+                        enabled = s.extrudeEnabled,
+                        mode = s.extrudeMode,
+                        style = s.extrudeStyle,
+                        intensityPercent = s.extrudeIntensity,
+                        lengthPercent = s.extrudeLength,
+                        thicknessPercent = s.extrudeThickness
                     )
                     val settled = !isDragging &&
                         demoRemainingSec <= 0f &&
-                        velX == 0f && velY == 0f &&
-                        standardState.dispX == 0f && standardState.dispY == 0f &&
-                        standardState.velX == 0f && standardState.velY == 0f &&
-                        standardState.energy == 0f &&
+                        abs(velX) < 1f && abs(velY) < 1f &&
+                        energy < 0.01f &&
                         !standardState.extrudeState.hasRenderablePath &&
                         abs(standardState.calmDimFactor - targetCalm) < 0.01f
                     if (settled) {
@@ -3611,16 +3758,40 @@ class MainActivity : AppCompatActivity() {
             canvas.drawRect(screenRect, bgPaint)
 
             val baseAlpha = (s.opacity / 100f * 255f).roundToInt().coerceIn(0, 255)
-            val r = Color.red(s.dotColor)
-            val g = Color.green(s.dotColor)
-            val b = Color.blue(s.dotColor)
-            val isDarkDot = Color.luminance(s.dotColor) < 0.35f
+            val effectiveDotColor = MotionConfig.resolveEffectiveDotColor(context, s)
+            val r = Color.red(effectiveDotColor)
+            val g = Color.green(effectiveDotColor)
+            val b = Color.blue(effectiveDotColor)
+            val isDarkDot = Color.luminance(effectiveDotColor) < 0.35f
             val haloRgb = if (isDarkDot) 255 else 0
+            val dualContrast = s.dualContrastHalo
             val sizeScale = (s.size / 100f).coerceIn(0.4f, MotionConfig.maxSizeScale())
             val effScale = MotionConfig.effectiveScale(sizeScale)
 
             if (s.pattern == MotionConfig.PATTERN_STANDARD) {
+                sterileGuidePaint.color = if (s.previewDark) 0x26FFFFFF else 0x220F172A
+                canvas.drawPath(sterilePath, sterileGuidePaint)
+
+                canvas.save()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    canvas.clipOutPath(sterilePath)
+                } else {
+                    @Suppress("DEPRECATION")
+                    canvas.clipPath(sterilePath, Region.Op.DIFFERENCE)
+                }
+
                 val basePx = StandardLayout.BASE_DOT_DP * simDensity * effScale
+                val shapeReach = if (s.shape == MotionConfig.SHAPE_CIRCLE) 1.0f else 1.24f
+                val wideBlend = ((s.spreadPercent - 65f) / 30f).coerceIn(0f, 1f)
+                val innerLeft = sterileRect.left + sterileCornerRadius
+                val innerRight = sterileRect.right - sterileCornerRadius
+                val innerTop = sterileRect.top + sterileCornerRadius
+                val innerBottom = sterileRect.bottom - sterileCornerRadius
+                val hasInnerReject = innerLeft < innerRight && innerTop < innerBottom
+
+                val wrapPad = maxOf(basePx * 2.2f, 10f * simDensity)
+                val spanW = (screenRect.width() + wrapPad * 2f).coerceAtLeast(1f)
+                val spanH = (screenRect.height() + wrapPad * 2f).coerceAtLeast(1f)
                 val anchorBaseRadius = basePx + 0.55f * simDensity * standardState.energy
                 val dampedThickPct = MotionConfig.dampedExtrudeThickness(
                     s.extrudeThickness.toFloat(),
@@ -3629,21 +3800,23 @@ class MainActivity : AppCompatActivity() {
 
                 for (i in standardAnchors.indices) {
                     val a = standardAnchors[i]
-                    val anchorDx = a.homeX + standardState.anchorOffsetX * a.depthScale
-                    val anchorDy = a.homeY + standardState.anchorOffsetY * a.depthScale
+                    val relX = (a.homeX - screenRect.left) + scrollX * a.depthScale + wrapPad
+                    val relY = (a.homeY - screenRect.top) + scrollY * a.depthScale + wrapPad
+                    val anchorDx = screenRect.left - wrapPad + previewWrapModulo(relX, spanW)
+                    val anchorDy = screenRect.top - wrapPad + previewWrapModulo(relY, spanH)
 
                     val dx: Float
                     val dy: Float
-                    val rad: Float
+                    val baseRad: Float
                     val alphaMult: Float
                     val extrudeRatio: Float
 
                     if (a.isPrimary) {
                         dx = anchorDx
                         dy = anchorDy
-                        rad = (basePx * a.sizeFactor + 0.55f * simDensity * standardState.energy) *
+                        baseRad = (basePx * a.sizeFactor + 0.55f * simDensity * standardState.energy) *
                             standardState.pulseScale()
-                        alphaMult = standardState.wrapFadeAlpha
+                        alphaMult = 1f
                         extrudeRatio = StandardLayout.ANCHOR_EXTRUDE_THICKNESS_RATIO
                     } else {
                         val satFrame = StandardLayout.computeLocalSatelliteFrame(
@@ -3653,13 +3826,41 @@ class MainActivity : AppCompatActivity() {
                         )
                         dx = anchorDx + satFrame.offsetX
                         dy = anchorDy + satFrame.offsetY
-                        rad = (basePx * a.sizeFactor * satFrame.radiusScale)
+                        baseRad = (basePx * a.sizeFactor * satFrame.radiusScale)
                             .coerceAtMost(anchorBaseRadius * StandardLayout.SATELLITE_MAX_RADIUS_RATIO)
-                        alphaMult = standardState.wrapFadeAlpha * satFrame.alpha
+                        alphaMult = satFrame.alpha
                         extrudeRatio = StandardLayout.SATELLITE_MICRO_EXTRUDE_RATIO
                     }
 
-                    val aInt = (baseAlpha * a.alphaFactor * standardState.calmDimFactor * alphaMult)
+                    if (hasInnerReject &&
+                        dx > innerLeft && dx < innerRight &&
+                        dy > innerTop && dy < innerBottom
+                    ) {
+                        continue
+                    }
+
+                    val sdf = distanceToSterile(dx, dy)
+                    if (sdf <= 0f) continue
+                    val growDist = maxOf(innerGrowBandPx, baseRad * shapeReach * 1.15f)
+                    val tInner = (sdf / growDist).coerceIn(0f, 1f)
+                    val innerSmooth = tInner * tInner * (3f - 2f * tInner)
+                    val innerFit = (sdf / (baseRad * shapeReach)).coerceIn(0f, 1f)
+
+                    val outerDist = minOf(dx - screenRect.left, screenRect.right - dx, dy - screenRect.top, screenRect.bottom - dy)
+                    if (outerDist <= 0f) continue
+                    val outerGrow = maxOf(8f * simDensity, baseRad * shapeReach * 1.45f)
+                    val tOuter = (outerDist / outerGrow).coerceIn(0f, 1f)
+                    val outerSmooth = tOuter * tOuter * (3f - 2f * tOuter)
+
+                    val sc = minOf(innerSmooth, innerFit, outerSmooth)
+                    if (sc <= 0.04f) continue
+                    val rad = baseRad * sc
+                    if (rad < 0.35f * simDensity) continue
+
+                    val narrowAlpha = if (sc < 0.35f) sc / 0.35f else 1f
+                    val edgeSmooth = minOf(innerSmooth, outerSmooth)
+                    val edgeAlpha = narrowAlpha + (edgeSmooth - narrowAlpha) * wideBlend
+                    val aInt = (baseAlpha * a.alphaFactor * standardState.calmDimFactor * alphaMult * edgeAlpha)
                         .roundToInt()
                         .coerceIn(0, 255)
                     if (aInt < 4) continue
@@ -3677,14 +3878,15 @@ class MainActivity : AppCompatActivity() {
                         if (dScale != 1f) canvas.scale(dScale, dScale)
                         SmoothExtrudeRenderer.draw(
                             canvas, trailPaint, standardState.extrudeState, s.shape, shapePath, shapeRect,
-                            0f, 0f, rad / dScale, s.dotColor, aInt, alphaMult, localRot, simDensity,
+                            0f, 0f, rad / dScale, effectiveDotColor, aInt, alphaMult, localRot, simDensity,
                             true, s.extrudeStyle, s.extrudeIntensity, modeThickPct,
                             compactLayers = true
                         )
                         canvas.restore()
                     }
-                    drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot)
+                    drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot, dualContrast)
                 }
+                canvas.restore()
             } else {
                 sterileGuidePaint.color = if (s.previewDark) 0x26FFFFFF else 0x220F172A
                 canvas.drawPath(sterilePath, sterileGuidePaint)
@@ -3754,11 +3956,11 @@ class MainActivity : AppCompatActivity() {
 
                             SmoothExtrudeRenderer.draw(
                                 canvas, trailPaint, rintikEngine.extrudeState, s.shape, shapePath, shapeRect,
-                                dx, dy, rad, s.dotColor, aInt, lifeA, localRot, simDensity,
+                                dx, dy, rad, effectiveDotColor, aInt, lifeA, localRot, simDensity,
                                 s.extrudeEnabled, s.extrudeStyle, s.extrudeIntensity, s.extrudeThickness,
                                 compactLayers = true
                             )
-                            drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot)
+                            drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot, dualContrast)
                         }
                     }
                 } else {
@@ -3794,15 +3996,24 @@ class MainActivity : AppCompatActivity() {
                                 val growDist = maxOf(innerGrowBandPx, fullR * shapeReach * 1.15f)
                                 val t = (sdf / growDist).coerceIn(0f, 1f)
                                 val smoothScale = t * t * (3f - 2f * t)
+
+                                val outerDist = minOf(dx - screenRect.left, screenRect.right - dx, dy - screenRect.top, screenRect.bottom - dy)
+                                if (outerDist <= 0f) continue
+                                val outerGrow = maxOf(8f * simDensity, fullR * shapeReach * 1.45f)
+                                val tOuter = (outerDist / outerGrow).coerceIn(0f, 1f)
+                                val outerSmooth = tOuter * tOuter * (3f - 2f * tOuter)
+
                                 val sc = minOf(
                                     smoothScale,
-                                    (sdf / (fullR * shapeReach)).coerceIn(0f, 1f)
+                                    (sdf / (fullR * shapeReach)).coerceIn(0f, 1f),
+                                    outerSmooth
                                 )
                                 if (sc <= 0.04f) continue
                                 val rad = fullR * sc
                                 if (rad < 0.35f * simDensity) continue
                                 val narrowAlpha = if (sc < 0.35f) sc / 0.35f else 1f
-                                val edgeAlpha = narrowAlpha + (smoothScale - narrowAlpha) * wideBlend
+                                val edgeSmooth = minOf(smoothScale, outerSmooth)
+                                val edgeAlpha = narrowAlpha + (edgeSmooth - narrowAlpha) * wideBlend
                                 val aInt = (baseAlpha * p.alphaFactor * edgeAlpha).roundToInt().coerceIn(0, 255)
                                 if (aInt < 4) continue
                                 val localRot = if (s.shape == MotionConfig.SHAPE_CIRCLE) 0f else {
@@ -3811,11 +4022,11 @@ class MainActivity : AppCompatActivity() {
 
                                 SmoothExtrudeRenderer.draw(
                                     canvas, trailPaint, globalExtrude, s.shape, shapePath, shapeRect,
-                                    dx, dy, rad, s.dotColor, aInt, 1f, localRot, simDensity,
+                                    dx, dy, rad, effectiveDotColor, aInt, 1f, localRot, simDensity,
                                     s.extrudeEnabled, s.extrudeStyle, s.extrudeIntensity, s.extrudeThickness,
                                     compactLayers = true
                                 )
-                                drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot)
+                                drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot, dualContrast)
                             }
                             tx++
                         }
@@ -3904,23 +4115,27 @@ class MainActivity : AppCompatActivity() {
             g: Int,
             b: Int,
             haloRgb: Int,
-            rot: Float
+            rot: Float,
+            dualContrast: Boolean = false
         ) {
+            val haloAlphaFactor = if (dualContrast) 0.44f else 0.22f
+            val haloAlphaCap = if (dualContrast) 190 else 120
+            val haloPad = (if (dualContrast) 1.25f else 0.7f) * simDensity
             haloPaint.color = Color.argb(
-                (alphaInt * 0.22f).roundToInt().coerceIn(0, 120),
+                (alphaInt * haloAlphaFactor).roundToInt().coerceIn(0, haloAlphaCap),
                 haloRgb,
                 haloRgb,
                 haloRgb
             )
             dotPaint.color = Color.argb(alphaInt, r, g, b)
             if (shapeMode == MotionConfig.SHAPE_CIRCLE) {
-                canvas.drawCircle(px, py, radius + 0.7f * simDensity, haloPaint)
+                canvas.drawCircle(px, py, radius + haloPad, haloPaint)
                 canvas.drawCircle(px, py, radius, dotPaint)
             } else {
                 canvas.save()
                 canvas.translate(px, py)
                 canvas.rotate(rot)
-                ShapeRenderer.buildShapePath(shapeMode, radius + 0.7f * simDensity, shapePath, shapeRect)
+                ShapeRenderer.buildShapePath(shapeMode, radius + haloPad, shapePath, shapeRect)
                 canvas.drawPath(shapePath, haloPaint)
                 ShapeRenderer.buildShapePath(shapeMode, radius, shapePath, shapeRect)
                 canvas.drawPath(shapePath, dotPaint)
