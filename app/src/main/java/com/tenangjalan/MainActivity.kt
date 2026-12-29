@@ -267,6 +267,8 @@ class MainActivity : AppCompatActivity() {
 
     // Card 5: Power Automation
     private lateinit var swSmartPause: Switch
+    private lateinit var swAutoThemeColor: Switch
+    private lateinit var swDualContrastHalo: Switch
     private lateinit var sbSmartPauseMin: SeekBar
     private lateinit var valSmartPauseMin: TextView
     private lateinit var smartPauseRowContainer: LinearLayout
@@ -1115,6 +1117,30 @@ class MainActivity : AppCompatActivity() {
                 setPadding(0, dp(4), 0, 0)
             }
             body.addView(hexErrorText)
+            body.addView(spacerV(12))
+
+            val (autoThemeRow, autoThemeSw) = buildSwitchRow(
+                title = "Auto Ikut Tema Sistem",
+                subtitle = "Dark mode → dot putih, Light mode → dot gelap (hemat baterai)"
+            ) { checked ->
+                if (!isBindingUi) {
+                    updatePrefsAndReload { putBoolean(MotionConfig.KEY_AUTO_THEME_COLOR, checked) }
+                }
+            }
+            swAutoThemeColor = autoThemeSw
+            body.addView(autoThemeRow)
+            body.addView(spacerV(8))
+
+            val (dualHaloRow, dualHaloSw) = buildSwitchRow(
+                title = "Dual-Contrast Halo",
+                subtitle = "Cincin kontras tipis agar dot tetap kebaca di background terang & gelap"
+            ) { checked ->
+                if (!isBindingUi) {
+                    updatePrefsAndReload { putBoolean(MotionConfig.KEY_DUAL_CONTRAST_HALO, checked) }
+                }
+            }
+            swDualContrastHalo = dualHaloSw
+            body.addView(dualHaloRow)
             body.addView(spacerV(14))
 
             body.addView(miniLabel("Pola Gerak"))
@@ -1839,6 +1865,8 @@ class MainActivity : AppCompatActivity() {
             setTextIfChanged(valPillOpacity, "${settings.edgePillOpacity}%")
 
             swSmartPause.isChecked = settings.smartPauseEnabled
+            swAutoThemeColor.isChecked = settings.autoThemeColor
+            swDualContrastHalo.isChecked = settings.dualContrastHalo
             sbSmartPauseMin.progress =
                 (settings.smartPauseMinutes - MotionConfig.MIN_SMART_PAUSE_MINUTES).coerceIn(0, sbSmartPauseMin.max)
             setTextIfChanged(valSmartPauseMin, "${settings.smartPauseMinutes} mnt")
@@ -1915,7 +1943,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindPatternDescription() {
         val desc = when (settings.pattern) {
-            MotionConfig.PATTERN_STANDARD -> "Titik jangkar & satelit halus dengan pegas balik ala iOS."
+            MotionConfig.PATTERN_STANDARD -> "Titik jangkar & satelit lokal mengalir bebas satu layar penuh."
             MotionConfig.PATTERN_RAINDROP -> "Klaster 1–3 titik muncul bergantian tiap 3–6 detik."
             else -> "Mengalir terus mengikuti arah & inersia kendaraan."
         }
@@ -3627,11 +3655,13 @@ class MainActivity : AppCompatActivity() {
             canvas.drawRect(screenRect, bgPaint)
 
             val baseAlpha = (s.opacity / 100f * 255f).roundToInt().coerceIn(0, 255)
-            val r = Color.red(s.dotColor)
-            val g = Color.green(s.dotColor)
-            val b = Color.blue(s.dotColor)
-            val isDarkDot = Color.luminance(s.dotColor) < 0.35f
+            val effectiveDotColor = MotionConfig.resolveEffectiveDotColor(context, s)
+            val r = Color.red(effectiveDotColor)
+            val g = Color.green(effectiveDotColor)
+            val b = Color.blue(effectiveDotColor)
+            val isDarkDot = Color.luminance(effectiveDotColor) < 0.35f
             val haloRgb = if (isDarkDot) 255 else 0
+            val dualContrast = s.dualContrastHalo
             val sizeScale = (s.size / 100f).coerceIn(0.4f, MotionConfig.maxSizeScale())
             val effScale = MotionConfig.effectiveScale(sizeScale)
 
@@ -3745,13 +3775,13 @@ class MainActivity : AppCompatActivity() {
                         if (dScale != 1f) canvas.scale(dScale, dScale)
                         SmoothExtrudeRenderer.draw(
                             canvas, trailPaint, standardState.extrudeState, s.shape, shapePath, shapeRect,
-                            0f, 0f, rad / dScale, s.dotColor, aInt, alphaMult, localRot, simDensity,
+                            0f, 0f, rad / dScale, effectiveDotColor, aInt, alphaMult, localRot, simDensity,
                             true, s.extrudeStyle, s.extrudeIntensity, modeThickPct,
                             compactLayers = true
                         )
                         canvas.restore()
                     }
-                    drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot)
+                    drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot, dualContrast)
                 }
                 canvas.restore()
             } else {
@@ -3823,11 +3853,11 @@ class MainActivity : AppCompatActivity() {
 
                             SmoothExtrudeRenderer.draw(
                                 canvas, trailPaint, rintikEngine.extrudeState, s.shape, shapePath, shapeRect,
-                                dx, dy, rad, s.dotColor, aInt, lifeA, localRot, simDensity,
+                                dx, dy, rad, effectiveDotColor, aInt, lifeA, localRot, simDensity,
                                 s.extrudeEnabled, s.extrudeStyle, s.extrudeIntensity, s.extrudeThickness,
                                 compactLayers = true
                             )
-                            drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot)
+                            drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot, dualContrast)
                         }
                     }
                 } else {
@@ -3889,11 +3919,11 @@ class MainActivity : AppCompatActivity() {
 
                                 SmoothExtrudeRenderer.draw(
                                     canvas, trailPaint, globalExtrude, s.shape, shapePath, shapeRect,
-                                    dx, dy, rad, s.dotColor, aInt, 1f, localRot, simDensity,
+                                    dx, dy, rad, effectiveDotColor, aInt, 1f, localRot, simDensity,
                                     s.extrudeEnabled, s.extrudeStyle, s.extrudeIntensity, s.extrudeThickness,
                                     compactLayers = true
                                 )
-                                drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot)
+                                drawPreviewDot(canvas, s.shape, dx, dy, rad, aInt, r, g, b, haloRgb, localRot, dualContrast)
                             }
                             tx++
                         }
@@ -3982,23 +4012,27 @@ class MainActivity : AppCompatActivity() {
             g: Int,
             b: Int,
             haloRgb: Int,
-            rot: Float
+            rot: Float,
+            dualContrast: Boolean = false
         ) {
+            val haloAlphaFactor = if (dualContrast) 0.44f else 0.22f
+            val haloAlphaCap = if (dualContrast) 190 else 120
+            val haloPad = (if (dualContrast) 1.25f else 0.7f) * simDensity
             haloPaint.color = Color.argb(
-                (alphaInt * 0.22f).roundToInt().coerceIn(0, 120),
+                (alphaInt * haloAlphaFactor).roundToInt().coerceIn(0, haloAlphaCap),
                 haloRgb,
                 haloRgb,
                 haloRgb
             )
             dotPaint.color = Color.argb(alphaInt, r, g, b)
             if (shapeMode == MotionConfig.SHAPE_CIRCLE) {
-                canvas.drawCircle(px, py, radius + 0.7f * simDensity, haloPaint)
+                canvas.drawCircle(px, py, radius + haloPad, haloPaint)
                 canvas.drawCircle(px, py, radius, dotPaint)
             } else {
                 canvas.save()
                 canvas.translate(px, py)
                 canvas.rotate(rot)
-                ShapeRenderer.buildShapePath(shapeMode, radius + 0.7f * simDensity, shapePath, shapeRect)
+                ShapeRenderer.buildShapePath(shapeMode, radius + haloPad, shapePath, shapeRect)
                 canvas.drawPath(shapePath, haloPaint)
                 ShapeRenderer.buildShapePath(shapeMode, radius, shapePath, shapeRect)
                 canvas.drawPath(shapePath, dotPaint)
