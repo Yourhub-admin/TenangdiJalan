@@ -633,6 +633,7 @@ class MainActivity : AppCompatActivity() {
         val title = TextView(this).apply {
             text = "Tenang di Jalan"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f)
+
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(COL_TEXT_PRIMARY)
         }
