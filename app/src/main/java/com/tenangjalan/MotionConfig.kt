@@ -2,6 +2,7 @@ package com.tenangjalan
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -72,6 +73,11 @@ object MotionConfig {
     const val KEY_SMOOTHNESS_ENABLED = "smoothness_enabled"
     const val KEY_PREVIEW_THEME = "preview_theme"
     const val KEY_PREVIEW_DARK = "preview_dark"
+    const val KEY_AUTO_THEME_COLOR = "auto_theme_color"
+    const val KEY_DUAL_CONTRAST_HALO = "dual_contrast_halo"
+
+    const val AUTO_COLOR_DARK_BG = 0xFFF4F6FA.toInt()
+    const val AUTO_COLOR_LIGHT_BG = 0xFF1A1F29.toInt()
 
     // Profil kendaraan (3+1)
     const val PRESET_STOP_GO = "stop_n_go"
@@ -189,7 +195,6 @@ object MotionConfig {
     const val MIN_DOT_SIZE = 40
     const val MAX_DOT_SIZE = 750 // (500 * 1.5f).roundToInt() — 1.5x batas lama
     const val DEFAULT_DOT_SIZE = 460
-
 
     const val MIN_SENSITIVITY = 40
     const val MAX_SENSITIVITY = 300
@@ -448,7 +453,9 @@ object MotionConfig {
         val edgePillOpacity: Int = DEFAULT_EDGE_PILL_OPACITY,
         val smartPauseMinutes: Int = DEFAULT_SMART_PAUSE_MINUTES,
         val autoStopEnabled: Boolean = true,
-        val autoStopMinutes: Int = DEFAULT_AUTO_STOP_MINUTES
+        val autoStopMinutes: Int = DEFAULT_AUTO_STOP_MINUTES,
+        val autoThemeColor: Boolean = false,
+        val dualContrastHalo: Boolean = true
     ) {
         val color: Int get() = dotColor
         val basePhysics: String get() = preset
@@ -696,6 +703,8 @@ object MotionConfig {
             dirty = true
         }
         val previewDark = safeGetBoolean(prefs, KEY_PREVIEW_DARK, true)
+        val autoThemeColor = safeGetBoolean(prefs, KEY_AUTO_THEME_COLOR, false)
+        val dualContrastHalo = safeGetBoolean(prefs, KEY_DUAL_CONTRAST_HALO, true)
 
         if (schema < CURRENT_SCHEMA_VERSION) {
             editor.putInt(KEY_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
@@ -732,6 +741,8 @@ object MotionConfig {
             editor.putBoolean(KEY_SMOOTHNESS_ENABLED, smoothnessEnabled)
             editor.putString(KEY_PREVIEW_THEME, previewTheme)
             editor.putBoolean(KEY_PREVIEW_DARK, previewDark)
+            editor.putBoolean(KEY_AUTO_THEME_COLOR, autoThemeColor)
+            editor.putBoolean(KEY_DUAL_CONTRAST_HALO, dualContrastHalo)
             dirty = true
         }
         if (dirty) editor.apply()
@@ -769,8 +780,20 @@ object MotionConfig {
             edgePillOpacity = edgePillOpacity,
             smartPauseMinutes = smartPauseMinutes,
             autoStopEnabled = autoStopEnabled,
-            autoStopMinutes = autoStopMinutes
+            autoStopMinutes = autoStopMinutes,
+            autoThemeColor = autoThemeColor,
+            dualContrastHalo = dualContrastHalo
         )
+    }
+
+    fun isSystemDarkMode(context: Context): Boolean {
+        val nightMask = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        return nightMask == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    fun resolveEffectiveDotColor(context: Context, settings: MotionSettings): Int {
+        if (!settings.autoThemeColor) return settings.dotColor
+        return if (isSystemDarkMode(context)) AUTO_COLOR_DARK_BG else AUTO_COLOR_LIGHT_BG
     }
 
     fun spreadFraction(spreadPercent: Int): Float =
