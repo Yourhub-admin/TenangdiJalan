@@ -3006,8 +3006,10 @@ class MotionOverlayService : Service(), SensorEventListener, LocationListener {
                 dtSec = safeDt,
                 density = pxPerDp,
                 enabled = s.extrudeEnabled,
+                mode = s.extrudeMode,
                 style = s.extrudeStyle,
                 intensityPercent = s.extrudeIntensity,
+                lengthPercent = s.extrudeLength,
                 thicknessPercent = s.extrudeThickness
             )
             this.energy = standardState.energy
